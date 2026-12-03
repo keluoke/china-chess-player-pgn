@@ -115,6 +115,13 @@ class ParserMatrixTests(unittest.TestCase):
         )
         self.assertEqual(sce.extract_event_dates(page), ("", ""))
 
+    def test_schedule_replay_preserves_capture_time_and_evidence(self):
+        original = {"fetchedAt": "2026-12-01", "sourceSnapshots": [{"sha256": "verified"}]}
+        replay = {"dateBegin": "2026-11-06", "fetchedAt": "2026-12-03", "sourceSnapshots": []}
+        merged, changed = sce.merge_event_payload(original, replay)
+        self.assertTrue(changed)
+        self.assertEqual(merged, {**original, "dateBegin": "2026-11-06"})
+
     def test_round_schedule_fallback_rejects_incomplete_or_conflicting_dates(self):
         parse = lambda text: sce.parse_html(text, "https://chess-results.com/tnr1234.aspx")
         first = parse("<h3>Round 1 on 2026/11/06 at 8:00</h3><p>Last update 08.11.2026</p>")

@@ -1205,7 +1205,10 @@ def merge_event_payload(existing: dict[str, Any] | None, fresh: dict[str, Any]) 
     if not isinstance(existing, dict) or not existing:
         return fresh, True
     merged = dict(existing)
+    offline_evidence = "sourceSnapshots" in fresh and not fresh["sourceSnapshots"] and bool(existing.get("sourceSnapshots"))
     for key, value in fresh.items():
+        if offline_evidence and key in {"fetchedAt", "sourceSnapshots"}:
+            continue  # replay parsed cached pages, not a new capture of the source
         if key in _MERGE_LIST_KEYS and not value and existing.get(key):
             continue  # keep the fuller published collection
         merged[key] = value
