@@ -23,12 +23,19 @@ on:
       - "docs/data/registry/**"
       - "docs/data/bulk/**"
       - "Scripts/**"
+      - "!Scripts/local/README.md"
+      - "!Scripts/local/check_receipts.py"
+      - "!Scripts/local/collector-runtime-files.json"
+      - "!Scripts/local/publish_data_via_api.py"
+      - "!Scripts/local/refresh.sh"
+      - "!Scripts/local/release_r2_transport.py"
+      - "!Scripts/tests/**"
+      - "!Scripts/update_contribution_funnel.py"
       - ".github/actions/rebuild-indexes/**"
-      - ".github/workflows/rebuild-indexes.yml"
   workflow_dispatch:
     inputs:
       target_sha:
-        description: Exact main commit whose inputs must be rebuilt.
+        description: Exact main commit whose inputs must be included in the rebuilt snapshot.
         required: true
         type: string
 
@@ -45,17 +52,39 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve newest queued input
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_SHA: ${{ inputs.target_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          # Leave a short batching window inside the single rebuild slot.
+          sleep 30
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          [[ "$latest" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$latest" != "$REQUESTED_SHA" ]; then
+            relation="$(gh api "repos/$GITHUB_REPOSITORY/compare/$REQUESTED_SHA...${latest}?per_page=1" --jq .status)"
+            if [ "$relation" != "ahead" ]; then
+              echo "REBUILD_BASE_MISMATCH: requested input is not in current main" >&2
+              exit 1
+            fi
+          fi
+          echo "target_sha=$latest" >> "$GITHUB_OUTPUT"
+          echo "Queued input $REQUESTED_SHA → immutable rebuild input $latest" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           # workflow_dispatch can resolve `ref: main` to a briefly stale SHA.
           # The ingest job therefore passes the exact commit it just pushed.
-          ref: ${{ inputs.target_sha || github.sha }}
-          fetch-depth: 1
+          ref: ${{ steps.plan.outputs.target_sha }}
+          fetch-depth: 2
 
       - name: Verify checked-out rebuild base
         env:
-          EXPECTED_REBUILD_SHA: ${{ inputs.target_sha || github.sha }}
+          EXPECTED_REBUILD_SHA: ${{ steps.plan.outputs.target_sha }}
         run: |
           set -euo pipefail
           actual="$(git rev-parse HEAD)"
@@ -64,15 +93,30 @@ jobs:
             exit 1
           fi
 
+      - name: Check if the queued inputs already have a snapshot
+        id: dedup
+        run: |
+          set -euo pipefail
+          built=false
+          parent="$(git rev-parse HEAD^ 2>/dev/null || true)"
+          recorded="$(python3 -c 'import json,pathlib; p=pathlib.Path("docs/data/snapshot.json"); print(json.loads(p.read_bytes()).get("inputCommit","") if p.is_file() else "")')"
+          if [ "$(git log -1 --format=%s)" = "Rebuild derived indexes" ] && [ -n "$parent" ] && [ "$recorded" = "$parent" ]; then
+            built=true
+          fi
+          echo "built=$built" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python
+        if: steps.dedup.outputs.built != 'true'
         uses: ./.github/actions/setup-python-deps
         with:
           packages: chess==1.11.2 pypinyin==0.55.0 boto3==1.43.51
 
       - name: Rebuild derived indexes
+        if: steps.dedup.outputs.built != 'true'
         uses: ./.github/actions/rebuild-indexes
 
       - name: Upload and certify full player PGN snapshot in R2
+        if: steps.dedup.outputs.built != 'true'
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -112,6 +156,7 @@ jobs:
           python3 Scripts/event_pgn_objects.py --certify
 
       - name: Commit rebuilt indexes
+        if: steps.dedup.outputs.built != 'true'
         id: commit
         env:
           # A snapshot built from one main commit must never be rebased onto
@@ -136,14 +181,25 @@ jobs:
           fi
           echo "deploy_sha=$deploy_sha" >> "$GITHUB_OUTPUT"
 
-      # Always dispatch the deploy: even if the rebuild itself produced no new
-      # commit, the push that triggered this run already changed docs/data,
-      # and deploy.yml deliberately ignores docs/data/** pushes.
+      # A new build always needs deploy; an existing build needs it only
+      # when there is no successful or pending deploy of that exact commit.
       - name: Deploy static site
         env:
           GH_TOKEN: ${{ github.token }}
+          ALREADY_BUILT: ${{ steps.dedup.outputs.built }}
           DEPLOY_TARGET_SHA: ${{ steps.deploy-target.outputs.deploy_sha }}
         run: |
+          set -euo pipefail
+          if [ "$ALREADY_BUILT" = "true" ]; then
+            # Don't schedule a second deploy for an already completed/running
+            # deployment of the same exact commit. A failed deploy is retried.
+            in_flight="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?per_page=30" \
+              --jq '[.workflow_runs[] | select(.display_title == "Deploy exact '"$DEPLOY_TARGET_SHA"'" and (.conclusion == "success" or .status != "completed"))] | length')"
+            if [ "$in_flight" != "0" ]; then
+              echo "Exact deployment already succeeded or is queued." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           # GitHub's dispatch API occasionally 500s; retry before failing.
           for i in 1 2 3; do
             gh workflow run deploy.yml --ref main -R "$GITHUB_REPOSITORY" \

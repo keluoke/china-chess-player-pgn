@@ -292,6 +292,23 @@ run-id 的回执链接与当前阶段。任一云端阶段失败只重试该阶�
 任何 `data/manual`、`data/community`、`data/incoming`、原始 HTML/WARC 路径都会
 被本地发布器和 CI 双重拒绝。
 
+### 投递优化（需先安装支持新协议的 ingest）
+
+默认 Git 路线仍可回滚使用。支持新协议的云端 ingest 合入后，可用
+`CHINA_CHESS_R2_DELIVERY=1 bash Scripts/local/refresh.sh publish` 开启分片投递：
+只上传 manifest 白名单内已校验的清洗文件，每片 256 KiB，按 SHA-256 寻址；
+续跑回读核验已有分片而不重新上传。GitHub 的 local-data 提交只携带 manifest
+和分片索引，仍绑定精确 main 基线；云端离线还原候选、验证整文件 SHA-256，
+再复用原版三方冲突检查。历史 Git 投递继续兼容，旧影子双写不启用。
+不得在新 ingest 未合入时发送 R2 清单；原 outbox 不修改、不重新抓取。
+已进人工关注的特定包先用 `publish_data_via_api.py --outbox <run-id> --dry-run`
+核验，再同样指定 run-id 开启 R2 重投；不会批量重试其他发布包。
+
+重建入口在同一个串行槽位内汇合已提交的短时更新，验证触发提交被最新 main
+包含后锁定实际检出 SHA；普通重复请求用现有快照，不重复全量重建。部署仍按
+精确 SHA 验证，并拒绝让旧数据快照覆盖线上较新快照。没有提交变化的贡献漏斗
+刷新不派发部署。完整的 R2 认证和上线读回门禁保留。
+
 ## 常见错误码
 
 - `WRONG_WORKSPACE_ROLE`：从非 collector 工作区启动；入口在创建 run 和访问来源前

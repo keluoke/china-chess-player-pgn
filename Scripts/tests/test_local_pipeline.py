@@ -2281,7 +2281,8 @@ class IngestWorkflowContractTests(unittest.TestCase):
     def test_rebuild_pins_target_sha_and_refuses_stale_rebase(self) -> None:
         workflow = (SCRIPTS.parent / ".github" / "workflows" / "rebuild-indexes.yml").read_text(encoding="utf-8")
         self.assertIn("target_sha:", workflow)
-        self.assertIn("ref: ${{ inputs.target_sha || github.sha }}", workflow)
+        self.assertIn("ref: ${{ steps.plan.outputs.target_sha }}", workflow)
+        self.assertIn("requested input is not in current main", workflow)
         self.assertIn("REBUILD_BASE_MISMATCH", workflow)
         self.assertIn('CI_COMMIT_REBASE_ON_CONFLICT: "false"', workflow)
 

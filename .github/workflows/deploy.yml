@@ -19,7 +19,6 @@ on:
       - "docs/**"
       - "!docs/data/**"
       - "functions/**"
-      - ".github/workflows/deploy.yml"
       - ".github/actions/prepare-static-site/**"
   workflow_dispatch:
     inputs:
@@ -151,6 +150,24 @@ jobs:
           except (OSError, ValueError, AssertionError, AttributeError):
               p.write_text('{}')
           PYCODE
+
+      - name: Refuse to deploy behind the live data snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_INPUT: ${{ steps.target.outputs.input_commit }}
+        run: |
+          set -euo pipefail
+          live="$(curl -fsS --retry 2 --max-time 15 -H 'Cache-Control: no-cache' \
+            "https://china-chess-player-pgn.pages.dev/data/snapshot.json?guard=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" |
+            python3 -c 'import json,sys; print(json.load(sys.stdin).get("inputCommit",""))')"
+          [[ "$live" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$CANDIDATE_INPUT" != "$live" ]; then
+            relation="$(gh api "repos/$GITHUB_REPOSITORY/compare/$live...${CANDIDATE_INPUT}?per_page=1" --jq .status)"
+            if [ "$relation" != "ahead" ]; then
+              echo "DEPLOY_SUPERSEDED: candidate snapshot is not a descendant of production" >&2
+              exit 1
+            fi
+          fi
 
       - name: Deploy
         id: deploy

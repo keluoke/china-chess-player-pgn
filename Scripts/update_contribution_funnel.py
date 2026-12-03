@@ -48,6 +48,19 @@ def ingested_submissions() -> int:
         return sum(int(row.get("submissions") or 0) for row in csv.DictReader(handle))
 
 
+def write_if_changed(path: pathlib.Path, payload: dict) -> bool:
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        previous = None
+    if isinstance(previous, dict) and {
+        key: val for key, val in previous.items() if key != "generatedAt"
+    } == {key: val for key, val in payload.items() if key != "generatedAt"}:
+        return False
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    return True
+
+
 def main() -> int:
     releases = api(f"/repos/{TOOL_REPO}/releases?per_page=100")
     downloads = sum(int(asset.get("download_count") or 0) for release in releases for asset in release.get("assets", []))
@@ -69,7 +82,7 @@ def main() -> int:
             "webIssues": search(f'repo:{MAIN_REPO} is:issue in:title "[数据贡献]"'),
         },
     }
-    OUTPUT.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    write_if_changed(OUTPUT, payload)
     print(json.dumps(payload["totals"], ensure_ascii=False))
     return 0
 

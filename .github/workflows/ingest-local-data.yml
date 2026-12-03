@@ -56,16 +56,40 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+      - name: Detect R2 transport
+        id: transport
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=2 origin "$SOURCE_SHA"
+          if git show "$SOURCE_SHA:data/generated/local-release-manifest.json" |
+               python3 -c 'import json,sys; sys.exit(0 if "r2Transport" in json.load(sys.stdin) else 1)'; then
+            echo "r2=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up R2 transport dependency
+        if: steps.transport.outputs.r2 == 'true'
+        uses: ./.github/actions/setup-python-deps
+        with:
+          packages: boto3==1.43.51
+
       - name: Apply exact validated local release
         id: apply
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           set -euo pipefail
           # Baseline validation compares the immutable release commit with its
           # single parent before touching the sparse worktree/index.
-          git fetch --depth=2 origin "${{ steps.source.outputs.sha }}"
+          candidate="$(python3 Scripts/local/release_r2_transport.py --repo . --source-ref "$SOURCE_SHA")"
           result="$(python3 Scripts/local/run_manager.py apply \
             --repo . \
-            --source-ref "${{ steps.source.outputs.sha }}" \
+            --source-ref "$candidate" \
             --path-list "$RUNNER_TEMP/local-release-paths.txt")"
           echo "$result"
           run_id="$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("runId") or "")')"

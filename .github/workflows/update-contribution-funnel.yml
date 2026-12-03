@@ -24,8 +24,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 Scripts/update_contribution_funnel.py
       - name: Commit snapshot
+        id: commit
         run: bash Scripts/ci_commit_push.sh "Update contribution funnel" docs/data/contribution-funnel.json
       - name: Resolve exact deploy SHA
+        if: steps.commit.outputs.committed == 'true'
         id: deploy-target
         run: |
           set -euo pipefail
@@ -36,6 +38,7 @@ jobs:
           fi
           echo "deploy_sha=$deploy_sha" >> "$GITHUB_OUTPUT"
       - name: Deploy static site
+        if: steps.commit.outputs.committed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           DEPLOY_TARGET_SHA: ${{ steps.deploy-target.outputs.deploy_sha }}

@@ -411,7 +411,6 @@ def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
             workflow_runs(repository, STAGE_WORKFLOWS["indexes-rebuilt"]), ingest_started
         )
         if rebuild:
-            stage_results["indexes-rebuilt"] = {"ok": True}
             receipts["rebuild"] = {
                 "runId": rebuild.get("id"), "url": rebuild.get("html_url"),
                 "conclusion": rebuild.get("conclusion"), "createdAt": rebuild.get("created_at"),
@@ -422,39 +421,36 @@ def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
             )
             if deploy:
                 deployed_sha = deploy_target_sha(deploy)
-                stage_results["deployed"] = {"ok": True}
                 receipts["deploy"] = {
                     "runId": deploy.get("id"), "url": deploy.get("html_url"),
                     "conclusion": deploy.get("conclusion"), "createdAt": deploy.get("created_at"),
                     "headSHA": deploy.get("head_sha"),
                     "targetSHA": deployed_sha,
                 }
-                has_public_file = any(
-                    item.get("operation") == "upsert"
-                    and str(item.get("path") or "").startswith("docs/")
-                    and not str(item.get("path") or "").startswith("docs/data/pgn/")
-                    for item in manifest.get("files") or []
-                )
-                fallback = None
-                if not has_public_file and deployed_sha:
-                    snapshot_path = "docs/data/snapshot.json"
-                    fallback = (
-                        snapshot_path,
-                        remote_file_bytes(repository, deployed_sha, snapshot_path),
-                    )
-                release_input_proof = None
-                if fallback:
-                    release_input_proof = verify_release_reachable_from_snapshot(
-                        repository,
-                        fallback[1],
-                        str(manifest.get("runId") or run_id),
-                    )
-                online = verify_online_file(
-                    manifest,
-                    fallback=fallback,
-                    release_input_proof=release_input_proof,
-                    bundle_root=entry,
-                )
+                snapshot_path = "docs/data/snapshot.json"
+                live_url = f"{SITE_URL}/data/snapshot.json"
+                # A successful workflow near this ingest may cover a different
+                # queued release. Require immutable deployed bytes AND the
+                # exact local release in the live snapshot's input history.
+                if not re.fullmatch(r"[0-9a-f]{40}", deployed_sha):
+                    online = {"ok": False, "error": "missing exact deployed commit"}
+                else:
+                    expected = remote_file_bytes(repository, deployed_sha, snapshot_path)
+                    live = fetch_online_bytes(live_url)
+                    if live != expected:
+                        online = {"ok": False, "error": "latest deploy receipt does not match the live snapshot"}
+                    else:
+                        proof = verify_release_reachable_from_snapshot(repository, live, run_id)
+                        if not proof.get("ok"):
+                            online = {"ok": False, "error": proof.get("error"), "releaseInputProof": proof}
+                        else:
+                            stage_results["indexes-rebuilt"] = {"ok": True}
+                            stage_results["deployed"] = {"ok": True}
+                            online = verify_online_file(
+                                manifest, fallback=(snapshot_path, live),
+                                release_input_proof=proof, bundle_root=entry,
+                            )
+                            online["releaseInputProof"] = proof
                 receipts["online"] = {**online, "checkedAt": run_manager.now()}
                 if online.get("ok"):
                     stage_results["online-verified"] = {"ok": True}

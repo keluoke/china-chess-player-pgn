@@ -477,7 +477,7 @@ push_commit_with_routes() {
 
 classify_api_delivery_error() {
   local output="$1" code
-  code="$(printf '%s' "$output" | grep -Eo 'RELEASE_BASE_[A-Z_]+|RELEASE_HASH_MISMATCH|RELEASE_MANIFEST_INVALID|RELEASE_PATH_[A-Z_]+|API_DELIVERY_BLOCKED|API_DELIVERY_BASELINE_MISSING|API_DELIVERY_TREE_TRUNCATED' | tail -1)"
+  code="$(printf '%s' "$output" | grep -Eo 'RELEASE_BASE_[A-Z_]+|RELEASE_HASH_MISMATCH|RELEASE_MANIFEST_INVALID|RELEASE_PATH_[A-Z_]+|API_DELIVERY_BLOCKED|API_DELIVERY_BASELINE_MISSING|API_DELIVERY_TREE_TRUNCATED|R2_RELEASE_(HASH_MISMATCH|POINTER_INVALID|TOO_LARGE)' | tail -1)"
   if [ -n "$code" ]; then
     printf 'policy\t%s\n' "$code"
   else
@@ -494,6 +494,9 @@ api_deliver() {
   API_DELIVERY_ERROR="GITHUB_API_UNAVAILABLE"
   command -v gh >/dev/null 2>&1 || return 1
   gh auth status >/dev/null 2>&1 || return 1
+  if [ "${CHINA_CHESS_R2_DELIVERY:-0}" = "1" ]; then
+    ensure_pymod boto3
+  fi
   echo "优先使用 GitHub Git Database API 投递 ${run_id}。"
   if output="$(py Scripts/local/publish_data_via_api.py --outbox "$run_id" 2>&1)"; then
     printf '%s\n' "$output"
@@ -561,7 +564,8 @@ commit_prepared_release() {
   run_id="$(basename "$RUN_DIR")"
   if [ "$PUSH" = "true" ]; then
     state "delivering" "投递 outbox 发布包到单写者 local-data 分支"
-    if ! deliver_outbox; then
+    if ! deliver_outbox || py "$RUN_MANAGER" outbox-list --status pending --plain |
+         awk -F '\t' -v id="$run_id" '$1==id {pending=1} END {exit !pending}'; then
       # Collection is already durable: a transport outage must not turn it
       # into a failed scrape or force the maintainer to recapture sources.
       DELIVERY_PENDING=true
@@ -571,7 +575,7 @@ commit_prepared_release() {
       return 0
     fi
     DATA_COMMITTED=false
-    PUSH_SUMMARY="已发布 $changed"
+    PUSH_SUMMARY="已投递 GitHub；待云端校验与上线确认（$changed）"
   else
     DATA_COMMITTED=false
     PUSH_SUMMARY="已提交 ${changed}；未推送（--no-push），发布包已保存到 outbox"

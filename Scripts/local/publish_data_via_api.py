@@ -16,6 +16,7 @@ import argparse
 import base64
 import concurrent.futures
 import hashlib
+import os
 import json
 import pathlib
 import re
@@ -103,6 +104,38 @@ def remote_tree_oids(repository: str, tree_sha: str) -> dict[str, str]:
         for item in payload.get("tree") or []
         if item.get("type") == "blob" and item.get("path") and item.get("sha")
     }
+
+
+def selected_tree_oids(repository: str, tree_sha: str, paths: list[str]) -> dict[str, str]:
+    """Walk only the immutable directories needed for this release."""
+    trie: dict = {}
+    for path in paths:
+        node = trie
+        for part in path.split("/"):
+            node = node.setdefault(part, {})
+    found: dict[str, str] = {}
+    cache: dict[str, dict] = {}
+
+    def walk(sha: str, wanted: dict, prefix: str = "") -> None:
+        if sha not in cache:
+            payload = api(repository, "GET", f"/git/trees/{sha}")
+            if payload.get("truncated") or not isinstance(payload.get("tree"), list):
+                raise SystemExit("API_DELIVERY_TREE_TRUNCATED: GitHub 未返回完整目录。")
+            cache[sha] = {row["path"]: row for row in payload["tree"]}
+        for name, children in wanted.items():
+            entry = cache[sha].get(name)
+            if entry is None:
+                continue
+            path = f"{prefix}{name}"
+            if children and entry.get("type") == "tree":
+                walk(entry["sha"], children, path + "/")
+            elif not children and entry.get("type") == "blob" and entry.get("mode") in {"100644", "100755"}:
+                found[path] = entry["sha"]
+            else:
+                raise SystemExit(f"RELEASE_PATH_INVALID: 远端路径不是预期的普通文件或目录：{path}")
+
+    walk(tree_sha, trie)
+    return found
 
 
 def upload_blobs(
@@ -282,7 +315,7 @@ def main() -> int:
     repository = repository_name()
     parent = api(repository, "GET", f"/git/ref/heads/{args.base_branch}")["object"]["sha"]
     base_tree = api(repository, "GET", f"/git/commits/{parent}")["tree"]["sha"]
-    current_tree = remote_tree_oids(repository, base_tree)
+    current_tree = selected_tree_oids(repository, base_tree, [item["path"] for item in files])
 
     prepared: list[tuple[dict, bytes | None, str | None]] = []
     conflicts: list[str] = []
@@ -295,7 +328,7 @@ def main() -> int:
             if not source.is_file():
                 raise SystemExit(f"API_DELIVERY_BLOCKED: outbox 缺少文件内容：{path}")
             content = source.read_bytes()
-            if hashlib.sha256(content).hexdigest() != item.get("sha256"):
+            if len(content) != item["bytes"] or hashlib.sha256(content).hexdigest() != item["sha256"]:
                 raise SystemExit(f"RELEASE_HASH_MISMATCH: outbox 文件与 manifest 哈希不符：{path}")
             candidate_oid = git_blob_oid_for_bytes(content)
 
@@ -346,9 +379,16 @@ def main() -> int:
     # Re-run the shared validator after adding the delivery baseline.
     files = run_manager.validate_manifest(manifest)
 
-    uploaded_blobs = upload_blobs(repository, entry, prepared, workers=max(1, args.workers))
+    r2_mode = os.environ.get("CHINA_CHESS_R2_DELIVERY") == "1"
+    if r2_mode:
+        import release_r2_transport
+        client, bucket = release_r2_transport.connect()
+        manifest[release_r2_transport.FIELD] = release_r2_transport.upload(prepared, client, bucket)
+        uploaded_blobs = {}
+    else:
+        uploaded_blobs = upload_blobs(repository, entry, prepared, workers=max(1, args.workers))
     tree_entries: list[dict] = []
-    for item, content, candidate_oid in prepared:
+    for item, content, candidate_oid in ([] if r2_mode else prepared):
         path = item["path"]
         if item["operation"] == "delete":
             tree_entries.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
@@ -385,13 +425,13 @@ def main() -> int:
         api(repository, "PATCH", ref_path, {"sha": commit["sha"], "force": True})
     else:
         api(repository, "POST", "/git/refs", {"ref": f"refs/heads/{args.data_branch}", "sha": commit["sha"]})
-    run_manager.outbox_update(run_id, "pushed", commit["sha"], "api", None)
+    run_manager.outbox_update(run_id, "pushed", commit["sha"], "r2-api" if r2_mode else "api", None)
     print(json.dumps({
         "branch": args.data_branch,
         "commit": commit["sha"],
         "runId": run_id,
         "files": len(files),
-        "transport": "github-git-database-api",
+        "transport": "r2-chunks" if r2_mode else "github-git-database-api",
     }, ensure_ascii=False))
     return 0
 
