@@ -155,6 +155,45 @@ def prepare_public_person(
     minimize_public_location(person)
 
 
+def prepare_event_people(
+    payload: dict[str, Any],
+    names: dict[str, str],
+    registry: dict[str, dict[str, Any]],
+) -> None:
+    """A name-only match must never assign one FIDE ID to two roster slots."""
+    people = [
+        person for collection in ("players", "standings")
+        for person in payload.get(collection, [])
+    ]
+    people.extend(
+        side for round_row in payload.get("rounds", [])
+        for pairing in round_row.get("pairings", [])
+        for key in ("white", "black")
+        if isinstance(side := pairing.get(key), dict)
+    )
+    candidates: list[tuple[dict[str, Any], str, str, bool]] = []
+    slots: dict[str, set[str]] = defaultdict(set)
+    explicit_slots: dict[str, set[str]] = defaultdict(set)
+    for person in people:
+        slot = clean(person.get("playerNo"))
+        explicit = clean(person.get("fideID"))
+        candidate = explicit or infer_fide_id(person, names)
+        if candidate and slot:
+            slots[candidate].add(slot)
+            if explicit:
+                explicit_slots[candidate].add(slot)
+        candidates.append((person, candidate, slot, bool(explicit)))
+    for person, candidate, slot, explicit in candidates:
+        confirmed = explicit_slots.get(candidate, set())
+        inferred_safe = len(slots.get(candidate, set())) <= 1 or (
+            len(confirmed) == 1 and slot in confirmed
+        )
+        if candidate and not explicit and inferred_safe:
+            person["fideID"] = candidate
+        apply_registry_identity(person, registry)
+        minimize_public_location(person)
+
+
 def game_fact_lookups() -> tuple[
     dict[tuple[str, str, tuple[str, str]], dict[str, Any]],
     dict[tuple[str, str, str], dict[str, Any]],
@@ -200,14 +239,17 @@ def event_archive_game_lookup() -> dict[tuple[str, str, str], dict[str, Any]]:
     return game_fact_lookups()[1]
 
 
-def attach_fide_id(side: dict[str, Any], names: dict[str, str]) -> None:
-    if side.get("fideID"):
-        return
+def infer_fide_id(side: dict[str, Any], names: dict[str, str]) -> str:
     for value in (side.get("chineseName"), side.get("name")):
         hit = names.get(normalize_name(value))
         if hit:
-            side["fideID"] = hit
-            return
+            return hit
+    return ""
+
+
+def attach_fide_id(side: dict[str, Any], names: dict[str, str]) -> None:
+    if not side.get("fideID") and (hit := infer_fide_id(side, names)):
+        side["fideID"] = hit
 
 
 # De-sourcing contract: public event details never carry source identity,
@@ -298,10 +340,6 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
         payload["chineseName"] = mapping.get("chinese_name") or None
         payload["title"] = clean(payload.get("sourceName")) or None
         payload["displayName"] = mapping.get("chinese_name") or payload.get("sourceName") or f"tnr{tid}"
-        for player in payload.get("players", []):
-            prepare_public_person(player, names, registry)
-        for standing in payload.get("standings", []):
-            prepare_public_person(standing, names, registry)
         # Structural gate: misparsed rounds (result "CHN", digit-only names)
         # are never published. Final standings stay; rounds are withheld and
         # visibly marked pending re-verification.
@@ -312,11 +350,10 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
             payload["withheldRounds"] = len(payload.get("rounds", []))
             payload["rounds"] = []
             totals["withheldRoundEvents"] = totals.get("withheldRoundEvents", 0) + 1
+        prepare_event_people(payload, names, registry)
         for round_row in payload.get("rounds", []):
             round_id = round_number(round_row.get("round"))
             for pairing in round_row.get("pairings", []):
-                prepare_public_person(pairing.get("white", {}), names, registry)
-                prepare_public_person(pairing.get("black", {}), names, registry)
                 key = (tid, round_id, tuple(sorted([
                     normalize_name(pairing.get("white", {}).get("name")),
                     normalize_name(pairing.get("black", {}).get("name")),
