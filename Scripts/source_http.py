@@ -12,6 +12,7 @@ import contextlib
 import datetime as dt
 import email.message
 import fcntl
+import http.client
 import json
 import os
 import pathlib
@@ -283,6 +284,11 @@ def fetch_bytes(
             last_error = error
             if error.code in {"VISIT_BUDGET_EXHAUSTED", "SOURCE_CIRCUIT_OPEN"}:
                 raise
+        except http.client.IncompleteRead as error:
+            # Never validate or cache a body that ended before Content-Length.
+            # Treat it like other transient delivery failures under the same
+            # retry/backoff budget and circuit breaker.
+            last_error = error
         except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError) as error:
             last_error = error
         if attempt < retries:

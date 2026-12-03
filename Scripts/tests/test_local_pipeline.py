@@ -621,6 +621,26 @@ class SourceRetryAccountingTests(unittest.TestCase):
                 4,
             )
 
+    def test_truncated_body_is_retried_without_validating_partial_bytes(self):
+        incomplete = mock.MagicMock()
+        incomplete.__enter__.return_value.read.side_effect = source_http.http.client.IncompleteRead(b"partial", 10)
+        complete = mock.MagicMock()
+        response = complete.__enter__.return_value
+        response.read.return_value = b"<html>complete</html>"
+        response.geturl.return_value = "https://chess-results.com/tnr999001.aspx"
+        response.headers.get.return_value = "text/html"
+        validator = mock.Mock()
+        with mock.patch.object(source_http, "require_local_collector"), \
+             mock.patch.object(source_http, "_reserve_request"), \
+             mock.patch.object(source_http.urllib.request, "urlopen", side_effect=[incomplete, complete]), \
+             mock.patch.object(source_http, "_record_result") as record, \
+             mock.patch.object(source_http.time, "sleep") as wait:
+            body, _, _ = source_http.fetch_bytes(response.geturl.return_value, retries=1, validator=validator)
+        self.assertEqual(body, response.read.return_value)
+        validator.assert_called_once_with(body, response.headers)
+        record.assert_called_once_with("chess-results", True)
+        wait.assert_called_once()
+
     def test_internal_retries_count_as_one_circuit_failure(self) -> None:
         error = source_http.urllib.error.URLError("synthetic network outage")
         with mock.patch.object(source_http, "require_local_collector"), \
