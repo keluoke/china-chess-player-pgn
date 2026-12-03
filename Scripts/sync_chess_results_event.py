@@ -250,6 +250,28 @@ def extract_event_dates(*parsers: TableParser) -> tuple[str, str]:
     single = labelled(r"tournament\s+date|event\s+date|赛事日期|比赛日期")
     return date_begin or single, date_end or single
 
+ROUND_DATE_RE = re.compile(rf"\bRound\s+(\d{{1,2}})\s+on\s+({DATE_TOKEN})(?![\d./-])", re.IGNORECASE)
+
+
+def round_date_range(expected_rounds: int, round_pages: list[TableParser]) -> tuple[str, str]:
+    """Use the complete, chronological schedule of the parsed round pages only."""
+    dates: dict[int, set[str]] = {}
+    for parser in round_pages:
+        for match in ROUND_DATE_RE.finditer(clean(" ".join(parser.text_parts))):
+            number = int(match.group(1))
+            if 1 <= number <= expected_rounds:
+                dates.setdefault(number, set()).add(normalize_event_date(match.group(2)))
+    ordered = []
+    for number in range(1, expected_rounds + 1):
+        values = dates.get(number, set())
+        if len(values) != 1 or "" in values:
+            return "", ""
+        ordered.append(next(iter(values)))
+    if not ordered or ordered != sorted(ordered):
+        return "", ""
+    return ordered[0], ordered[-1]
+
+
 
 def page_url(tournament_id: str, art: int, round_no: int | None) -> str:
     if art == TOURNAMENT_DETAILS_ART:
@@ -1046,6 +1068,7 @@ class EventCollector:
         error_code = ""
         failed_page = ""
         round_rows: list[dict[str, Any]] = []
+        dated_round_pages: list[TableParser] = []
         if not rounds:
             status, error_code = "partial", "ROUND_COUNT_UNKNOWN"
         else:
@@ -1118,7 +1141,11 @@ class EventCollector:
                         failed_page=kind,
                     )
                 self.pages_parsed += 1
+                if not date_begin and not date_end and round_page not in dated_round_pages:
+                    dated_round_pages.append(round_page)
                 round_rows.append({"round": round_no, "sourceURL": round_url, "pairings": pairings})
+        if status == "complete" and not date_begin and not date_end:
+            date_begin, date_end = round_date_range(rounds, dated_round_pages)
         if status == "partial" and not round_rows:
             event_format = event_format if event_format == "team" else "standings-only"
 

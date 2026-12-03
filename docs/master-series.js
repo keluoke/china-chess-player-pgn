@@ -121,7 +121,7 @@ function coverageText(group) {
   const played = group.playedGames;
   if (group.pgnStatus === "none") return "0 盘归档";
   if (archived == null && played == null) return "盘数待核";
-  if (played) return `${formatNumber(archived)} / ${formatNumber(played)} 盘 · 全台 ${group.allBoardCoveragePercent ?? 0}%`;
+  if (played && Number.isInteger(group.playableMatchedPairings)) return `${formatNumber(group.playableMatchedPairings)} / ${formatNumber(played)} 盘可复盘 · ${group.allBoardCoveragePercent}%`;
   return `${formatNumber(archived)} 盘归档`;
 }
 

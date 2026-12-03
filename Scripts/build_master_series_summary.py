@@ -108,6 +108,8 @@ def group_row(event: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
     archived = as_int(counts.get("archivedGames"))
     played = as_int(counts.get("playedGames"))
     category = pgn_category(report)
+    # Archive entries may include the same pairing from multiple sources.
+    playable_pairings = as_int(counts.get("playableMatchedPairings"))
     tournament_id = str(event.get("tournamentID") or "").strip()
     route_id = tournament_id or str(event.get("id") or "").strip()
     return {
@@ -126,8 +128,9 @@ def group_row(event: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
         "playableGames": counts.get("playableArchivedGames"),
         "excludedGames": counts.get("excludedArchivedGames"),
         "archivedGames": archived,
+        "playableMatchedPairings": playable_pairings,
         "playedGames": played,
-        "allBoardCoveragePercent": coverage_percent(archived, played),
+        "allBoardCoveragePercent": coverage_percent(playable_pairings, played),
     }
 
 

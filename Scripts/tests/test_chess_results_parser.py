@@ -115,6 +115,17 @@ class ParserMatrixTests(unittest.TestCase):
         )
         self.assertEqual(sce.extract_event_dates(page), ("", ""))
 
+    def test_round_schedule_fallback_rejects_incomplete_or_conflicting_dates(self):
+        parse = lambda text: sce.parse_html(text, "https://chess-results.com/tnr1234.aspx")
+        first = parse("<h3>Round 1 on 2026/11/06 at 8:00</h3><p>Last update 08.11.2026</p>")
+        second = parse("<h3>Round 2 on 2026/11/08 at 8:00</h3>")
+        conflict = parse("<h3>Round 2 on 2026/11/07 at 8:00</h3>")
+        reverse = parse("<h3>Round 2 on 2026/11/05 at 8:00</h3>")
+        self.assertEqual(sce.round_date_range(2, [first, second]), ("2026-11-06", "2026-11-08"))
+        for pages in ([first], [first, second, conflict], [first, reverse]):
+            self.assertEqual(sce.round_date_range(2, pages), ("", ""))
+
+
     def test_navigation_rows_do_not_make_an_empty_round_a_layout_change(self) -> None:
         page = sce.parse_html(
             """

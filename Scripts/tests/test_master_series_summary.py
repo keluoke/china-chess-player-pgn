@@ -80,7 +80,7 @@ class MasterSeriesSummaryTests(unittest.TestCase):
         self.assertEqual(row["groupLabel"], "组别待核")
         self.assertTrue(row["groupLabelPending"])
         self.assertEqual(row["pgnStatus"], "partial")
-        self.assertEqual(row["allBoardCoveragePercent"], 10.0)
+        self.assertIsNone(row["allBoardCoveragePercent"])
 
     def test_station_aliases_and_canonical_ids_prevent_double_counting(self):
         public = {"events": [
@@ -99,6 +99,19 @@ class MasterSeriesSummaryTests(unittest.TestCase):
         stations = {station["station"]: station["groupCount"] for station in year_2025["stations"]}
         self.assertEqual(stations, {"吉安站": 2, "上海站·青浦杯": 2})
         self.assertTrue(all("_canonicalEventID" not in group for station in year_2025["stations"] for group in station["groups"]))
+
+    def test_verified_station_translations_and_replay_coverage(self):
+        for city, expected in (("Changsha", "长沙站"), ("Xinghua", "兴化站"),
+                               ("Turpan", "吐鲁番站"), ("Daqing", "大庆站")):
+            with self.subTest(city=city):
+                official = event(40, 2026, f"2026 National CCA Master Tournament - Open ({city} Station)")
+                coverage = report(40, "source-published-complete", 180, 150)
+                coverage["counts"]["playableMatchedPairings"] = 90
+                row = summary.group_row(official, coverage)
+                self.assertEqual((row["station"], row["groupLabel"]), (expected, "公开组"))
+                self.assertEqual(row["archivedGames"], 180)
+                self.assertEqual(row["playableMatchedPairings"], 90)
+                self.assertEqual(row["allBoardCoveragePercent"], 60.0)
 
     def test_frontend_refresh_is_cache_busted_and_accessible(self):
         script = (ROOT / "docs" / "master-series.js").read_text(encoding="utf-8")
