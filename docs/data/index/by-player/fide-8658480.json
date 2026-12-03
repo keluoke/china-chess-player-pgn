@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261201T220148Z-6e1be318",
-  "generatedAt": "2026-12-01T22:11:21+00:00",
+  "snapshotId": "20261203T070432Z-5656928b",
+  "generatedAt": "2026-12-03T07:12:23+00:00",
   "player": {
     "fideID": "8658480",
     "id": "fide-8658480",
@@ -19,17 +19,18 @@
     ]
   },
   "totals": {
-    "games": 13,
-    "archivedGames": 13,
-    "playableGames": 13,
+    "games": 15,
+    "archivedGames": 15,
+    "playableGames": 15,
     "excludedGames": 0,
-    "events": 3,
-    "pgnEvents": 3,
+    "events": 4,
+    "pgnEvents": 4,
     "participationEvents": 4,
-    "packages": 2,
-    "bytes": 55630,
+    "packages": 3,
+    "bytes": 73615,
     "stages": {
-      "U10": 13
+      "U10": 13,
+      "U12": 2
     }
   },
   "packages": [
@@ -37,13 +38,14 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-8658480/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/cc/cc49c02dae2245e1511f8c7436642e03e7ae91b8d4b54afdcdd859d198300ff2.pgn",
-      "objectPath": "data/pgn/objects/sha256/cc/cc49c02dae2245e1511f8c7436642e03e7ae91b8d4b54afdcdd859d198300ff2.pgn",
-      "gameCount": 13,
-      "pgnBytes": 27815,
-      "sha256": "cc49c02dae2245e1511f8c7436642e03e7ae91b8d4b54afdcdd859d198300ff2",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/5b/5b5f98c8fc067b3896dfd8aa5a7811a69a4bb2b75615b6e9b381dbb573ca4a0b.pgn",
+      "objectPath": "data/pgn/objects/sha256/5b/5b5f98c8fc067b3896dfd8aa5a7811a69a4bb2b75615b6e9b381dbb573ca4a0b.pgn",
+      "gameCount": 15,
+      "pgnBytes": 36761,
+      "sha256": "5b5f98c8fc067b3896dfd8aa5a7811a69a4bb2b75615b6e9b381dbb573ca4a0b",
       "stages": {
-        "U10": 13
+        "U10": 13,
+        "U12": 2
       },
       "sources": [
         "Lichess Broadcasts",
@@ -66,9 +68,41 @@
         "Lichess Broadcasts",
         "Static PGN"
       ]
+    },
+    {
+      "id": "U12",
+      "label": "U12 PGN",
+      "pgnPath": "data/pgn/by-player/fide-8658480/U12.pgn",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/e3/e36e99b20c95de18a276d0d4e31af2355d9f7ecff9c89a99c312e906de6bbbca.pgn",
+      "objectPath": "data/pgn/objects/sha256/e3/e36e99b20c95de18a276d0d4e31af2355d9f7ecff9c89a99c312e906de6bbbca.pgn",
+      "gameCount": 2,
+      "pgnBytes": 9039,
+      "sha256": "e36e99b20c95de18a276d0d4e31af2355d9f7ecff9c89a99c312e906de6bbbca",
+      "stages": {
+        "U12": 2
+      },
+      "sources": [
+        "Lichess Broadcasts"
+      ]
     }
   ],
   "events": [
+    {
+      "id": "ev-9e1735c442d2e63c",
+      "source": "Lichess Broadcasts",
+      "name": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-23",
+      "tournamentID": "",
+      "canonicalEventID": null,
+      "stage": "U12",
+      "naturalStage": "U12",
+      "eventStage": "",
+      "gameCount": 2,
+      "results": {
+        "0-1": 2
+      },
+      "nameTranslationPending": false
+    },
     {
       "id": "static-pgn:1214374",
       "source": "Static PGN",
@@ -122,6 +156,60 @@
     }
   ],
   "games": [
+    {
+      "id": "229552433aeed5cda7bf20404bfcabf6c35a95da383fbe212acba0206ab23423",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-23",
+      "white": "Liu, Haolin",
+      "black": "Zhou, Haocheng",
+      "result": "0-1",
+      "source": "Lichess Broadcasts",
+      "round": "1",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "229552433aeed5cda7bf20404bfcabf6c35a95da383fbe212acba0206ab23423",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 84,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "3575b477ad8dd7d471795cfbe8a4a440c192afe676189c78c4725bd1e9f90a79",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-23",
+      "white": "Liu, Haolin",
+      "black": "Nie, Mingchen",
+      "result": "0-1",
+      "source": "Lichess Broadcasts",
+      "round": "3",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "3575b477ad8dd7d471795cfbe8a4a440c192afe676189c78c4725bd1e9f90a79",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 84,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "126b359c7448d6596289074b3feed2fe82e858ba634f1ce9baf641fddbe46e04",
       "event": "赛事 1214374",

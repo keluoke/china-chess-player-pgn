@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261201T220148Z-6e1be318",
-  "generatedAt": "2026-12-01T22:11:21+00:00",
+  "snapshotId": "20261203T070432Z-5656928b",
+  "generatedAt": "2026-12-03T07:12:23+00:00",
   "player": {
     "fideID": "8663688",
     "id": "fide-8663688",
@@ -20,17 +20,18 @@
     ]
   },
   "totals": {
-    "games": 11,
-    "archivedGames": 11,
-    "playableGames": 10,
+    "games": 14,
+    "archivedGames": 14,
+    "playableGames": 13,
     "excludedGames": 1,
-    "events": 1,
-    "pgnEvents": 1,
+    "events": 2,
+    "pgnEvents": 2,
     "participationEvents": 7,
-    "packages": 2,
-    "bytes": 15413,
+    "packages": 3,
+    "bytes": 53176,
     "stages": {
-      "U8": 11
+      "U8": 11,
+      "U10": 3
     }
   },
   "packages": [
@@ -38,15 +39,17 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-8663688/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/b8/b8b73df8ff3253a4abcb1821fb3825ccfbe644dcc8ba74afda480fd4444447c0.pgn",
-      "objectPath": "data/pgn/objects/sha256/b8/b8b73df8ff3253a4abcb1821fb3825ccfbe644dcc8ba74afda480fd4444447c0.pgn",
-      "gameCount": 10,
-      "pgnBytes": 7707,
-      "sha256": "b8b73df8ff3253a4abcb1821fb3825ccfbe644dcc8ba74afda480fd4444447c0",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/3a/3aa4a50d717688d788f5a53b8f29cfa500055e6bb8086e72f75542d060cf0b87.pgn",
+      "objectPath": "data/pgn/objects/sha256/3a/3aa4a50d717688d788f5a53b8f29cfa500055e6bb8086e72f75542d060cf0b87.pgn",
+      "gameCount": 13,
+      "pgnBytes": 26542,
+      "sha256": "3aa4a50d717688d788f5a53b8f29cfa500055e6bb8086e72f75542d060cf0b87",
       "stages": {
-        "U8": 10
+        "U8": 10,
+        "U10": 3
       },
       "sources": [
+        "Lichess Broadcasts",
         "Static PGN"
       ]
     },
@@ -65,9 +68,42 @@
       "sources": [
         "Static PGN"
       ]
+    },
+    {
+      "id": "U10",
+      "label": "U10 PGN",
+      "pgnPath": "data/pgn/by-player/fide-8663688/U10.pgn",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/18/18d34fd9ecca8481ff4d704e2bc09e1a4169c57881b47569d213dbe8162ef934.pgn",
+      "objectPath": "data/pgn/objects/sha256/18/18d34fd9ecca8481ff4d704e2bc09e1a4169c57881b47569d213dbe8162ef934.pgn",
+      "gameCount": 3,
+      "pgnBytes": 18928,
+      "sha256": "18d34fd9ecca8481ff4d704e2bc09e1a4169c57881b47569d213dbe8162ef934",
+      "stages": {
+        "U10": 3
+      },
+      "sources": [
+        "Lichess Broadcasts"
+      ]
     }
   ],
   "events": [
+    {
+      "id": "ev-da3ee6a67c31149d",
+      "source": "Lichess Broadcasts",
+      "name": "2026年全国国际象棋棋协大师赛 (长沙站)",
+      "date": "2026-11-07",
+      "tournamentID": "",
+      "canonicalEventID": null,
+      "stage": "U10",
+      "naturalStage": "U10",
+      "eventStage": "",
+      "gameCount": 3,
+      "results": {
+        "0-1": 2,
+        "1-0": 1
+      },
+      "nameTranslationPending": false
+    },
     {
       "id": "static-pgn:1210268",
       "source": "Static PGN",
@@ -88,6 +124,87 @@
     }
   ],
   "games": [
+    {
+      "id": "a3da1e6ebc54998617ab3f9520bb804cd3184eba8b65e1358ae4435c6488d2c9",
+      "event": "2026年全国国际象棋棋协大师赛 (长沙站)",
+      "date": "2026-11-07",
+      "white": "Huang, Kaijin",
+      "black": "Weiye, Cheng",
+      "result": "0-1",
+      "source": "Lichess Broadcasts",
+      "round": "4",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U10/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U10/games.json",
+      "sha256": "a3da1e6ebc54998617ab3f9520bb804cd3184eba8b65e1358ae4435c6488d2c9",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 128,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "f811eeb1dcbfc8a6f25cc4f7539038c6d9a4e32d104e540e15797044d39c7ce6",
+      "event": "2026年全国国际象棋棋协大师赛 (长沙站)",
+      "date": "2026-11-07",
+      "white": "Huang, Kaijin",
+      "black": "Lei, Yangguang",
+      "result": "1-0",
+      "source": "Lichess Broadcasts",
+      "round": "7",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U10/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U10/games.json",
+      "sha256": "f811eeb1dcbfc8a6f25cc4f7539038c6d9a4e32d104e540e15797044d39c7ce6",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 129,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "e1710ef1261a84af05b61ba215bea01859954f94c645b6574aa63fc8228162ad",
+      "event": "2026年全国国际象棋棋协大师赛 (长沙站)",
+      "date": "2026-11-07",
+      "white": "Huang, Kaijin",
+      "black": "Bai, Moxuan",
+      "result": "0-1",
+      "source": "Lichess Broadcasts",
+      "round": "8",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U10/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U10/games.json",
+      "sha256": "e1710ef1261a84af05b61ba215bea01859954f94c645b6574aa63fc8228162ad",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 126,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "7117371d8cfc3430ba5d8c136ab0b7cec1791de70c11bf33609a42aa59dfda4a",
       "event": "2025 China Youth Rapid Championship(U8)",

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261201T220148Z-6e1be318",
-  "generatedAt": "2026-12-01T22:11:21+00:00",
+  "snapshotId": "20261203T070432Z-5656928b",
+  "generatedAt": "2026-12-03T07:12:23+00:00",
   "player": {
     "fideID": "8650101",
     "id": "fide-8650101",
@@ -22,18 +22,19 @@
     ]
   },
   "totals": {
-    "games": 58,
-    "archivedGames": 58,
-    "playableGames": 58,
+    "games": 64,
+    "archivedGames": 64,
+    "playableGames": 64,
     "excludedGames": 0,
-    "events": 8,
-    "pgnEvents": 8,
+    "events": 9,
+    "pgnEvents": 9,
     "participationEvents": 8,
-    "packages": 3,
-    "bytes": 269738,
+    "packages": 4,
+    "bytes": 339021,
     "stages": {
       "U8": 2,
-      "U10": 56
+      "U10": 56,
+      "U12": 6
     }
   },
   "packages": [
@@ -41,14 +42,15 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-8650101/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/15/15ef938a04752621200dd8a8651cbc6fa6f4ae5403ad2172091ac33c2ccf28f7.pgn",
-      "objectPath": "data/pgn/objects/sha256/15/15ef938a04752621200dd8a8651cbc6fa6f4ae5403ad2172091ac33c2ccf28f7.pgn",
-      "gameCount": 58,
-      "pgnBytes": 134823,
-      "sha256": "15ef938a04752621200dd8a8651cbc6fa6f4ae5403ad2172091ac33c2ccf28f7",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/4b/4b5cb9a19461c8ac2b5425cc79df25cee02d14250f30e474d4bc0497b720765b.pgn",
+      "objectPath": "data/pgn/objects/sha256/4b/4b5cb9a19461c8ac2b5425cc79df25cee02d14250f30e474d4bc0497b720765b.pgn",
+      "gameCount": 64,
+      "pgnBytes": 169418,
+      "sha256": "4b5cb9a19461c8ac2b5425cc79df25cee02d14250f30e474d4bc0497b720765b",
       "stages": {
         "U8": 2,
-        "U10": 56
+        "U10": 56,
+        "U12": 6
       },
       "sources": [
         "Lichess Broadcasts",
@@ -87,9 +89,43 @@
         "Lichess Broadcasts",
         "Static PGN"
       ]
+    },
+    {
+      "id": "U12",
+      "label": "U12 PGN",
+      "pgnPath": "data/pgn/by-player/fide-8650101/U12.pgn",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/f5/f50f318e1af861c1169fcb302e602c9ca7df9104910e4ab00ccd5bb4588a3fc0.pgn",
+      "objectPath": "data/pgn/objects/sha256/f5/f50f318e1af861c1169fcb302e602c9ca7df9104910e4ab00ccd5bb4588a3fc0.pgn",
+      "gameCount": 6,
+      "pgnBytes": 34688,
+      "sha256": "f50f318e1af861c1169fcb302e602c9ca7df9104910e4ab00ccd5bb4588a3fc0",
+      "stages": {
+        "U12": 6
+      },
+      "sources": [
+        "Lichess Broadcasts"
+      ]
     }
   ],
   "events": [
+    {
+      "id": "ev-809242b0adcfa70f",
+      "source": "Lichess Broadcasts",
+      "name": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-25",
+      "tournamentID": "",
+      "canonicalEventID": null,
+      "stage": "U12",
+      "naturalStage": "U12",
+      "eventStage": "",
+      "gameCount": 6,
+      "results": {
+        "1/2-1/2": 3,
+        "1-0": 2,
+        "0-1": 1
+      },
+      "nameTranslationPending": false
+    },
     {
       "id": "lichess-broadcasts:1323488",
       "source": "Lichess Broadcasts",
@@ -234,6 +270,168 @@
     }
   ],
   "games": [
+    {
+      "id": "e44abe4fe9140a179e619917dbec1d6bf71077db6aa321d571365a9372dcc905",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-25",
+      "white": "Hao, Qingshi",
+      "black": "Yao, Yichen",
+      "result": "1/2-1/2",
+      "source": "Lichess Broadcasts",
+      "round": "9",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "e44abe4fe9140a179e619917dbec1d6bf71077db6aa321d571365a9372dcc905",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 92,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "55ea3e71d6c9097e93489309a8db7aef675f2f375a800e354de6634790d74c11",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-24",
+      "white": "Tang, Tianrui",
+      "black": "Hao, Qingshi",
+      "result": "1/2-1/2",
+      "source": "Lichess Broadcasts",
+      "round": "8",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "black",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "55ea3e71d6c9097e93489309a8db7aef675f2f375a800e354de6634790d74c11",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 100,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "f8d237d63409a96c0566bf8cad662f6b3b73da75da177bc9dd2ccc2b7f1cd471",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-23",
+      "white": "wais ahmad",
+      "black": "Hao, Qingshi",
+      "result": "1-0",
+      "source": "Lichess Broadcasts",
+      "round": "3",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "black",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "f8d237d63409a96c0566bf8cad662f6b3b73da75da177bc9dd2ccc2b7f1cd471",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 129,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "198b66f6b8840beb9db1d98334829b8a57fd49f0b0d52758ac398e5957b83c4e",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-23",
+      "white": "Hao, Qingshi",
+      "black": "Xing, Haoming",
+      "result": "0-1",
+      "source": "Lichess Broadcasts",
+      "round": "4",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "198b66f6b8840beb9db1d98334829b8a57fd49f0b0d52758ac398e5957b83c4e",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 118,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "02e8c6c1f041c4041a050683c34f7b5f8031c45a1d5d81425c3ce421837ba8e7",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-23",
+      "white": "Hao, Qingshi",
+      "black": "Li, Tianbo",
+      "result": "1/2-1/2",
+      "source": "Lichess Broadcasts",
+      "round": "2",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "02e8c6c1f041c4041a050683c34f7b5f8031c45a1d5d81425c3ce421837ba8e7",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 95,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "ab52ead99b86f48d2b917442621e7952222fd5b8d815bf8f047e419b0e686554",
+      "event": "2026年全国国际象棋棋协大师赛 (大庆站)",
+      "date": "2026-10-23",
+      "white": "Hao, Qingshi",
+      "black": "Du, Ke",
+      "result": "1-0",
+      "source": "Lichess Broadcasts",
+      "round": "1",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "sourcePgnPath": "data/bulk/youth/pgn/U12/lichess-broadcast-youth.pgn",
+      "sourceIndexPath": "data/bulk/youth/index/U12/games.json",
+      "sha256": "ab52ead99b86f48d2b917442621e7952222fd5b8d815bf8f047e419b0e686554",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 147,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "f5b196ac591a8bed3654b4369eac9ed60866554b21b76a05586ac1edfd0aef62",
       "event": "2025年全国国际象棋棋协大师赛(北京站)",
