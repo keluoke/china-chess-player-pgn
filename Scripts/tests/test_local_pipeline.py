@@ -2613,7 +2613,6 @@ class SourceHTTPTests(unittest.TestCase):
             "schemaVersion": 1,
             "providers": {
                 "fide": {
-                    # datetime.date.today() observes the patched epoch below.
                     "date": "1970-01-01",
                     "requests": 1,
                     "consecutiveFailures": 0,
@@ -2629,11 +2628,15 @@ class SourceHTTPTests(unittest.TestCase):
             yield pathlib.Path("unused"), ledger
             events.append("lock-exit")
 
+        # libc's date.today() does not necessarily consult Python's time.time.
+        today = source_http.dt.date(1970, 1, 1)
         with (
             mock.patch.object(source_http, "_locked_ledger", side_effect=locked),
+            mock.patch.object(source_http.dt, "date", wraps=source_http.dt.date) as calendar,
             mock.patch.object(source_http.time, "time", return_value=100.0),
             mock.patch.object(source_http.time, "sleep", side_effect=lambda _wait: events.append("sleep")),
         ):
+            calendar.today.return_value = today
             source_http._reserve_request("fide")
         self.assertEqual(events, ["lock-enter", "lock-exit", "sleep"])
         self.assertEqual(ledger["providers"]["fide"]["lastRequestAt"], 101.0)
