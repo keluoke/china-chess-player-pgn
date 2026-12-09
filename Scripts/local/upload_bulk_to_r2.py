@@ -167,6 +167,8 @@ def main() -> int:
                 "headers": ["*"],
                 "methods": ["GET", "HEAD"],
                 "origins": [
+                    "https://chessdb.aigclabs.cc",
+                    "https://db.chessdiff.com",
                     "https://4chess.cc",
                     "https://www.4chess.cc",
                     "https://china-chess-player-pgn.pages.dev",

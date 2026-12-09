@@ -11,7 +11,7 @@ from urllib.parse import urljoin
 from build_static_player_pgn import split_pgn_games
 from game_quality import inspect_game
 
-ORIGINS = ['https://chessdb.aigclabs.cc', 'https://4chess.cc', 'https://www.4chess.cc', 'https://china-chess-player-pgn.pages.dev']
+ORIGINS = ['https://chessdb.aigclabs.cc', 'https://db.chessdiff.com', 'https://4chess.cc', 'https://www.4chess.cc', 'https://china-chess-player-pgn.pages.dev']
 CORS_SAMPLE = 'https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/89/89a3aff2273c5fd7fe05a69e8db5828212865b7286b31d2f5434343e07a563b1.pgn'
 
 def fetch(url, *, method='GET', origin=None, expected=200):
