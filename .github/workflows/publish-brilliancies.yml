@@ -62,7 +62,7 @@ jobs:
   publish:
     needs: adjudicate
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 19
     permissions:
       contents: write
       actions: write
@@ -79,6 +79,11 @@ jobs:
         with:
           name: brilliancy-release
           path: ${{ runner.temp }}/brilliancy-release
+      - name: Report original-game checks before fast-forward (non-blocking)
+        id: archive_shadow
+        continue-on-error: true
+        timeout-minutes: 4
+        run: timeout 210s python3 -B .github/scripts/brilliancy_archive_shadow.py preflight "$RUNNER_TEMP/brilliancy-release"
       - name: Verify policy and exact package, then fast-forward main
         id: publish
         env:
@@ -90,4 +95,4 @@ jobs:
         with:
           workflow: rebuild-indexes.yml
           token: ${{ github.token }}
-          workflow_inputs: '{"target_sha":"${{ steps.publish.outputs.target_sha }}"}'
+          workflow_inputs: '{"target_sha":"${{ steps.publish.outputs.target_sha }}","brilliancy_shadow_reference":"${{ steps.archive_shadow.outputs.reference }}"}'

@@ -38,6 +38,10 @@ on:
         description: Exact main commit whose inputs must be included in the rebuilt snapshot.
         required: true
         type: string
+      brilliancy_shadow_reference:
+        description: Optional report-only checksum of the pre-push reference inputs.
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -114,6 +118,15 @@ jobs:
       - name: Rebuild derived indexes
         if: steps.dedup.outputs.built != 'true'
         uses: ./.github/actions/rebuild-indexes
+
+      - name: Compare pre-push reference against actual rebuilt archive (non-blocking)
+        if: github.event_name == 'workflow_dispatch' && steps.dedup.outputs.built != 'true' && inputs.brilliancy_shadow_reference != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          SHADOW_REFERENCE: ${{ inputs.brilliancy_shadow_reference }}
+          REQUESTED_SHA: ${{ inputs.target_sha }}
+        run: python3 -B .github/scripts/brilliancy_archive_shadow.py compare --reference "$SHADOW_REFERENCE" --requested "$REQUESTED_SHA"
 
       - name: Upload and certify full player PGN snapshot in R2
         if: steps.dedup.outputs.built != 'true'
