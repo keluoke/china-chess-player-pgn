@@ -7,7 +7,7 @@ import unittest
 import chess.pgn
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'Scripts'))
-from brilliancy_archive import matching_games, choose_game
+from brilliancy_archive import matching_games, choose_game, apply_reviewed_date
 from build_static_player_pgn import game_fingerprint, stable_game_hash
 
 
@@ -40,6 +40,29 @@ class BrilliancyArchiveTests(unittest.TestCase):
         different=other.replace('2026.01.01','2026.01.02')
         with self.assertRaisesRegex(ValueError,'NOT_UNIQUE'):
             choose_game(candidate,{stable_game_hash(x):x for x in (raw,different)})
+
+
+    def test_reviewed_date_uses_original_date_without_changing_candidate_moves(self):
+        raw = ('[Event "Synthetic"]\n[EventDate "2026.01.01"]\n[Date "2026.01.02"]\n'
+               '[White "Alpha"]\n[Black "Beta"]\n[Result "*"]\n\n1. e4 e5 *')
+        digest = stable_game_hash(raw)
+        candidate = {
+            'id': 'br-fixture', 'event': {'date': '2026.01.01'},
+            'game': {'id': 'prior', 'initialFen': chess.Board().fen(),
+                     'movesUci': ['e2e4', 'e7e5'], 'result': '*'},
+        }
+        proof = {'from': '2026.01.01', 'to': '2026.01.02', 'archiveSha256': digest}
+        with self.assertRaisesRegex(ValueError, 'PROOF_MISMATCH'):
+            apply_reviewed_date(candidate, {digest: raw.replace('2026.01.02', '2026.01.03')}, proof)
+        self.assertEqual(candidate['event']['date'], '2026.01.01')
+        with self.assertRaisesRegex(ValueError, 'NOT_UNIQUE'):
+            apply_reviewed_date(
+                {**candidate, 'game': {**candidate['game'], 'movesUci': ['d2d4', 'd7d5']}}, {digest: raw}, proof)
+        apply_reviewed_date(candidate, {digest: raw}, proof)
+        self.assertEqual(candidate['event']['date'], '2026.01.02')
+        self.assertEqual(candidate['game']['id'], digest)
+        self.assertEqual(candidate['game']['movesUci'], ['e2e4', 'e7e5'])
+        apply_reviewed_date(candidate, {digest: raw}, proof)
 
 
 if __name__=='__main__':unittest.main()

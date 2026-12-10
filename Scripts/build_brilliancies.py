@@ -329,6 +329,7 @@ def build(root: pathlib.Path = ROOT, sid: Optional[str] = None,
     target_api_dir = root / "docs/api/v1/brilliancies"
 
     registry = load_registry(registry_players)
+    date_corrections = brilliancy_archive.load_date_corrections(root)
 
     # Load curated data
     if not curated_path.is_file():
@@ -438,6 +439,8 @@ def build(root: pathlib.Path = ROOT, sid: Optional[str] = None,
             if global_archive_cache is None:
                 global_archive_cache = brilliancy_archive.matching_games(root, wanted_fingerprints, archive_games)
             matches = global_archive_cache.get(item["game"]["fingerprint"], {})
+        if b_id in date_corrections:
+            brilliancy_archive.apply_reviewed_date(item, matches, date_corrections[b_id])
         if matches and item["game"]["id"] not in matches:
             item["game"]["id"] = brilliancy_archive.choose_game(item, matches)
         if matches:

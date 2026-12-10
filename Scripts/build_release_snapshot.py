@@ -127,6 +127,7 @@ def output_facts() -> list[dict]:
         ROOT / "data/manual/player-identity-links.csv",
         ROOT / "data/manual/presentation-disputes.csv",
         ROOT / "data/manual/brilliancies/curated.json",
+        ROOT / "data/manual/brilliancies/archive-date-corrections.json",
     ]
     approved_dir = ROOT / "data/generated/brilliancies-approved"
     for directory, pattern in ((ROOT / 'docs/data/brilliancies/shards', '*.json'),

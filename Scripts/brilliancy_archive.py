@@ -4,10 +4,55 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 import io
+import json
 import re
 import chess.pgn
 
 import build_static_player_pgn as pgn_helper
+
+
+DATE_CORRECTIONS = Path("data/manual/brilliancies/archive-date-corrections.json")
+
+
+def load_date_corrections(root: Path) -> dict:
+    path = root / DATE_CORRECTIONS
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    rows = obj.get("items") if isinstance(obj, dict) else None
+    if not isinstance(rows, dict) or obj.get("schemaVersion") != 1:
+        raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
+    for item_id, row in rows.items():
+        if (not re.fullmatch(r"br-[0-9a-f]{64}", item_id)
+                or not isinstance(row, dict)
+                or set(row) != {"from", "to", "archiveSha256"}
+                or not all(isinstance(v, str) for v in row.values())
+                or not re.fullmatch(r"[0-9a-f]{64}", row["archiveSha256"])
+                or row["from"] == row["to"]
+                or any(not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", row[k]) for k in ("from", "to"))):
+            raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
+    return rows
+
+
+def apply_reviewed_date(item: dict, matches: dict[str, str], correction: dict) -> None:
+    """Verify both dates from the exact original, then run the normal rebind gate."""
+    expected = correction["archiveSha256"]
+    raw = matches.get(expected)
+    when = item.get("event", {}).get("date")
+    if (not raw or pgn_helper.stable_game_hash(raw) != expected
+            or when not in (correction["from"], correction["to"])):
+        raise ValueError(f"BRILLIANCY_ARCHIVE_DATE_PROOF_MISMATCH: {item['id']}")
+    headers = pgn_helper.pgn_headers(raw)
+    if headers.get("EventDate") != correction["from"] or headers.get("Date") != correction["to"]:
+        raise ValueError(f"BRILLIANCY_ARCHIVE_DATE_PROOF_MISMATCH: {item['id']}")
+    proposed = {**item, "event": {**item["event"], "date": correction["to"]}}
+    if choose_game(proposed, matches) != expected:
+        raise ValueError(f"BRILLIANCY_ARCHIVE_DATE_PROOF_NOT_UNIQUE: {item['id']}")
+    # Update the projection only, never the approved data or engine proof.
+    item["event"] = proposed["event"]
+    item["game"]["id"] = expected
 
 
 def move_signature(value: str) -> str:
