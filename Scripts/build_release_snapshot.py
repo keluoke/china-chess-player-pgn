@@ -229,7 +229,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-registry-aliases", action="store_true")
     parser.add_argument("--skip-domestic", action="store_true")
+    parser.add_argument("--display-name-base", type=pathlib.Path,
+                        help="Opt in to fast-path evaluation against a separate, trusted prior release checkout")
+    parser.add_argument("--display-name-base-sha256", help="SHA-256 of the trusted prior docs/data/snapshot.json")
     args = parser.parse_args()
+    if bool(args.display_name_base) != bool(args.display_name_base_sha256):
+        parser.error("--display-name-base and --display-name-base-sha256 must be supplied together")
 
     from snapshot_context import snapshot_id
     sid = snapshot_id()
@@ -258,12 +263,41 @@ def main() -> int:
         "--corrections", "data/community/name-corrections.csv",
     ]))
 
+    plan = None
+    if args.display_name_base is not None and not (args.skip_registry_aliases or args.skip_domestic):
+        from display_name_fast_path import ReusePlan
+        try:
+            plan = ReusePlan.prepare(args.display_name_base.resolve(), args.display_name_base_sha256, sid)
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+            print(json.dumps({"displayNameFastPath": "full", "reason": str(error)}, ensure_ascii=False))
+        else:
+            print(json.dumps({"displayNameFastPath": "enabled", "fideId": plan.fid}, ensure_ascii=False))
+    elif args.display_name_base is not None:
+        print('{"displayNameFastPath":"full","reason":"standard registry/domestic stages required"}')
+
+    def run_stage(script):
+        cmd = [py, f"Scripts/{script}"]
+        if plan is None:
+            return step(cmd)
+        started = dt.datetime.now(dt.timezone.utc)
+        status = "reprojected"
+        detail = f"verified single display-name correction for FIDE {plan.fid}"
+        if script == "build_player_facts.py":
+            plan.write_facts(sid)
+        elif script == "build_static_player_pgn.py":
+            plan.project_player(sid)
+        else:
+            print(json.dumps(plan.brilliancy_step(script, sid), ensure_ascii=False))
+            status, detail = "built", f"verified archived PGN lookup reuses: {plan.memo.hits}"
+        return {"command": " ".join(cmd), "required": True, "status": status, "detail": detail,
+                "seconds": round((dt.datetime.now(dt.timezone.utc) - started).total_seconds(), 1)}
+
     # --- PGN / event fact layers ---------------------------------------
     # Canonical static PGNs are immutable inputs here. ``sync_static_pgn`` is
     # an explicit migration/collection utility and must not read its previous
     # indexes during a derived rebuild.
-    steps.append(step([py, "Scripts/build_player_facts.py"]))
-    steps.append(step([py, "Scripts/build_static_player_pgn.py"]))
+    steps.append(run_stage("build_player_facts.py"))
+    steps.append(run_stage("build_static_player_pgn.py"))
     steps.append(step([py, "Scripts/build_pgn_collection_status.py"]))
     # CompletenessReport decides the publishable event set BEFORE any public
     # event projection or identity layer consumes event facts.
@@ -302,7 +336,7 @@ def main() -> int:
     steps.append(step([py, "Scripts/build_search_bootstrap.py"]))
     steps.append(step([py, "Scripts/build_public_metrics.py"]))
     steps.append(step([py, "Scripts/build_leaderboards.py"]))
-    steps.append(step([py, "Scripts/build_brilliancies.py"]))
+    steps.append(run_stage("build_brilliancies.py"))
     steps.append(step([py, "Scripts/build_api.py"]))
     steps.append(step([py, "Scripts/build_changelog.py"]))
     steps.append(step([py, "Scripts/build_dashboard.py"]))
@@ -311,7 +345,7 @@ def main() -> int:
     # --- gates ----------------------------------------------------------
     steps.append(step([py, "Scripts/validate_registry_authority.py"]))
     steps.append(step([py, "Scripts/validate_public_metrics.py"]))
-    steps.append(step([py, "Scripts/validate_brilliancies.py"]))
+    steps.append(run_stage("validate_brilliancies.py"))
     steps.append(step([py, "Scripts/validate_game_quality.py"]))
     steps.append(step([py, "Scripts/validate_public_privacy.py"]))
 
