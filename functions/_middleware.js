@@ -1,6 +1,6 @@
 const ORIGIN = 'https://db.chessdiff.com';
 const LEGACY_HOST = 'chessdb.aigclabs.cc';
-const LEGACY_REDIRECT_STATUS = 302;
+const LEGACY_REDIRECT_STATUS = 301;
 const PAGES_ALIAS = 'china-chess-player-pgn.pages.dev';
 const htmlPath = path => path === '/' || path === '/index.html' || /^\/(?:brilliancies|events|leaderboards|master-series|players|names|about|methodology|developers|coverage|contribute)(?:\/[a-zA-Z0-9_-]+)*\/?(?:\.html)?$/.test(path);
 const interactionKeys = ['q', 'eventFocus', 'round', 'player', 'game', 'gameId', 'ply'];
