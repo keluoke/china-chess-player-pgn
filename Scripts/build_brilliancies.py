@@ -148,10 +148,11 @@ def build_openapi_spec() -> Dict[str, Any]:
             "description": "精选中国棋手及经典比赛中经引擎复核成立的实战妙手数据接口。",
             "license": {
                 "name": "CC BY 4.0 / CC BY-SA 4.0",
-                "url": "https://chessdb.aigclabs.cc/methodology",
+                "url": "https://db.chessdiff.com/methodology",
             },
         },
         "servers": [
+            {"url": "https://db.chessdiff.com"},
             {"url": "https://chessdb.aigclabs.cc"},
             {"url": "https://china-chess-player-pgn.pages.dev"},
         ],

@@ -17,6 +17,13 @@ import validate_seo_pages as gate
 from notify_search_engines import changed_urls, submit_urls
 
 class SeoReleaseTests(unittest.TestCase):
+    def test_host_migration_submits_unchanged_current_paths(self):
+        route = {'route':'/players/fide-8602980','contentSha256':'same'}
+        previous = {'origin':'https://chessdb.aigclabs.cc','pages':[route,{'route':'/removed','contentSha256':'x'}]}
+        current = {'origin':builder.ORIGIN,'pages':[route]}
+        self.assertEqual(changed_urls(previous,current),[builder.ORIGIN+route['route']])
+        self.assertEqual(changed_urls(current,current),[])
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name);self.docs=self.root/'docs';self.docs.mkdir()
         for name in builder.TEMPLATES+('seo.css','seo.js','ui.css'):shutil.copy2(builder.ROOT/'docs'/name,self.docs/name)
@@ -56,19 +63,34 @@ class SeoReleaseTests(unittest.TestCase):
     def test_online_canary_parses_http_body_and_rejects_wrong_sitemap(self):
         manifest=self.build()
         output=self.docs/'data/seo/output'
+        pgn=b'fixture PGN'
+        sha=online.hashlib.sha256(pgn).hexdigest()
         def fetch(url,follow=True):
             u=urlparse(url);path=u.path;headers='';status=200;mime='text/html';body=b'home'
-            if u.netloc!='chessdb.aigclabs.cc':
-                return {'http_code':308,'content_type':'text/html'},b'', 'location: '+builder.ORIGIN+'/'
-            if not follow and u.query:
+            destination='';hops=0;effective=url
+            machine=path.startswith(('/api/','/data/'))
+            if u.netloc!=urlparse(builder.ORIGIN).netloc and not machine:
+                destination=builder.ORIGIN+path+('?' + u.query if u.query else '')
+                status=302 if u.netloc==urlparse(online.LEGACY).netloc else 308
+            if path=='/' and ('fideID=' in u.query or 'event=' in u.query) and 'view=interactive' not in u.query:
                 key='players' if 'fideID=' in u.query else 'events'
-                return {'http_code':308,'content_type':'text/html'},b'', 'location: '+builder.ORIGIN+next(iter(manifest['routes'][key].values()))
+                destination=builder.ORIGIN+next(iter(manifest['routes'][key].values()))
+                if 'utm_source=' in u.query:destination+='?utm_source=canary'
+                if status==200:status=308
+            if destination and follow:
+                status=200;effective=destination;destination='';hops=1
             if path=='/__seo_missing_page_probe__':status=404
-            elif path in ['/robots.txt','/llms.txt']:mime='text/plain'
+            elif path=='/robots.txt':mime='text/plain';body=f'Sitemap: {builder.ORIGIN}/sitemap.xml'.encode()
+            elif path=='/llms.txt':mime='text/plain'
             elif path=='/sitemap.xml':mime='application/xml';body=(output/'sitemap.xml').read_bytes()
-            elif not u.query:body=(output/builder.route_file(path)).read_bytes()
+            elif path=='/data/index/event-pgn-objects.json':mime='application/json';body=json.dumps({'events':{'1458883':{'sha256':sha}}}).encode()
+            elif path=='/api/event-pgn':
+                if u.query.endswith('0'*16):status=409;mime='text/plain';body=b'PGN snapshot changed'
+                else:mime='application/x-chess-pgn';body=pgn
+            elif machine:mime='application/json';body=b'{}'
+            elif not u.query and not hops and not destination:body=(output/builder.route_file(path)).read_bytes()
             if u.query:headers='x-robots-tag: noindex, follow'
-            return {'http_code':status,'content_type':mime},body,headers
+            return {'http_code':status,'content_type':mime,'redirect_url':destination,'num_redirects':hops,'url_effective':effective},body,headers
         with patch.object(online,'fetch',side_effect=fetch):
             self.assertEqual(online.verify(self.root)['pages'],len(manifest['pages']))
             (output/'sitemap.xml').write_text('<urlset/>')

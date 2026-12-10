@@ -1,32 +1,45 @@
-const ORIGIN = 'https://chessdb.aigclabs.cc';
-const ALIASES = new Set(['china-chess-player-pgn.pages.dev']);
-const htmlPath = path => path === '/' || /^\/(?:index|brilliancies|events|leaderboards|master-series|players|names|about|methodology|developers|coverage|contribute)(?:\.html|\/.*)?$/.test(path);
+const ORIGIN = 'https://db.chessdiff.com';
+const LEGACY_HOST = 'chessdb.aigclabs.cc';
+const LEGACY_REDIRECT_STATUS = 302;
+const PAGES_ALIAS = 'china-chess-player-pgn.pages.dev';
+const htmlPath = path => path === '/' || path === '/index.html' || /^\/(?:brilliancies|events|leaderboards|master-series|players|names|about|methodology|developers|coverage|contribute)(?:\/[a-zA-Z0-9_-]+)*\/?(?:\.html)?$/.test(path);
+const interactionKeys = ['q', 'eventFocus', 'round', 'player', 'game', 'gameId', 'ply'];
+const redirect = (url, status) => new Response(null, {status, headers: {
+  Location: url.href,
+  ...(status === 302 ? {'Cache-Control': 'no-store'} : {}),
+}});
 export async function onRequest(context) {
   const url = new URL(context.request.url);
   if (!['GET','HEAD'].includes(context.request.method) || !htmlPath(url.pathname)) return context.next();
-  const preview = url.hostname.endsWith('.pages.dev') && !ALIASES.has(url.hostname);
+  const old = url.hostname === LEGACY_HOST;
+  const alias = url.hostname === PAGES_ALIAS;
+  const canonical = url.origin === ORIGIN;
+  const preview = url.hostname.endsWith('.pages.dev') && !alias;
   const params = url.searchParams;
-  if (!preview && ['/', '/index.html'].includes(url.pathname) && params.get('view') !== 'interactive' && !params.has('q') && !params.has('eventFocus') && !params.has('round') && !params.has('player') && !params.has('game') && !params.has('gameId') && !params.has('ply')) {
+  const root = url.pathname === '/' || url.pathname === '/index.html';
+  if ((canonical || old || alias) && root && params.get('view') !== 'interactive' && !interactionKeys.some(key => params.has(key))) {
     const player = params.get('fideID'); const event = params.get('event');
     if (player || event) {
-      // Only certified generated entities may replace old links.
       try {
         const response = await context.env.ASSETS.fetch(new URL('/data/seo-routes.json', url));
         if (response.ok && response.headers.get('content-type')?.includes('json')) {
           const data = await response.json();
           const target = player ? data.players?.[player] : data.events?.[event];
           if (typeof target === 'string' && /^\/(players|events)\/[a-zA-Z0-9_-]+$/.test(target)) {
-            const next = new URL(target,ORIGIN);
-            for (const key of ['eventFocus','round']) if(params.has(key)) next.searchParams.set(key,params.get(key));
-            return Response.redirect(next.href,308);
+            const next = new URL(target, ORIGIN);
+            next.search = url.search;
+            next.searchParams.delete(player ? 'fideID' : 'event');
+            return redirect(next, old ? LEGACY_REDIRECT_STATUS : 308);
           }
         }
-      } catch { /* Retain the existing interactive route on a transient asset failure. */ }
+      } catch { /* Preserve the legacy interactive fallback on asset failure. */ }
     }
   }
-  if (ALIASES.has(url.hostname)) {
-    const path = url.pathname === '/index.html' ? '/' : url.pathname.replace(/\.html$/, '');
-    return Response.redirect(ORIGIN + path + url.search, 308);
+  if (old || alias) {
+    const path = root ? '/' : url.pathname.replace(/\/$/, '').replace(/\.html$/, '');
+    const next = new URL(path, ORIGIN);
+    next.search = url.search;
+    return redirect(next, old ? LEGACY_REDIRECT_STATUS : 308);
   }
   const response = await context.next();
   const headers = new Headers(response.headers);

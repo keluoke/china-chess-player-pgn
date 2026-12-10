@@ -3,12 +3,14 @@
 import argparse, json, subprocess, tempfile
 from pathlib import Path
 from urllib.parse import urlparse
-ORIGIN='https://chessdb.aigclabs.cc'
+ORIGIN='https://db.chessdiff.com'
 ROOT=Path(__file__).resolve().parents[1]
 
 def changed_urls(previous,current):
     old={p['route']:p['contentSha256'] for p in previous.get('pages',[])}
     new={p['route']:p['contentSha256'] for p in current['pages']}
+    if previous.get('origin') != current.get('origin'):
+        return [ORIGIN+r for r in sorted(new)]
     return [ORIGIN+r for r in sorted(set(old)|set(new)) if old.get(r)!=new.get(r)]
 
 def submit_urls(urls,key):

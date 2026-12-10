@@ -15,7 +15,7 @@ from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGIN = 'https://chessdb.aigclabs.cc'
+ORIGIN = 'https://db.chessdiff.com'
 MAX_PAGES = 14500
 EVENT_PAGE_LIMIT = 1150
 NAME_PAGE_LIMIT = 1000

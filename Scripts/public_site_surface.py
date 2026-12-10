@@ -51,6 +51,7 @@ def main():
     route_map.write_text(json.dumps(manifest["routes"], ensure_ascii=False))
     (args.copy_html / "data/seo-public.json").write_text(json.dumps({
         "snapshotId": manifest["snapshotId"],
+        "origin": manifest["origin"],
         "pages": [{key: row[key] for key in ("route", "contentSha256", "lastmod")}
                   for row in manifest["pages"]],
     }, ensure_ascii=False))

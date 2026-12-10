@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 from xml.etree import ElementTree as ET
 
 ROOT=Path(__file__).resolve().parents[1]
-ORIGIN='https://chessdb.aigclabs.cc'
+ORIGIN='https://db.chessdiff.com'
 
 def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
 def safe_file(value):
