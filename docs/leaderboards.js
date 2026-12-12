@@ -176,7 +176,7 @@ function render(group) {
   const missing = Number(data.birthYearMissing?.[state.control]?.[state.sex] || 0);
   scopeNote.textContent = state.birthYear
     ? `本榜仅含有 FIDE 注册信息且出生年份明确的棋手；未注册 FIDE 的棋手不参与本维度排序。${missing ? `另有 ${missing} 名有分棋手出生年待补。` : ""}`
-    : "官方榜仅使用 registry 中对应棋种的 FIDE 等级分；不同棋种不会互相回退。";
+    : "仅列出该棋种有 FIDE 等级分的棋手。";
   const more = rest ? `<details class="leaderboard-more"><summary>查看第 21–${all.length} 名</summary>${rest}</details>` : "";
   page.innerHTML = `<article class="leaderboard-card leaderboard-page-card">
     <div class="card-head"><div><h2 class="stage-title">${escapeHTML(label)}</h2><div class="stage-range">${escapeHTML(birthText)}</div></div><span class="stage-chip">${total.toLocaleString("zh-CN")} 人</span></div>
