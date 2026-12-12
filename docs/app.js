@@ -101,8 +101,6 @@ const directEventCache = new Map();
 const directEventRequests = new Map();
 const domesticDetailCache = new Map();
 const domesticShardRequests = new Map();
-const participationCache = new Map();
-const participationRequests = new Map();
 let presentationFideIndex = null;   // FIDE ID -> display-only group
 let presentationNameIndex = null;   // FIDE ID -> sanitized display-only name candidate
 const PGN_VIEWER_CACHE_MAX_ENTRIES = 3;
@@ -136,14 +134,11 @@ async function loadData() {
   try {
     const bootstrap = await fetchJSON("./data/search-bootstrap.json", true);
     const optional = path => fetchJSON(path, false).catch(() => null);
-    const [byPlayerManifest, participationManifest] = await Promise.all([
-      optional("./data/index/by-player/manifest.json"),
-      optional("./data/index/player-participation/manifest.json")
-    ]);
+    // Public event history is included in the player buckets and domestic sightings.
+    const byPlayerManifest = await optional("./data/index/by-player/manifest.json");
     return {
       ...bootstrap,
       byPlayerManifest,
-      participationManifest,
       players: bootstrap.players ?? []
     };
   } catch (error) {
@@ -769,7 +764,6 @@ function renderDetail() {
   }
   requestPlayerDetail(player);
   requestStaticPlayerDetail(player);
-  requestPlayerParticipation(player);
   const identityGroup = player.presentationGroupID && presentationGroups
     ? presentationGroups.get(player.presentationGroupID) : null;
   if (identityGroup?.canonicalFideID) requestPresentationGroupDetails(identityGroup);
@@ -1232,30 +1226,15 @@ function requestPresentationGroupDetails(group) {
   });
 }
 
-function participationBucket(fideID) {
+function playerBucket(fideID) {
   const numeric = Number.parseInt(String(fideID), 10);
   return Number.isFinite(numeric) ? (numeric % 256).toString(16).padStart(2, "0") : "";
-}
-
-function requestPlayerParticipation(player) {
-  const fideID = String(player?.fideID ?? "");
-  const bucket = participationBucket(fideID);
-  if (!fideID || !bucket || !data.participationManifest || participationCache.has(fideID) || participationRequests.has(bucket)) return;
-  const request = fetchJSON(`./data/index/player-participation/buckets/${bucket}.json`, false)
-    .then(payload => {
-      Object.entries(payload?.players ?? {}).forEach(([id, events]) => participationCache.set(String(id), events ?? []));
-      if (!participationCache.has(fideID)) participationCache.set(fideID, []);
-      if (state.selectedFideID === fideID) renderDetail();
-    })
-    .catch(() => { participationCache.set(fideID, []); })
-    .finally(() => { participationRequests.delete(bucket); });
-  participationRequests.set(bucket, request);
 }
 
 function requestStaticPlayerDetail(player) {
   const fideID = String(player?.fideID ?? "");
   if (!fideID || staticPlayerCache.has(fideID)) return;
-  const bucket = participationBucket(fideID);
+  const bucket = playerBucket(fideID);
   const bucketPattern = data.byPlayerManifest?.storage?.playerBucketPattern;
   const bucketPath = bucketPattern ? bucketPattern.replace("<bucket>", bucket) : "";
   const versionedBucketPath = bucketPath && data.snapshotId
@@ -1408,7 +1387,6 @@ function playerEventHistory(player) {
 }
 
 function mergedPlayerEvents(player) {
-  const fideID = String(player?.fideID ?? "");
   const rows = new Map();
   const merge = event => {
     const projected = projectPublicEventRecord(event);
@@ -1428,7 +1406,6 @@ function mergedPlayerEvents(player) {
       )
     });
   };
-  (participationCache.get(fideID) ?? []).forEach(merge);
 
   const group = player?.presentationGroupID && presentationGroups
     ? presentationGroups.get(player.presentationGroupID) : null;
@@ -1856,13 +1833,19 @@ function pgnViewerBlock(player, info) {
   `;
 }
 
+function viewerDate(value) {
+  const date = displayText(value ?? "").trim();
+  return /[0-9]/.test(date) ? date : "";
+}
+
 function viewerGameInfo(game) {
   const headers = game.headers ?? {};
   const items = [
     ["赛事", headers.Event],
     ["组别", headers.Section],
     ["轮次", headers.Round],
-    ["时间", headers.EventDate ?? headers.Date],
+    ["对局日期", viewerDate(headers.Date) || "未知"],
+    ["赛事开始", viewerDate(headers.EventDate)],
     ["地点", headers.Site],
     ["原记录结果", headers.Result],
     ["结果状态", headers.ResultStatus === "disputed" ? "比分待核 · 不计入胜负统计" : headers.ResultStatus === "reviewed" ? `已核定：${headers.ReviewedResult}` : headers.Result === "*" ? "未完赛" : ""],
@@ -2031,7 +2014,7 @@ function stopViewerAutoplay() {
 
 function viewerGameTitle(game, index) {
   const headers = game.headers;
-  const date = displayText(headers.EventDate ?? headers.Date ?? "");
+  const date = viewerDate(headers.Date) || "对局日期未知";
   const white = displayText(headers.White ?? "白方");
   const black = displayText(headers.Black ?? "黑方");
   const result = displayText(headers.Result ?? "*") + (headers.ResultStatus === "disputed" ? "（比分待核）" : headers.ResultStatus === "reviewed" ? `（核定 ${headers.ReviewedResult}）` : "");

@@ -29,3 +29,23 @@ test('raw archive with illegal games is never a default replay fallback', () => 
   const context = vm.createContext({}); vm.runInContext(code,context);
   assert.equal(context.eventPGNArchive({completeness:{counts:{excludedArchivedGames:1}},rounds:[{pairings:[{localGame:{pgnPath:'raw.pgn'}}]}]}),null);
 });
+
+test('game date is independent of event start, including unknown PGN dates', () => {
+  const displayText = String;
+  const viewerDate = loadFunction('viewerDate', 'viewerGameInfo', {displayText});
+  const title = loadFunction('viewerGameTitle', 'preferredBoardOrientation', {displayText, viewerDate});
+  const info = loadFunction('viewerGameInfo', 'gamePlayerLine', {
+    displayText, viewerDate, gamePlayerLine: () => '', escapeHTML: String
+  });
+  for (const Date of ['2026.10.25', '????.??.??', undefined]) {
+    const game = { headers: { Date, EventDate: '2026.10.24' } };
+    assert.doesNotMatch(title(game, 0), /2026\.10\.24/);
+    assert.ok(title(game, 0).includes(Date === '2026.10.25' ? Date : '对局日期未知'));
+    assert.ok(info(game).includes('对局日期</dt>\n      <dd>' + (Date === '2026.10.25' ? Date : '未知')));
+    assert.match(info(game), /赛事开始[\s\S]*2026\.10\.24/);
+  }
+});
+test('public player history uses published buckets, not the excluded participation tree', () => {
+  assert.doesNotMatch(source, /index\/player-participation/);
+  assert.match(source, /staticPlayerInfo\(player\)\?\.events/);
+});
