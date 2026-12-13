@@ -117,6 +117,12 @@ class SeoReleaseTests(unittest.TestCase):
         bucket.write_text('{"100000":"changed"}')
         with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVALID'):
             validate_packed_pages(site,generated)
+        bucket.write_text('{}')
+        with self.assertRaisesRegex(ValueError,'SEO_BUCKET_MISSING'):
+            validate_packed_pages(site,generated)
+        bucket.unlink()
+        with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVENTORY'):
+            validate_packed_pages(site,generated)
 
     def test_mixed_snapshot_is_rejected_before_replacing_previous_output(self):
         self.build();p=self.docs/'data/seo/manifest.json';original=p.read_bytes()

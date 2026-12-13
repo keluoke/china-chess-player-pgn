@@ -178,16 +178,19 @@ class PublicNavigationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             site = pathlib.Path(temp)
             (site / "reviews").mkdir()
-            (site / "reviews" / "internal.md").write_text(
-                "internal Chess-Results runbook", encoding="utf-8"
-            )
+            # Isolate Markdown policy from the current generated registry.
+            # An empty artifact must pass before we add an internal document.
+            internal = site / "reviews" / "internal.md"
             with (
-                mock.patch.object(
-                    sys, "argv", ["validate_public_privacy.py", "--site-root", str(site)]
-                ),
-                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(sys, "argv", ["validate_public_privacy.py", "--site-root", str(site)]),
+                mock.patch.object(public_privacy, "generated_html_paths", return_value={}),
+                mock.patch.object(public_privacy, "public_markdown_allowlist", return_value=[]),
+                contextlib.redirect_stdout(io.StringIO()) as output,
             ):
+                self.assertEqual(public_privacy.main(), 0)
+                internal.write_text("internal Chess-Results runbook", encoding="utf-8")
                 self.assertEqual(public_privacy.main(), 1)
+                self.assertIn("reviews/internal.md: Markdown is not in the public allowlist", output.getvalue())
 
     def test_leaderboard_requires_versioned_schema_v2_data(self) -> None:
         script = (ROOT / "docs" / "leaderboards.js").read_text(encoding="utf-8")
