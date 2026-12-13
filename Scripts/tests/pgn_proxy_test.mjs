@@ -28,6 +28,7 @@ const packageMetadata = {
 globalThis.fetch = async (url, options) => {
   calls.push({ url: String(url), options });
   if (String(url).endsWith(".bin")) {
+    assert.equal(options.redirect,"manual");
     return new Response(corrupt ? "corrupt" : packed);
   }
   return new Response('[Event "Test"]\n\n1. e4 *\n', {

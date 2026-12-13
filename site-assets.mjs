@@ -9,8 +9,8 @@ async function hash(bytes) {
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('');
 }
 
-function error(status) {
-  return new Response(null, {status,headers:{'Cache-Control':'no-store'}});
+function error(status,stage="lookup") {
+  return new Response(null, {status,headers:{'Cache-Control':'no-store','X-Data-Stage':stage}});
 }
 
 export async function siteAsset(context, pathname, request=context.request) {
@@ -18,6 +18,7 @@ export async function siteAsset(context, pathname, request=context.request) {
   if (!['GET','HEAD'].includes(request.method)) return error(405);
   const path = pathname.slice(1);
   const part = [...path].reduce((n,c)=>n+c.charCodeAt(0),0) % 32;
+  let stage = "lookup";
   try {
     const map = await context.env.ASSETS.fetch(new URL('/data/site-objects/'+part+'.json',request.url));
     if (!map.ok) return error(503);
@@ -44,13 +45,17 @@ export async function siteAsset(context, pathname, request=context.request) {
     headers.set('Content-Length',String(size));
     if (request.method==='HEAD') return new Response(null,{headers});
     const url = origin+'/'+key.slice(0,2)+'/'+key+'.bin';
-    const response = await fetch(url,{redirect:'error',cf:{cacheEverything:true,cacheTtlByStatus:{'200-299':31536000,'400-599':0}}});
-    if (response.status!==200) return error(503);
+    // Workers supports manual redirects. Reject any non-200 without following it.
+    stage = 'fetch';
+    const response = await fetch(url,{redirect:'manual',cf:{cacheEverything:true,cacheTtl:86400}});
+    if (response.status!==200) return error(503,'object-'+response.status);
+    stage = 'compressed';
     const packed = await response.arrayBuffer();
-    if (await hash(packed)!==key) return error(503);
+    if (await hash(packed)!==key) return error(503,stage);
+    stage = 'inflate';
     const stream = new Response(packed).body.pipeThrough(new DecompressionStream('gzip'));
     const data = await new Response(stream).arrayBuffer();
-    if (data.byteLength!==size || await hash(data)!==raw) return error(503);
+    if (data.byteLength!==size || await hash(data)!==raw) return error(503,stage);
     const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('Range') || '');
     const validator = request.headers.get('If-Range');
     if (range && (range[1] || range[2]) && (!validator || validator===etag)) {
@@ -63,6 +68,6 @@ export async function siteAsset(context, pathname, request=context.request) {
     }
     return new Response(data,{headers});
   } catch {
-    return error(503);
+    return error(503,stage);
   }
 }

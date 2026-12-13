@@ -192,6 +192,19 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: python3 .github/actions/prepare-static-site/r2_assets.py publish .cloudflare-pages-site "$RUNNER_TEMP/site-r2"
 
+      - name: Stage a Pages preview for the R2 integration check
+        id: data-preview
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ env.CLOUDFLARE_API_TOKEN }}
+          accountId: 80b22ae648eae984f0c2678f0812cf7d
+          command: pages deploy .cloudflare-pages-site --project-name china-chess-player-pgn --branch data-canary
+
+      - name: Require working preview routes before switching production
+        env:
+          SITE_PROBE_ORIGIN: ${{ steps.data-preview.outputs.deployment-url }}
+        run: python3 .github/actions/prepare-static-site/r2_assets.py verify .cloudflare-pages-site "$RUNNER_TEMP/site-r2"
+
       - name: Deploy
         id: deploy
         if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}

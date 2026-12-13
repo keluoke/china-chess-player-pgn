@@ -150,15 +150,20 @@ def verify(site, report):
     sid = json.loads((site/"data/snapshot.json").read_bytes())["snapshotId"]
     if receipt["snapshotId"] != sid:
         raise ValueError("R2 receipt mismatch")
+    origin = os.environ.get("SITE_PROBE_ORIGIN","https://db.chessdiff.com").rstrip("/")
+    if origin != "https://db.chessdiff.com" and not re.fullmatch(
+            r"https://[a-z0-9-]+\.china-chess-player-pgn\.pages\.dev",origin):
+        raise ValueError("Invalid preview origin")
+    print("Checking R2 on "+origin)
     def check(path):
         _, raw, length = receipt["assets"][path]
         for delay in (1,3,10,20):
-            response = http.request("GET", "https://db.chessdiff.com/"+path, redirect=False, timeout=40)
+            response = http.request("GET", origin+"/"+path, redirect=False, timeout=40)
             if (response.status == 200 and response.headers.get("X-ChessDB-Snapshot") == sid
                     and len(response.data) == length and sha(response.data) == raw):
                 return
             time.sleep(delay)
-        raise ValueError("R2 canary failed: "+path)
+        raise ValueError(f"R2 canary failed: {path} HTTP {response.status} {response.headers.get('X-Data-Stage','body')}")
     # Both manifests plus the smallest and largest payloads in each family.
     paths = {f"{EVENTS}/manifest.json", f"{BULK}/manifest.json"}
     for root in (EVENTS,PLAYERS,BULK):
