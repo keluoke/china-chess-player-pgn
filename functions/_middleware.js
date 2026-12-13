@@ -8,24 +8,26 @@ const redirect = (url, status) => new Response(null, {status, headers: {
   Location: url.href,
   ...(status === 302 ? {'Cache-Control': 'no-store'} : {}),
 }});
-// The deployment packs pre-rendered, certified HTML by FIDE ID modulo 256.
+// The deployment packs pre-rendered, certified HTML by FIDE ID or ASCII event slug.
 // ASSETS is bound to this release, so a rollback also restores the matching pages.
-async function playerProfile(context, url, match) {
+async function packedPage(context, url, match, event) {
   const [, prefix = '', id] = match;
   const lang = prefix ? 'en' : 'zh';
-  const path = '/players/' + prefix + 'fide-' + id;
+  const path = (event ? '/events/' + prefix : '/players/' + prefix + 'fide-') + id;
+  const group = event ? 'events-' + lang : lang;
+  const bucket = event ? [...id].reduce((n, c) => (31 * n + c.charCodeAt(0)) % 256, 0) : Number(id) % 256;
   if (url.pathname !== path) {
     url.pathname = path;
     return redirect(url, 308);
   }
   try {
-    const asset = await context.env.ASSETS.fetch(new URL(`/data/seo-${lang}/${Number(id) % 256}.json`, url));
+    const asset = await context.env.ASSETS.fetch(new URL(`/data/seo-${group}/${bucket}.json`, url));
     if (!asset.ok || !asset.headers.get('content-type')?.includes('json')) throw new Error('Missing bucket');
     const pages = await asset.json();
     if (!Object.hasOwn(pages, id)) return context.next();
     const html = pages[id];
     if (typeof html !== 'string' || !html.includes('<link rel="canonical" href="' + ORIGIN + path + '">')) {
-      throw new Error('Mismatched profile');
+      throw new Error('Mismatched page');
     }
     return new Response(context.request.method === 'HEAD' ? null : html, {headers: {
       'Content-Type':'text/html; charset=utf-8',
@@ -70,8 +72,9 @@ export async function onRequest(context) {
     next.search = url.search;
     return redirect(next, old ? LEGACY_REDIRECT_STATUS : 308);
   }
-  const match = url.pathname.match(/^\/players\/(en\/)?fide-([0-9]{1,12})(?:\.html|\/)?$/);
-  const response = match ? await playerProfile(context, url, match) : await context.next();
+  const event = url.pathname.match(/^\/events\/(en\/)?(?!en(?:[./]|$)|page(?:[./]|$))([A-Za-z0-9_-]+)(?:\.html|\/)?$/);
+  const match = event || url.pathname.match(/^\/players\/(en\/)?fide-([0-9]{1,12})(?:\.html|\/)?$/);
+  const response = match ? await packedPage(context, url, match, event) : await context.next();
   const headers = new Headers(response.headers);
   const meaningfulParams = [...params.keys()].filter(k=>!['utm_source','utm_medium','utm_campaign','v'].includes(k));
   if (preview || meaningfulParams.length) headers.set('X-Robots-Tag','noindex, follow');

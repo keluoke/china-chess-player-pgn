@@ -42,11 +42,11 @@ def verify(root=ROOT,site=ORIGIN,legacy_status=None):
     sitemap_body,_=check('/sitemap.xml');sitemap=ET.fromstring(sitemap_body);urls={e.text for e in sitemap.findall('.//{*}loc')}
     if urls!={ORIGIN+p['route'] for p in manifest['pages']}:raise ValueError('SEO_ONLINE_SITEMAP_MISMATCH')
     chosen=[]
-    for prefix in ['/','/events','/leaderboards','/master-series','/about','/methodology','/developers','/players','/names']:
+    for prefix in ['/','/events','/events/en','/leaderboards','/master-series','/about','/methodology','/developers','/players','/names']:
         chosen.extend(p for p in manifest['pages'] if p['route']==prefix)
-    for prefix in ['/players/fide-','/players/en/fide-','/events/','/master-series/','/leaderboards/','/names/']:
+    for prefix in ['/players/fide-','/players/en/fide-','/events/en/','/events/','/master-series/','/leaderboards/','/names/']:
         chosen.extend([p for p in manifest['pages'] if p['route'].startswith(prefix)][:2])
-    for prefix in ['/players/page/','/players/en/page/','/events/page/','/names/page/']:
+    for prefix in ['/players/page/','/players/en/page/','/events/page/','/events/en/page/','/names/page/']:
         extra=[p for p in manifest['pages'] if p['route'].startswith(prefix)]
         if extra:chosen.append(extra[-1])
     for p in chosen:

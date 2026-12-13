@@ -110,10 +110,10 @@ class SeoReleaseTests(unittest.TestCase):
         site=self.root/'site'
         pack_public_pages(output,site,manifest['files'])
         generated=generated_html_paths(self.docs)
-        self.assertEqual(len(validate_packed_pages(site,generated)),202)
+        self.assertEqual(len(validate_packed_pages(site,generated)),204)
         self.assertFalse((site/'players/en/fide-100000.html').exists())
         self.assertFalse((site/'players/fide-100000.html').exists())
-        for path in ('players.html', 'players/page/2.html', 'players/en.html', 'events/1234567.html'):
+        for path in ('players.html', 'players/page/2.html', 'players/en.html', 'events/en.html'):
             self.assertEqual((site/path).read_bytes(), (output/path).read_bytes())
         zh=site/f'data/seo-zh/{100000%256}.json'
         original=zh.read_bytes()
@@ -222,17 +222,23 @@ class SeoReleaseTests(unittest.TestCase):
             return subprocess.CompletedProcess(args,0,stdout='202' if len(sizes)==1 else '500')
         with patch('notify_search_engines.subprocess.run',side_effect=send):result=submit_urls(urls,'fixturekey')
         self.assertEqual(sizes,[10000,1]);self.assertEqual(result['pendingURLs'],urls[-1:]);self.assertEqual(result['status'],'retry-needed')
-    def test_dedup_retains_first_release_event_priority(self):
+    def test_full_event_catalog_and_pagination(self):
         original=json.loads((self.docs/'data/index/public-events.json').read_text())['events'][0]
-        newer={**original,'id':'chess-results:7654321','tournamentID':'7654321','series':'other','date':'2027-01-01'}
-        self.write('data/index/public-events.json',{'snapshotId':self.sid,'events':[newer,original]})
-        with patch.object(builder,'EVENT_PAGE_LIMIT',1):m=self.build()
-        self.assertIn('1234567',m['routes']['events'])
-        self.assertNotIn('7654321',m['routes']['events'])
-        original['series']='other';newer['series']='chess-association-master'
-        self.write('data/index/public-events.json',{'snapshotId':self.sid,'events':[newer,original]})
-        with patch.object(builder,'EVENT_PAGE_LIMIT',1):again=self.build()
-        self.assertIn('1234567',again['routes']['events'])
+        archive=[{'id':f'ev-{i}', 'name':f'Archive {i}', 'gameCount':0} for i in range(1151)]
+        self.write('data/index/public-events.json',{'snapshotId':self.sid,'events':archive+[original]})
+        m=self.build()
+        self.assertEqual(len(m['routes']['eventsEnglish']),1152)
+        self.assertEqual(m['routes']['events']['1234567'],'/events/1234567')
+        output=self.docs/'data/seo/output'
+        self.assertTrue((output/'events/en/page/47.html').exists())
+        raw=(output/'events/en/ev-0.html').read_text()
+        self.assertIn('Standings are unavailable',raw)
+        self.assertNotIn('Download event PGN',raw)
+        self.assertIn('href="/events/ev-0"',raw)
+        self.assertIn('/players/en/fide-8602980',(output/'events/en/1234567.html').read_text())
+        self.write('data/index/public-events.json',{'snapshotId':self.sid,'events':[original,original]})
+        with self.assertRaisesRegex(ValueError,'SEO_EVENT_ID_COLLISION'):
+            self.build()
     def test_notifications_include_removals(self):
         self.assertEqual(changed_urls({'pages':[{'route':'/gone','contentSha256':'x'}]},{'pages':[]}),[builder.ORIGIN+'/gone'])
 if __name__=='__main__':unittest.main()

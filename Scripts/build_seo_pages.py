@@ -16,10 +16,8 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = 'https://db.chessdiff.com'
-MAX_PAGES = 14500
 SITEMAP_LIMIT = 50000
-EVENT_PAGE_LIMIT = 1150
-NAME_PAGE_LIMIT = 1000
+NAME_PAGE_LIMIT = 730  # Preserve the published name directory independently of event growth.
 CONTROLS = {'standard': '标准棋', 'rapid': '快棋', 'blitz': '超快棋'}
 TEMPLATES = ('index.html', 'events.html', 'leaderboards.html', 'master-series.html', 'brilliancies.html')
 
@@ -41,7 +39,7 @@ def event_key(event):
     match = re.fullmatch(r'chess-results(?::|-tnr)(\d+)', value)
     return match[1] if match else value
 def event_slug(key):
-    return key if re.fullmatch(r'[a-zA-Z0-9_-]+', key) else 'event-' + digest(key.encode())[:20]
+    return key if key not in ('en','page') and re.fullmatch(r'[a-zA-Z0-9_-]+', key) else 'event-' + digest(key.encode())[:20]
 
 def metadata(route, title, description, graph, english=False):
     url = ORIGIN + route
@@ -89,7 +87,7 @@ def english_page(route, title, description, body, sid, graph, alternate=''):
 <link rel="stylesheet" href="/styles.css?v=20260916-quality"><link rel="stylesheet" href="/seo.css?v=20260918-1">
 <link rel="stylesheet" href="/ui.css?v=20261003-1"></head>
 <body class="coverage-page"><main class="seo-shell" style="overflow-wrap:anywhere">
-<nav class="seo-links" aria-label="Main"><a href="/players/en">ChessDB · Players</a>
+<nav class="seo-links" aria-label="Main"><a href="/players/en">ChessDB · Players</a><a href="/events/en">Events</a>
 <a href="https://chessdiff.com/en/">ChessDiff</a><a href="https://chessdiff.com/en/pgn-analysis/">PGN analysis</a></nav>
 <header><h1>{esc(title)}</h1><p>{esc(description)}</p></header>{body}
 <footer class="seo-footer">Ratings reflect the published FIDE list. Missing ratings are not zero. Archive coverage varies by event.
@@ -160,18 +158,13 @@ def build(root: Path, sid: str, now=None):
     def player_link(p):
         ident = str(p.get('fideID','')); authoritative = players.get(ident,p)
         return anchor(player_routes.get(ident,'/?fideID='+quote(ident)),authoritative.get('displayName') or authoritative.get('name') or ident)
-    events = [e for e in catalog['events'] if e.get('detailStatus')=='published' or (e.get('pgnPath') and e.get('gameCount',0)>0)]
-    events.sort(key=lambda e:(str(e.get('date') or ''),str(e.get('id') or '')),reverse=True)
-    # Complete results first; retain the first-release eligible routes, then expand.
-    legacy = [e for e in events if e.get('series')=='chess-association-master'][:60]
-    ids = {event_key(e) for e in legacy}
-    legacy += [e for e in events if e.get('pgnPath') and event_key(e) not in ids][:100]
-    published_ids=set(previous.get('routes',{}).get('events',{}))
-    ordered = [e for e in events if event_key(e) in published_ids] + legacy + [e for e in events if e.get('detailStatus')=='published'] + events
-    # dict retains the FIRST occurrence order; reversing before dedup loses priority.
-    unique_events = {event_key(e):e for e in ordered}
-    selected_events = list(unique_events.values())[:EVENT_PAGE_LIMIT]
+    selected_events = sorted(catalog['events'], key=lambda e:(str(e.get('date') or ''),event_key(e)), reverse=True)
     event_routes = {event_key(e):'/events/'+event_slug(event_key(e)) for e in selected_events}
+    if '' in event_routes or len(set(event_routes.values())) != len(selected_events):
+        raise ValueError('SEO_EVENT_ID_COLLISION')
+    event_en = {key:'/events/en/'+event_slug(key) for key in event_routes}
+    def event_title_en(e):
+        return e.get('name') or e.get('displayName') or event_key(e)
     def event_link(e):
         key=event_key(e);return anchor(event_routes.get(key,'/?event='+quote(key)),e.get('displayName') or e.get('name') or key)
     def coverage(e): return (e.get('replayCoverage') or {}).get('label') or e.get('pgnStatusLabel') or '棋谱覆盖待核验'
@@ -265,7 +258,7 @@ def build(root: Path, sid: str, now=None):
             body += '<p>'+anchor('https://chessdiff.com/zh/pgn-analysis/', '如何用 ChessDiff 复盘 PGN 棋谱')+'</p>'
         en = english_routes[ident]
         body = '<p>'+anchor(en, 'English · '+english_name(p))+'</p>'+body
-        en_title, outputs[route_file(en)] = english_profile(p, api, month, zh, en, sid, event_routes)
+        en_title, outputs[route_file(en)] = english_profile(p, api, month, zh, en, sid, event_en)
         page_specs[en] = {'title': en_title}
         add(zh, name+('棋谱与 FIDE 等级分' if count else ' · FIDE 等级分与棋手资料'), desc, body,
             [{'@type':'ProfilePage','mainEntity':person}])
@@ -296,8 +289,7 @@ def build(root: Path, sid: str, now=None):
                     if not event or not number.isdigit():continue
                     # A public event roster row is a fact, not cross-event identity proof.
                     name_rows.setdefault(name,{})[(key,number)]={'event':event,'playerNo':number,'rank':sighting.get('rank'),'score':sighting.get('score')}
-    name_limit=min(NAME_PAGE_LIMIT,max(0,MAX_PAGES-len(players)-len(selected_events)-(len(players)+99)//100-200))
-    eligible_names=sorted(((name,list(rows.values())) for name,rows in name_rows.items() if len(rows)>=2),key=lambda item:(-len(item[1]),item[0]))[:name_limit]
+    eligible_names=sorted(((name,list(rows.values())) for name,rows in name_rows.items() if len(rows)>=2),key=lambda item:(-len(item[1]),item[0]))[:NAME_PAGE_LIMIT]
     name_routes={name:'/names/name-'+digest(name.encode())[:20] for name,_ in eligible_names}
     for name,rows in eligible_names:
         rows.sort(key=lambda r:(str(r['event'].get('date') or ''),event_key(r['event']),r['playerNo']),reverse=True)
@@ -313,10 +305,33 @@ def build(root: Path, sid: str, now=None):
         key=event_key(e); title=e.get('displayName') or e.get('name') or key
         desc=f'{title}的已收录赛事信息与棋谱。{coverage(e)}。'
         body=table(['日期','组别','参赛人数','轮次','可复盘棋谱'],[[esc(e.get('date') or '未记录'),esc(e.get('groupLabel') or '未标注'),esc(e.get('participants') if e.get('participants') is not None else '未记录'),esc(e.get('rounds') or '未记录'),esc(e.get('gameCount',0))]])
-        body+='<p>'+anchor('/?event='+quote(key)+'&view=interactive','查看成绩、逐轮对阵与交互式棋谱')+'</p>'
+        zh, en = event_routes[key], event_en[key]
+        title_en = event_title_en(e)
+        interactive = '/?event='+quote(key)+'&view=interactive'
+        details = e.get('detailStatus') == 'published'
+        games = e.get('gameCount')
+        desc_en = f"Chess event archive · {e.get('date') or 'Date unknown'} · {title_en}. "
+        desc_en += f"{games} recorded games." if games else "No games available for replay."
+        body_en = '<p>'+anchor(zh,'中文')+' · '+anchor('/events/en','All events')+'</p>'
+        body_en += table(['Date','Time control','Participants','Rounds','Games'],
+                         [[esc(e.get(field) if e.get(field) not in (None,'') else '—')
+                           for field in ('date','timeControl','participants','rounds','gameCount')]])
+        if not details:
+            body += '<p>暂无成绩详情。</p>'
+            body_en += '<p>Standings are unavailable.</p>'
+        if not games:
+            body += '<p>暂无可复盘棋谱。</p>'
+        if details or games:
+            body += '<p>'+anchor(interactive,'打开交互式赛事记录')+'</p>'
+            body_en += '<p>'+anchor(interactive,'Interactive event record (中文)')+'</p>'
+
         if e.get('pgnPath'):
             url='/'+str(e['pgnPath']).lstrip('/')
-            if url.startswith('/api/event-pgn?'):body+='<p>'+anchor(url,'下载本赛事 PGN')+'</p>'
+            if url.startswith('/api/event-pgn?'):
+                body += '<p>'+anchor(url,'下载本赛事 PGN')+'</p>'
+                body_en += '<p>'+anchor(url,'Download event PGN')+'</p>'
+        for field in ('attribution','license'):
+            if e.get(field): body_en += '<p>'+esc(e[field])+'</p>'
         if e.get('attribution'):body+='<p>'+esc(e['attribution'])+'</p>'
         if e.get('license'):body+='<p>许可：'+esc(e['license'])+'</p>'
         # Copy only explicitly public structured rows, never raw capture evidence.
@@ -327,10 +342,14 @@ def build(root: Path, sid: str, now=None):
             standings=detail.get('standings',[])[:15]
             roster={str(p.get('playerNo')):p for p in detail.get('players',[])}
             rows=[]
+            rows_en=[]
             for r in standings:
                 rp=roster.get(str(r.get('playerNo')),{})
                 ident=str(rp.get('fideID') or '');name=players.get(ident,{}).get('displayName') or rp.get('name') or r.get('name') or '姓名未记录'
                 rows.append([esc(r.get('rank') or r.get('place') or '—'),player_link(players[ident]) if ident in players else esc(name),esc(r.get('points',r.get('score')) if r.get('points',r.get('score')) is not None else '—')])
+                label = anchor(english_routes[ident],english_name(players[ident])) if ident in players else esc(rp.get('name') or r.get('name') or '—')
+                rows_en.append([rows[-1][0],label,rows[-1][2]])
+            if rows_en: body_en += '<h2>Standings</h2>'+table(['Rank','Player','Points'],rows_en)
             if rows:body+='<h2>成绩摘要</h2>'+table(['名次','棋手','积分'],rows)
         ev_matches = brilliancies_by_event.get(key) or brilliancies_by_event.get(e.get('id', '')) or brilliancies_by_event.get(e.get('name', '')) or []
         if ev_matches:
@@ -340,7 +359,11 @@ def build(root: Path, sid: str, now=None):
         # Results archives have no verified venue or ticket inventory.
         graph=[{'@type':'CollectionPage','name':title,'url':ORIGIN+event_routes[key],
                 'description':desc,'inLanguage':'zh-CN','@id':ORIGIN+event_routes[key]+'#page'}]
-        add(event_routes[key],title,desc,body,graph)
+        add(zh,title,desc,'<p>'+anchor(en,'English')+'</p>'+body,graph)
+        alternate = alternates(zh,en)
+        outputs[route_file(zh)] = outputs[route_file(zh)].replace('</head>',alternate+'</head>')
+        outputs[route_file(en)] = english_page(en,title_en+' · Chess event',desc_en,body_en,sid,[],alternate)
+        page_specs[en] = {'title':title_en+' · Chess event'}
     rank_links=[]
     for g in ranks['groups']:
         for control,label in CONTROLS.items():
@@ -369,17 +392,33 @@ def build(root: Path, sid: str, now=None):
         body=table(['赛站','已收录组别','最近比赛日期'],station_rows)+'<p>'+anchor('/master-series','全部年份与交互筛选')+'</p>'
         add(route,yr+' 棋协大师赛','按赛站查看已收录组别、赛事成绩与棋谱覆盖。',body)
     catalog_rows=selected_events;chunks=[catalog_rows[i:i+25] for i in range(0,len(catalog_rows),25)] or [[]]
-    def event_paging(index):
-        links=[]
-        for i,label in [(0,'首页'),(index-1,'上一页'),(index+1,'下一页'),(len(chunks)-1,'末页')]:
-            if 0<=i<len(chunks) and i!=index:links.append(anchor('/events' if i==0 else f'/events/page/{i+1}',label))
-        return '<nav class="seo-links" aria-label="精选赛事分页">'+f'第 {index+1} / {len(chunks)} 页 · '+' · '.join(links)+'</nav>'
-    paging=event_paging(0)
-    for i,chunk in enumerate(chunks[1:],2):add(f'/events/page/{i}',f'精选赛事目录 · 第 {i} 页','按赛事查找已收录成绩与可用棋谱；完整目录可在查棋谱页面筛选。',event_table(chunk)+event_paging(i-1))
-    totals=metrics['totals']
+    def directory(base, index):
+        return base if not index else f'{base}/page/{index+1}'
+    def event_paging(index, english=False):
+        base = '/events/en' if english else '/events'
+        labels = ('First','Previous','Next','Last') if english else ('首页','上一页','下一页','末页')
+        links = [anchor(directory(base,i),label) for i,label in zip((0,index-1,index+1,len(chunks)-1),labels)
+                 if 0<=i<len(chunks) and i!=index]
+        if index == 0 and len(chunks)>1:
+            links.append('<details><summary>'+('All pages' if english else '全部页码')+'</summary>'+
+                         ' '.join(anchor(directory(base,i),str(i+1)) for i in range(1,len(chunks)))+'</details>')
+        return f'<nav class="seo-links">{index+1} / {len(chunks)} · '+' · '.join(links)+'</nav>'
+    for i,chunk in enumerate(chunks):
+        zh, en = directory('/events',i), directory('/events/en',i)
+        if i:
+            add(zh,f'赛事目录 · 第 {i+1} 页','按日期查找赛事、成绩与可用棋谱。',
+                '<p>'+anchor(en,'English')+'</p>'+event_table(chunk)+event_paging(i))
+            outputs[route_file(zh)] = outputs[route_file(zh)].replace('</head>',alternates(zh,en)+'</head>')
+        title = 'Chess event archive' + (f' · Page {i+1}' if i else '')
+        listing = table(['Date','Event','Games'],[[esc(e.get('date') or '—'),anchor(event_en[event_key(e)],event_title_en(e)),
+                                                  esc(e.get('gameCount',0))] for e in chunk])
+        body = '<p>'+anchor(zh,'中文')+'</p>'+listing+event_paging(i,True)
+        outputs[route_file(en)] = english_page(en,title,f'Browse {len(selected_events):,} chess events by date, with available results and PGNs.',body,sid,[],alternates(zh,en))
+        page_specs[en] = {'title':title}
+    totals=metrics["totals"]
     blocks={
       'index.html':('<h2>查找棋手与比赛</h2><p>已收录 '+esc(totals['playersWithGames'])+' 名有棋谱棋手，公共目录提供 '+esc(totals['playableUniqueGames'])+' 局独立可复盘棋谱。</p><div class="seo-links">'+''.join(player_link(p) for p in selected[:8])+'</div><p>'+anchor('/players','全部 FIDE 棋手目录')+' · '+anchor('/names','中文姓名目录')+'</p>'),
-      'events.html':'<h2>精选赛事目录</h2>'+event_table(chunks[0])+paging,
+      'events.html':'<h2>赛事目录</h2>'+event_table(chunks[0])+event_paging(0),
       'leaderboards.html':'<h2>标准棋 · 成年组</h2>'+table(['排序','棋手','等级分'],[[str(i),player_link(p),esc(players[str(p['fideID'])].get('standard'))] for i,p in enumerate(next(g for g in ranks['groups'] if g['id']=='OPEN')['rankings']['standard']['all']['players'][:20],1)])+f'<p>官方榜单生效月：{month[:7]}。自然年龄、非赛事名次；含注册表覆盖的转出棋手。</p>',
       'master-series.html':'<h2>按年份查看赛站</h2><div class="seo-links">'+''.join(anchor(p,l) for p,l in year_links)+'</div>'+''.join('<h3>'+esc(y['year'])+' 年</h3><ul>'+''.join('<li>'+anchor(station_links[(str(y['year']),s['station'])],s['station'])+' · '+esc(s['groupCount'])+' 个已收录组别</li>' for s in y['stations'] if (str(y['year']),s['station']) in station_links)+'</ul>' for y in master['years']),
       'brilliancies.html':'<h2>精选实战妙手</h2><p>精选实战中的弃子招法，提供引擎复核记录、实际续着和分析变化。</p>'+table(['标题','对阵','妙手','解说'],brilliancy_rows)}
@@ -391,6 +430,9 @@ def build(root: Path, sid: str, now=None):
         raw=raw.replace('</head>',metadata(route,title,description,[{'@type':'WebSite' if route=='/' else 'CollectionPage','@id':ORIGIN+route,'url':ORIGIN+route,'name':title}])+f'<meta name="chessdb-snapshot" content="{esc(sid)}"><link rel="stylesheet" href="/seo.css?v=20260918-1"><script src="/seo.js?v=20260918-1" defer></script></head>')
         extra=('<details class="seo-directory"><summary>按年龄与棋种查看榜单</summary><div class="seo-links">'+''.join(anchor(p,l) for p,l in rank_links)+'</div></details>') if template=='leaderboards.html' else ''
         fragment=f'<noscript><style>#eventsStatus,#reportLoading,.events-toolbar,#timeTabs,.leaderboard-filters,#refreshButton,.br-toolbar,#brListContainer{{display:none!important}}</style></noscript><section id="seo-content" class="seo-content">{blocks[template]}</section>{extra}{footer()}'
+        if template=='events.html':
+            raw=raw.replace('</head>',alternates('/events','/events/en')+'</head>')
+            fragment='<p class="seo-links">'+anchor('/events/en','English event archive')+'</p>'+fragment
         if template=='master-series.html':
             fragment+='<nav class="seo-links" aria-label="年度赛事页面">'+''.join(anchor(p,l) for p,l in year_links)+'</nav>'
         if template=='index.html':
@@ -411,10 +453,10 @@ def build(root: Path, sid: str, now=None):
     for p in sorted(pages,key=lambda p:p['route']):
         u=SubElement(urlset,'url');SubElement(u,'loc').text=ORIGIN+p['route'];SubElement(u,'lastmod').text=p['lastmod']
     outputs['sitemap.xml']=tostring(urlset,encoding='unicode',xml_declaration=True)
-    outputs['llms.txt']='# ChessDB 中国国际象棋棋手数据库\n\n公开棋手、FIDE 等级分、赛事成绩与棋谱；完整性以各页标注为准。\n\n'+''.join(f'- [{label}]({ORIGIN}{route})\n' for route,label in [('/players/en','Chess players in English'),('/players','全部 FIDE 棋手'),('/names','中文姓名目录'),('/events','查棋谱'),('/leaderboards','棋手排行榜'),('/master-series','棋协大师赛'),('/brilliancies','实战妙手'),('/methodology','口径与许可'),('/developers','API 与 PGN')])
+    outputs['llms.txt']='# ChessDB 中国国际象棋棋手数据库\n\n公开棋手、FIDE 等级分、赛事成绩与棋谱；完整性以各页标注为准。\n\n'+''.join(f'- [{label}]({ORIGIN}{route})\n' for route,label in [('/players/en','Chess players in English'),('/players','全部 FIDE 棋手'),('/names','中文姓名目录'),('/events','查棋谱'),('/events/en','Chess events in English'),('/leaderboards','棋手排行榜'),('/master-series','棋协大师赛'),('/brilliancies','实战妙手'),('/methodology','口径与许可'),('/developers','API 与 PGN')])
     templates={name:digest((docs/name).read_bytes()) for name in TEMPLATES}
     assets={name:digest((docs/name).read_bytes()) for name in ('seo.css','seo.js','ui.css')}
-    manifest={'schemaVersion':1,'snapshotId':sid,'origin':ORIGIN,'generatedAt':now,'registryListDate':month,'templates':templates,'assets':assets,'builderSha256':digest(Path(__file__).read_bytes()),'pages':sorted(pages,key=lambda p:p['route']),'routes':{'players':player_routes,'english':english_routes,'events':event_routes,'names':name_routes},'coverage':{'registryPlayers':len(players),'playerPages':len(player_routes),'eventPages':len(event_routes),'namePages':len(name_routes),'englishProfiles':len(english_routes),'maxPages':SITEMAP_LIMIT},'files':[{'file':name,'sha256':digest(body.encode()),'bytes':len(body.encode())} for name,body in sorted(outputs.items())]}
+    manifest={'schemaVersion':1,'snapshotId':sid,'origin':ORIGIN,'generatedAt':now,'registryListDate':month,'templates':templates,'assets':assets,'builderSha256':digest(Path(__file__).read_bytes()),'pages':sorted(pages,key=lambda p:p['route']),'routes':{'players':player_routes,'english':english_routes,'events':event_routes,'eventsEnglish':event_en,'names':name_routes},'coverage':{'registryPlayers':len(players),'playerPages':len(player_routes),'eventPages':len(event_routes),'englishEventPages':len(event_en),'namePages':len(name_routes),'englishProfiles':len(english_routes),'maxPages':SITEMAP_LIMIT},'files':[{'file':name,'sha256':digest(body.encode()),'bytes':len(body.encode())} for name,body in sorted(outputs.items())]}
     target.parent.mkdir(parents=True,exist_ok=True)
     staging=Path(tempfile.mkdtemp(prefix='.seo-',dir=target.parent))
     try:

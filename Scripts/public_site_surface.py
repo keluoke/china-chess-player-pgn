@@ -35,19 +35,34 @@ def public_html_paths(docs_root: pathlib.Path = ROOT / "docs") -> list[pathlib.P
 
 PROFILE_FILE = re.compile(r"players/(en/)?fide-([0-9]{1,12})\.html")
 PROFILE_PREFIXES = {"zh": "players/fide-", "en": "players/en/fide-"}
+EVENT_FILE = re.compile(r"events/(en/)?(?!en\.|page\.)([A-Za-z0-9_-]+)\.html")
+PREFIXES = {**PROFILE_PREFIXES, "events-zh":"events/", "events-en":"events/en/"}
 BUCKETS = 256
+
+
+def packed_location(relative):
+    match = PROFILE_FILE.fullmatch(relative)
+    if match:
+        return ("en" if match[1] else "zh", int(match[2]) % BUCKETS, match[2])
+    match = EVENT_FILE.fullmatch(relative)
+    if match:
+        # ASCII event slugs include archive IDs. Keep in sync with _middleware.js.
+        number = 0
+        for char in match[2]:
+            number = (31 * number + ord(char)) % BUCKETS
+        return ("events-en" if match[1] else "events-zh", number, match[2])
+
 
 
 def pack_public_pages(source, destination, files):
     """Use separate language buckets so each request reads only its own language."""
-    buckets = {lang: [{} for _ in range(BUCKETS)] for lang in PROFILE_PREFIXES}
+    buckets = {lang: [{} for _ in range(BUCKETS)] for lang in PREFIXES}
     for row in files:
         relative = row["file"]
-        match = PROFILE_FILE.fullmatch(relative)
-        if match:
-            lang = "en" if match[1] else "zh"
-            fid = match[2]
-            buckets[lang][int(fid) % BUCKETS][fid] = (source / relative).read_text(encoding="utf-8")
+        location = packed_location(relative)
+        if location:
+            lang, number, fid = location
+            buckets[lang][number][fid] = (source / relative).read_text(encoding="utf-8")
         else:
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -63,7 +78,7 @@ def pack_public_pages(source, destination, files):
 def validate_packed_pages(site, generated):
     """Check both language inventories and each document against the certified HTML."""
     found = set()
-    for lang, prefix in PROFILE_PREFIXES.items():
+    for lang, prefix in PREFIXES.items():
         folder = site / f"data/seo-{lang}"
         if (not folder.is_dir() or folder.is_symlink() or
                 set(folder.iterdir()) != {folder / f"{n}.json" for n in range(BUCKETS)}):
@@ -77,12 +92,12 @@ def validate_packed_pages(site, generated):
                 raise ValueError("SEO_BUCKET_INVALID: "+str(path))
             for fid, html in pages.items():
                 key = f"{prefix}{fid}.html"
-                if (not PROFILE_FILE.fullmatch(key) or int(fid) % BUCKETS != n or key not in generated
+                if (packed_location(key) != (lang,n,fid) or key not in generated
                         or (site / key).exists() or not isinstance(html, str)
                         or html.encode("utf-8") != generated[key].read_bytes()):
                     raise ValueError("SEO_BUCKET_INVALID: "+key)
                 found.add(key)
-    if found != {key for key in generated if PROFILE_FILE.fullmatch(key)}:
+    if found != {key for key in generated if packed_location(key)}:
         raise ValueError("SEO_BUCKET_MISSING")
     return found
 

@@ -78,3 +78,24 @@ for (const [lang, prefix] of [['zh', ''], ['en', 'en/']]) {
   assert.equal(missing.status,503);
   assert.equal(missing.headers.get('Cache-Control'),'no-store');
 }
+for (const [prefix,lang] of [['','zh'],['en/','en']]) {
+  const id = 'ev-c3df84806b2deb01';
+  const path = '/events/'+prefix+id;
+  const html = '<link rel="canonical" href="'+target+path+'">';
+  const get = (suffix,method='GET') => onRequest({
+    request:new Request(target+path+suffix,{method}),
+    env:{ASSETS:{fetch:async url=>{
+      assert.equal(url.pathname,'/data/seo-events-'+lang+'/254.json');
+      return Response.json({[id]:html});
+    }}},
+    next:async()=>new Response(null,{status:404})
+  });
+  assert.equal(await (await get('')).text(),html);
+  assert.equal(await (await get('','HEAD')).text(),'');
+  assert.equal((await get('.html')).headers.get('Location'),target+path);
+  assert.match((await get('?q=test')).headers.get('X-Robots-Tag'),/noindex/);
+  assert.equal((await run(old+path+'/')).headers.get('Location'),target+path);
+}
+for (const path of ['/events/en','/events/en/page/2','/events/page/2']) {
+  assert.equal(await (await run(target+path)).text(),'original');
+}
