@@ -134,6 +134,7 @@ def evaluate(traffic, usage, previous=None):
         elif value>=warn: alerts.append("warning-"+name)
     if traffic is not None:
         threshold("functions-day",traffic["today"],70000,90000)
+        threshold("functions-24h",traffic["rolling"],70000,90000)
         threshold("functions-hour",traffic["hour"],10000,25000)
         if traffic["median"]>0 and traffic["rolling"]>=20000:
             threshold("functions-surge",traffic["rolling"]/traffic["median"],3,6)
@@ -152,6 +153,18 @@ def evaluate(traffic, usage, previous=None):
     return alerts
 
 
+def transitions(current, prior):
+    # Don't report a recovery for metrics that could not be read.
+    still_unknown = set()
+    for code in prior:
+        group = "functions" if "-functions-" in code else "r2"
+        if not code.startswith("unknown-") and "unknown-"+group in current:
+            still_unknown.add(code)
+    active = set(current) | still_unknown
+    return {"active":sorted(active), "new":sorted(active-set(prior)),
+            "cleared":sorted(set(prior)-active)}
+
+
 def main():
     now=datetime.now(UTC)
     failures=[]
@@ -164,24 +177,37 @@ def main():
             failures.append("unknown-"+name)
     traffic=measure("functions",lambda:pages(now,os.environ["CLOUDFLARE_API_TOKEN"]))
     usage=measure("r2",lambda:storage(now))
+    baseline={}
+    old=Path("baseline/r2-totals.json")
+    if old.exists():
+        baseline=json.loads(old.read_text())
+    prior=baseline.get("active",[])
     previous=None
+    if baseline.get("groups") and timedelta(0)<now-datetime.fromisoformat(baseline["at"])<timedelta(hours=3):
+        previous=baseline["groups"]
+        if "active" not in baseline:
+            prior=evaluate(None,previous)
     if usage:
-        Path("r2-totals.json").write_text(json.dumps({"at":stamp(now),"groups":usage}))
-        old=Path("baseline/r2-totals.json")
-        if old.exists():
-            baseline=json.loads(old.read_text())
-            if timedelta(0)<now-datetime.fromisoformat(baseline["at"])<timedelta(hours=3):
-                previous=baseline["groups"]
         print("R2 inventory read; comparison baseline:",bool(previous))
     if traffic:
         print("Production Pages analytics available through",traffic["through"])
-    alerts=failures+evaluate(traffic,usage,previous)
-    for code in alerts:
-        print("::error::"+code)
+    state=transitions(failures+evaluate(traffic,usage,previous),prior)
+    report={"at":stamp(now),"groups":usage,**state}
+    if previous and usage:
+        report["changeBytes"]={key:sum(usage[k][key]-previous[k][key] for k in PREFIXES)
+                               for key in ("history","bytes")}
+        report["since"]=baseline["at"]
+    Path("r2-totals.json").write_text(json.dumps(report))
+    # Fail on new alerts for Actions notifications. Preserve active warnings on later runs.
+    for code in state["active"]:
+        level="error" if code in state["new"] or code in failures else "warning"
+        print(f"::{level}::{code}")
+    print("CAPACITY_STATE",json.dumps(state))
     with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as output:
         print("ChessDB capacity — "+stamp(now),file=output)
-        print("\n"+(", ".join(alerts) if alerts else "All checks passed"),file=output)
-    return int(bool(alerts))
+        for kind,codes in state.items():
+            print(f"- {kind} — {', '.join(codes) or 'none'}",file=output)
+    return int(bool(failures or state["new"]))
 
 
 if __name__=="__main__":

@@ -37,7 +37,17 @@ class CapacityTests(unittest.TestCase):
         traffic=dict(normal,today=90000,hour=11000,errors=600,rolling=92000)
         usage={"site":dict(baseline["site"],history=1024*m.MIB,added24h=512*m.MIB)}
         self.assertEqual(set(m.evaluate(traffic,usage,baseline)),{
-            "critical-functions-day","warning-functions-hour","critical-functions-surge",
+            "critical-functions-day","critical-functions-24h","warning-functions-hour","critical-functions-surge",
             "critical-functions-errors","warning-r2-history","critical-r2-new-24h",
             "critical-r2-history-growth"})
         self.assertEqual(m.evaluate(normal,baseline,usage),[])
+
+    def test_dedup_escalation_missing_readings_recovery(self):
+        warning=["warning-r2-history"]
+        self.assertEqual(m.transitions(warning,[])["new"],warning)
+        self.assertFalse(m.transitions(warning,warning)["new"])
+        critical=["critical-r2-history"]
+        self.assertEqual(m.transitions(critical,warning)["new"],critical)
+        unknown=m.transitions(["unknown-r2"],critical)
+        self.assertFalse(unknown["cleared"])
+        self.assertEqual(m.transitions([],unknown["active"])["cleared"],critical+["unknown-r2"])
