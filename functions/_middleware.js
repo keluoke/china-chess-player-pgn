@@ -1,3 +1,4 @@
+import {isSiteAsset,siteAsset} from '../site-assets.mjs';
 const ORIGIN = 'https://db.chessdiff.com';
 const LEGACY_HOST = 'chessdb.aigclabs.cc';
 const LEGACY_REDIRECT_STATUS = 301;
@@ -61,6 +62,7 @@ async function packedPage(context, url, match, event) {
 
 export async function onRequest(context) {
   const url = new URL(context.request.url);
+  if (isSiteAsset(url.pathname)) return siteAsset(context,url.pathname);
   if (!['GET','HEAD'].includes(context.request.method) || !htmlPath(url.pathname)) return context.next();
   const old = url.hostname === LEGACY_HOST;
   const alias = url.hostname === PAGES_ALIAS;

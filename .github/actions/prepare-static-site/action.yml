@@ -119,6 +119,9 @@ runs:
           exit 1
         fi
 
+        # Check the complete public projection before moving any file into R2 staging.
+        python3 Scripts/validate_public_privacy.py --site-root "$out"
+        python3 .github/actions/prepare-static-site/r2_assets.py pack "$out" "$RUNNER_TEMP/site-r2"
         # Include capacity telemetry in the existing discovery baseline for the next deploy.
         python3 - "$out" <<'PY'
         import json, pathlib, sys
@@ -159,5 +162,4 @@ runs:
           echo "Static site artifact contains ${file_count} files; keep it at or below ${{ inputs.max-files }} before deploy." >&2
           exit 1
         fi
-        python3 Scripts/validate_public_privacy.py --site-root "$out"
         echo "Prepared $out (${size_kib} KiB, ${file_count} files)."

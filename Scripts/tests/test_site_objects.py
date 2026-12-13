@@ -1,0 +1,61 @@
+import gzip
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+script = Path(__file__).resolve().parents[2]/".github/actions/prepare-static-site/r2_assets.py"
+spec = importlib.util.spec_from_file_location("r2_assets", script)
+assets = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(assets)
+
+
+class SiteObjects(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.site = Path(tmp.name)/"site"
+        self.staging = Path(tmp.name)/"staging"
+        self.detail = f"{assets.EVENTS}/tnr123.json"
+        self.pgn = f"{assets.BULK}/pgn/tnr123.pgn"
+        self.write("data/snapshot.json", {"snapshotId":"fixture"})
+        for n in range(256):
+            self.write(f"{assets.PLAYERS}/{n:02x}.json",{"snapshotId":"fixture","players":{}})
+        self.write(self.detail,{"snapshotId":"fixture","title":"合成赛事"})
+        self.write(f"{assets.EVENTS}/manifest.json",{"snapshotId":"fixture","events":[{"path":self.detail}]})
+        self.write(self.pgn,b'[Event "Test"]\n')
+        self.write(f"{assets.BULK}/manifest.json",{"events":[{"pgnPath":self.pgn,
+                  "sha256":assets.sha((self.site/self.pgn).read_bytes())}]})
+
+    def write(self,path,value):
+        f=self.site/path
+        f.parent.mkdir(parents=True,exist_ok=True)
+        f.write_bytes(value if isinstance(value,bytes) else json.dumps(value).encode())
+
+    def test_roundtrip_and_deduplication(self):
+        originals={p:(self.site/p).read_bytes() for p in assets.inventory(self.site)}
+        assets.pack(self.site,self.staging)
+        self.assertEqual(len(list(self.staging.iterdir())),5)
+        for path,data in originals.items():
+            self.assertFalse((self.site/path).exists())
+            table=json.loads((self.site/assets.MAPS/f"{assets.shard(path)}.json").read_bytes())
+            digest,raw,size=table["assets"][path]
+            compressed=(self.staging/digest).read_bytes()
+            self.assertEqual(assets.sha(compressed),digest)
+            self.assertEqual((gzip.decompress(compressed),raw,size),(data,assets.sha(data),len(data)))
+
+    def test_invalid_source_never_removes_files(self):
+        for name,value in [(self.detail,{"snapshotId":"stale"}),(self.pgn,b"changed"),
+                           (assets.PLAYERS+"/unexpected.json",{})]:
+            path=self.site/name
+            original=path.read_bytes() if path.exists() else None
+            self.write(name,value)
+            with self.assertRaises(ValueError):
+                assets.pack(self.site,self.staging/name)
+            self.assertTrue((self.site/self.detail).is_file())
+            self.assertTrue((self.site/self.pgn).is_file())
+            if original is None:
+                path.unlink()
+            else:
+                path.write_bytes(original)

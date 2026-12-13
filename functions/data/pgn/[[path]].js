@@ -1,3 +1,4 @@
+import {siteAsset} from '../../../site-assets.mjs';
 const DATA_ORIGIN = "https://data.chessdb.aigclabs.cc";
 const SAFE_PGN_PATH = /^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.pgn$/;
 const BY_PLAYER_PATH = /^by-player\/fide-(\d+)\/([A-Za-z0-9._-]+)\.pgn$/;
@@ -9,13 +10,13 @@ function requestedPath(params) {
   return SAFE_PGN_PATH.test(value) && !value.split("/").includes("..") ? value : "";
 }
 
-async function resolveByPlayerObject(request, path) {
+async function resolveByPlayerObject(context, path) {
   const match = BY_PLAYER_PATH.exec(path);
   if (!match) return null;
   const fideID = match[1];
   const bucket = (Number.parseInt(fideID, 10) % 256).toString(16).padStart(2, "0");
-  const bucketURL = new URL(`/data/index/by-player-buckets/${bucket}.json`, request.url);
-  const response = await fetch(bucketURL, { cf: { cacheEverything: true, cacheTtl: 300 } });
+  const bucketURL = new URL(`/data/index/by-player-buckets/${bucket}.json`, context.request.url);
+  const response = await siteAsset(context, bucketURL.pathname, new Request(bucketURL));
   if (!response.ok) throw new Error("player PGN index unavailable");
   const payload = await response.json();
   const detail = payload?.players?.[fideID];
@@ -59,7 +60,7 @@ async function proxyPGN(context, headOnly = false) {
 
   let resolved;
   try {
-    resolved = await resolveByPlayerObject(context.request, path);
+    resolved = await resolveByPlayerObject(context, path);
   } catch {
     return new Response("PGN index unavailable", {
       status: 503,
