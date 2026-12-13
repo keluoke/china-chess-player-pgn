@@ -1,0 +1,48 @@
+name: Audit R2 retention
+on:
+  schedule:
+    - cron: '32 5 * * 2'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/retention/**'
+      - '.github/workflows/r2-retention.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chessdb-r2-retention-audit
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/retention
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Test protections and restore
+        run: |
+          python3 -m pip install httpx==0.28.1 boto3==1.43.51
+          python3 -m unittest discover -s .github/retention
+      - name: Fetch commit history without dataset blobs
+        run: |
+          git clone --bare --single-branch --branch main --filter=blob:none https://github.com/keluoke/china-chess-player-pgn.git "$RUNNER_TEMP/history.git"
+          test "$(git -C "$RUNNER_TEMP/history.git" rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Compare R2 with all published PGN receipts and rollback deployments
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python3 .github/retention/audit.py "$RUNNER_TEMP/history.git" --workflow
