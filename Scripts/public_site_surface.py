@@ -1,5 +1,7 @@
 """One allowlist for deployed HTML, validation and public-copy tests."""
 import argparse
+import gzip
+import zlib
 import json
 import pathlib
 import shutil
@@ -71,8 +73,9 @@ def pack_public_pages(source, destination, files):
         folder = destination / f"data/seo-{lang}"
         folder.mkdir(parents=True, exist_ok=True)
         for number, pages in enumerate(groups):
-            (folder / f"{number}.json").write_text(
-                json.dumps(pages, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            data = json.dumps(pages, ensure_ascii=False, separators=(",", ":")).encode()
+            # Opaque files prevent HTTP content encoding from consuming our gzip layer.
+            (folder / f"{number}.bin").write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
 
 
 def validate_packed_pages(site, generated):
@@ -81,13 +84,16 @@ def validate_packed_pages(site, generated):
     for lang, prefix in PREFIXES.items():
         folder = site / f"data/seo-{lang}"
         if (not folder.is_dir() or folder.is_symlink() or
-                set(folder.iterdir()) != {folder / f"{n}.json" for n in range(BUCKETS)}):
+                set(folder.iterdir()) != {folder / f"{n}.bin" for n in range(BUCKETS)}):
             raise ValueError("SEO_BUCKET_INVENTORY: "+lang)
         for n in range(BUCKETS):
-            path = folder / f"{n}.json"
+            path = folder / f"{n}.bin"
             if path.is_symlink():
                 raise ValueError("SEO_BUCKET_SYMLINK")
-            pages = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                pages = json.loads(gzip.decompress(path.read_bytes()))
+            except (OSError, EOFError, zlib.error, ValueError) as exc:
+                raise ValueError("SEO_BUCKET_INVALID: "+str(path)) from exc
             if not isinstance(pages, dict):
                 raise ValueError("SEO_BUCKET_INVALID: "+str(path))
             for fid, html in pages.items():

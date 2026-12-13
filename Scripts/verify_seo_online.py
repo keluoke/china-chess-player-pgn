@@ -3,8 +3,7 @@
 from __future__ import annotations
 import argparse, hashlib, json, subprocess, tempfile
 from pathlib import Path
-from xml.etree import ElementTree as ET
-from validate_seo_pages import Document, ORIGIN
+from validate_seo_pages import Document, ORIGIN, validate_maps
 ROOT=Path(__file__).resolve().parents[1]
 
 def fetch(url,follow=True):
@@ -39,8 +38,7 @@ def verify(root=ROOT,site=ORIGIN,legacy_status=None):
     robots,_=check('/robots.txt')
     if f'Sitemap: {ORIGIN}/sitemap.xml' not in robots.decode().splitlines():raise ValueError('SEO_ROBOTS_SITEMAP_MISMATCH')
     check('/__seo_missing_page_probe__',404)
-    sitemap_body,_=check('/sitemap.xml');sitemap=ET.fromstring(sitemap_body);urls={e.text for e in sitemap.findall('.//{*}loc')}
-    if urls!={ORIGIN+p['route'] for p in manifest['pages']}:raise ValueError('SEO_ONLINE_SITEMAP_MISMATCH')
+    validate_maps(manifest,lambda name:check('/'+name,mime='xml')[0])
     chosen=[]
     for prefix in ['/','/events','/events/en','/leaderboards','/master-series','/about','/methodology','/developers','/players','/names']:
         chosen.extend(p for p in manifest['pages'] if p['route']==prefix)

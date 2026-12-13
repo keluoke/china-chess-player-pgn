@@ -1,10 +1,12 @@
+import {gzipSync} from 'node:zlib';
+const packed = pages => new Response(gzipSync(JSON.stringify(pages)));
 import assert from 'node:assert/strict';
 import {onRequest} from '../../functions/_middleware.js';
 const target = 'https://db.chessdiff.com';
 const old = 'https://chessdb.aigclabs.cc';
 const alias = 'https://china-chess-player-pgn.pages.dev';
 const routes = {players:{'8602980':'/players/fide-8602980'},events:{'1234567':'/events/1234567'}};
-const run = (url,method='GET') => onRequest({request:new Request(url,{method}),env:{ASSETS:{fetch:async()=>Response.json(routes)}},next:async()=>new Response('original',{headers:{'Content-Type':'text/html'}})});
+const run = (url,method='GET') => onRequest({request:new Request(url,{method}),env:{ASSETS:{fetch:async asset=>asset.pathname.endsWith('.bin') ? packed({}) : Response.json(routes)}},next:async()=>new Response('original',{headers:{'Content-Type':'text/html'}})});
 const root = await run(old+'/');
 assert.ok([302,301].includes(root.status));
 const legacyStatus = root.status;
@@ -55,9 +57,9 @@ for (const [lang, prefix] of [['zh', ''], ['en', 'en/']]) {
   const serve = (path,method='GET',content=html) => onRequest({
     request:new Request(target+path,{method}),
     env:{ASSETS:{fetch:async url=>{
-      assert.equal(url.pathname,'/data/seo-'+lang+'/'+(8602980 % 256)+'.json');
+      assert.equal(url.pathname,'/data/seo-'+lang+'/'+(8602980 % 256)+'.bin');
       assert.equal(url.search,'');
-      return Response.json({'8602980':content});
+      return packed({'8602980':content});
     }}},
     next:async()=>new Response('missing',{status:404})
   });
@@ -85,8 +87,8 @@ for (const [prefix,lang] of [['','zh'],['en/','en']]) {
   const get = (suffix,method='GET') => onRequest({
     request:new Request(target+path+suffix,{method}),
     env:{ASSETS:{fetch:async url=>{
-      assert.equal(url.pathname,'/data/seo-events-'+lang+'/254.json');
-      return Response.json({[id]:html});
+      assert.equal(url.pathname,'/data/seo-events-'+lang+'/254.bin');
+      return packed({[id]:html});
     }}},
     next:async()=>new Response(null,{status:404})
   });
@@ -99,3 +101,24 @@ for (const [prefix,lang] of [['','zh'],['en/','en']]) {
 for (const path of ['/events/en','/events/en/page/2','/events/page/2']) {
   assert.equal(await (await run(target+path)).text(),'original');
 }
+
+const cached = new Map();
+globalThis.caches = {default:{
+  async match(key) { return cached.get(key.url)?.clone(); },
+  async put(key,value) { cached.set(key.url,value); }
+}};
+const page = '/events/en/42';
+const request = (version, query='', method='GET') => onRequest({
+  request:new Request(target+page+query,{method}),
+  env:{ASSETS:{fetch:async()=>version ? packed({42:'<link rel="canonical" href="'+target+page+'">'+version}) : new Response('broken')}},
+  waitUntil:promise=>promise
+});
+assert.equal((await request('a','?q=1')).headers.get('X-SEO-Cache'),'MISS');
+const hit=await request('a');
+assert.equal(hit.headers.get('X-SEO-Cache'),'HIT');
+assert.equal(hit.headers.get('X-Robots-Tag'),null);
+assert.equal(await (await request('a','','HEAD')).text(),'');
+assert.match(await (await request('b')).text(),/>b$/);
+assert.match(await (await request('a')).text(),/>a$/);
+assert.equal((await request(null)).status,503);
+assert.equal(cached.size,2);

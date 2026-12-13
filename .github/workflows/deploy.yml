@@ -149,7 +149,20 @@ jobs:
               value = json.loads(p.read_text())
               assert isinstance(value.get('pages'), list)
           except (OSError, ValueError, AssertionError, AttributeError):
+              value = {}
               p.write_text('{}')
+          current = json.loads(Path('.cloudflare-pages-site/data/seo-public.json').read_bytes())['capacity']
+          previous = value.get('capacity') if isinstance(value.get('capacity'),dict) else {}
+          summary = Path('/tmp/seo-capacity.json')
+          delta = {k:v-previous[k] for k,v in current.items() if isinstance(previous.get(k),int)}
+          summary.write_text(json.dumps(dict(current=current, change=delta)))
+          if delta.get('payloadBytes',0) >= 16 * 1024**2:
+              print('::warning::Pages payload grew by at least 16 MiB since the previous release.')
+          import os
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as report:
+              print('### Pages capacity', '| Metric | Current | Change |','|---|---:|---:|',sep='\n',file=report)
+              for key,number in current.items():
+                  print(f"| {key} | {number} | {delta.get(key,'—')} |",file=report)
           PYCODE
 
       - name: Refuse to deploy behind the live data snapshot
@@ -245,6 +258,7 @@ jobs:
             /tmp/indexnow-receipt.json
             /tmp/seo-observation.json
             /tmp/seo-previous.json
+            /tmp/seo-capacity.json
           if-no-files-found: ignore
 
       - name: Record exact deployment receipt

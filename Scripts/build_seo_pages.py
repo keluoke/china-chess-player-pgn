@@ -12,11 +12,12 @@ import re
 import shutil
 import tempfile
 from urllib.parse import quote
-from xml.etree.ElementTree import Element, SubElement, tostring
+from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = 'https://db.chessdiff.com'
-SITEMAP_LIMIT = 50000
+SITEMAP_LIMIT = 20000
+SITEMAP_BYTES = 48_000_000
 NAME_PAGE_LIMIT = 730  # Preserve the published name directory independently of event growth.
 CONTROLS = {'standard': '标准棋', 'rapid': '快棋', 'blitz': '超快棋'}
 TEMPLATES = ('index.html', 'events.html', 'leaderboards.html', 'master-series.html', 'brilliancies.html')
@@ -34,6 +35,49 @@ def external_url(value):
     if value.startswith('/') and not value.startswith('//'): return value
     if value.startswith('https://data.chessdb.aigclabs.cc/'): return value
     return ''
+def sitemap_group(route):
+    for name in ('players', 'events'):
+        if route == '/'+name or route.startswith('/'+name+'/'):
+            return name + ('-en' if route.split('/')[2:3] == ['en'] else '-zh')
+    section = route.split('/')[1]
+    return section if section in ('names','brilliancies') else 'general'
+
+
+def build_sitemaps(pages, previous, now):
+    namespace = 'http://www.sitemaps.org/schemas/sitemap/0.9'
+    def start(tag):
+        return f'<?xml version="1.0" encoding="utf-8"?><{tag} xmlns="{namespace}">'
+    groups = {}
+    for page in sorted(pages, key=lambda p:p['route']):
+        groups.setdefault(sitemap_group(page['route']), []).append(page)
+    files, dates, index = {}, {}, []
+    old = {row['file']:row['sha256'] for row in previous.get('files', [])}
+    overhead = len(start('urlset')+'</urlset>')
+    def emit(name, entries):
+        body = start('urlset')+''.join(entries)+'</urlset>'
+        files[name] = body
+        unchanged = old.get(name) == digest(body.encode())
+        dates[name] = previous.get('sitemapDates',{}).get(name,now) if unchanged else now
+        index.append(f'<sitemap><loc>{ORIGIN}/{name}</loc><lastmod>{dates[name]}</lastmod></sitemap>')
+    for group, rows in sorted(groups.items()):
+        entries, size, part = [], overhead, 1
+        for row in rows:
+            entry = f"<url><loc>{escape(ORIGIN+row['route'])}</loc><lastmod>{row['lastmod']}</lastmod></url>"
+            length = len(entry.encode())
+            if overhead+length > SITEMAP_BYTES:
+                raise ValueError('SEO_SITEMAP_ENTRY_TOO_LARGE')
+            if len(entries) >= SITEMAP_LIMIT or size+length > SITEMAP_BYTES:
+                emit(f'sitemap-{group}-{part:03}.xml',entries)
+                entries, size, part = [], overhead, part+1
+            entries.append(entry)
+            size += length
+        emit(f'sitemap-{group}-{part:03}.xml',entries)
+    files['sitemap.xml'] = start('sitemapindex')+''.join(index)+'</sitemapindex>'
+    if len(index)>50000 or len(files['sitemap.xml'].encode())>SITEMAP_BYTES:
+        raise ValueError('SEO_SITEMAP_INDEX_TOO_LARGE')
+    return files, dates
+
+
 def event_key(event):
     value = str(event.get('tournamentID') or event.get('id') or event.get('eventID') or '')
     match = re.fullmatch(r'chess-results(?::|-tnr)(\d+)', value)
@@ -440,7 +484,6 @@ def build(root: Path, sid: str, now=None):
         else:
             raw=raw.replace('</main>',fragment+'</main>',1)
         outputs[template]=raw;page_specs[route]={'title':title}
-    if len(page_specs)>SITEMAP_LIMIT:raise ValueError('SEO_PAGE_BUDGET_EXCEEDED')
     # Previous metadata preserves published URL allocation and semantic dates, never facts.
     old={p['route']:p for p in previous.get('pages',[])};pages=[]
     for route, spec in page_specs.items():
@@ -449,14 +492,12 @@ def build(root: Path, sid: str, now=None):
         sh=digest(semantic.encode());prev=old.get(route,{})
         lastmod=prev.get('lastmod',now) if prev.get('contentSha256')==sh else now
         pages.append({'route':route,'file':path,'sha256':digest(raw),'bytes':len(raw),'contentSha256':sh,'lastmod':lastmod,**spec})
-    urlset=Element('urlset',xmlns='http://www.sitemaps.org/schemas/sitemap/0.9')
-    for p in sorted(pages,key=lambda p:p['route']):
-        u=SubElement(urlset,'url');SubElement(u,'loc').text=ORIGIN+p['route'];SubElement(u,'lastmod').text=p['lastmod']
-    outputs['sitemap.xml']=tostring(urlset,encoding='unicode',xml_declaration=True)
+    maps, dates = build_sitemaps(pages, previous, now)
+    outputs.update(maps)
     outputs['llms.txt']='# ChessDB 中国国际象棋棋手数据库\n\n公开棋手、FIDE 等级分、赛事成绩与棋谱；完整性以各页标注为准。\n\n'+''.join(f'- [{label}]({ORIGIN}{route})\n' for route,label in [('/players/en','Chess players in English'),('/players','全部 FIDE 棋手'),('/names','中文姓名目录'),('/events','查棋谱'),('/events/en','Chess events in English'),('/leaderboards','棋手排行榜'),('/master-series','棋协大师赛'),('/brilliancies','实战妙手'),('/methodology','口径与许可'),('/developers','API 与 PGN')])
     templates={name:digest((docs/name).read_bytes()) for name in TEMPLATES}
     assets={name:digest((docs/name).read_bytes()) for name in ('seo.css','seo.js','ui.css')}
-    manifest={'schemaVersion':1,'snapshotId':sid,'origin':ORIGIN,'generatedAt':now,'registryListDate':month,'templates':templates,'assets':assets,'builderSha256':digest(Path(__file__).read_bytes()),'pages':sorted(pages,key=lambda p:p['route']),'routes':{'players':player_routes,'english':english_routes,'events':event_routes,'eventsEnglish':event_en,'names':name_routes},'coverage':{'registryPlayers':len(players),'playerPages':len(player_routes),'eventPages':len(event_routes),'englishEventPages':len(event_en),'namePages':len(name_routes),'englishProfiles':len(english_routes),'maxPages':SITEMAP_LIMIT},'files':[{'file':name,'sha256':digest(body.encode()),'bytes':len(body.encode())} for name,body in sorted(outputs.items())]}
+    manifest={'schemaVersion':1,'snapshotId':sid,'origin':ORIGIN,'generatedAt':now,'registryListDate':month,'templates':templates,'assets':assets,'builderSha256':digest(Path(__file__).read_bytes()),'pages':sorted(pages,key=lambda p:p['route']),'routes':{'players':player_routes,'english':english_routes,'events':event_routes,'eventsEnglish':event_en,'names':name_routes},'coverage':{'registryPlayers':len(players),'playerPages':len(player_routes),'eventPages':len(event_routes),'englishEventPages':len(event_en),'namePages':len(name_routes),'englishProfiles':len(english_routes),'sitemapShardLimit':SITEMAP_LIMIT},'sitemapDates':dates,'files':[{'file':name,'sha256':digest(body.encode()),'bytes':len(body.encode())} for name,body in sorted(outputs.items())]}
     target.parent.mkdir(parents=True,exist_ok=True)
     staging=Path(tempfile.mkdtemp(prefix='.seo-',dir=target.parent))
     try:

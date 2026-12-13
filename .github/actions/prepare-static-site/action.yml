@@ -119,10 +119,37 @@ runs:
           exit 1
         fi
 
+        # Include capacity telemetry in the existing discovery baseline for the next deploy.
+        python3 - "$out" <<'PY'
+        import json, pathlib, sys
+        site = pathlib.Path(sys.argv[1])
+        baseline = site / "data/seo-public.json"
+        payload = json.loads(baseline.read_bytes())
+        files = [p for p in site.rglob('*') if p.is_file()]
+        base = sum(p.stat().st_size for p in files if p != baseline)
+        payload['capacity'] = {
+            'files': len(files),
+            'payloadBytes': 0,
+            'bucketBytes': sum(p.stat().st_size for p in site.glob('data/seo-*/*.bin')),
+            'shards': len(list(site.glob('sitemap-*.xml'))),
+            'urls': len(payload['pages']),
+        }
+        while True:
+            data = json.dumps(payload, ensure_ascii=False).encode()
+            if payload['capacity']['payloadBytes'] == base + len(data):
+                break
+            payload['capacity']['payloadBytes'] = base + len(data)
+        baseline.write_bytes(data)
+        PY
         size_kib="$(du -sk "$out" | awk '{print $1}')"
         if [ "$size_kib" -gt ${{ inputs.max-total-kib }} ]; then
           echo "Static site artifact is ${size_kib} KiB; keep it below ${{ inputs.max-total-kib }} KiB before deploy." >&2
           exit 1
+        fi
+        budget=${{ inputs.max-total-kib }}
+        echo "Pages package ${size_kib} / ${budget} KiB, $((budget-size_kib)) KiB remaining" >> "$GITHUB_STEP_SUMMARY"
+        if (( size_kib * 100 >= budget * 90 )); then
+          echo "::warning::Pages package reached 90% of the size budget."
         fi
         file_count="$(find "$out" -type f | wc -l | tr -d ' ')"
         if [ "$file_count" -gt ${{ inputs.warn-files }} ]; then

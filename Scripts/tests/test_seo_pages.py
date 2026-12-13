@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import copy
 import io
 import json
@@ -45,6 +46,28 @@ class SeoReleaseTests(unittest.TestCase):
         self.assertIn('侯逸凡',text);self.assertNotIn('错误 API 姓名',text);self.assertIn('未提供',text);self.assertIn('2026-09',text)
         event=(self.docs/'data/seo/output/events/1234567.html').read_text();self.assertIn('7,5',event);self.assertIn('侯逸凡',event);self.assertNotIn('错误来源姓名',event)
         self.assertEqual(m['routes']['events']['1234567'],'/events/1234567')
+    def test_sitemap_growth_dates_and_invalid_shards(self):
+        pages=[{'route':f'/events/en/{i:05}', 'lastmod':'2026-01-01'} for i in range(50001)]
+        maps, dates=builder.build_sitemaps(pages,{},'2026-01-01')
+        self.assertEqual(len(dates),3)
+        manifest={'files':[{'file':k,'sha256':builder.digest(v.encode())} for k,v in maps.items()],
+                  'sitemapDates':dates,'pages':pages}
+        gate.validate_maps(manifest,lambda k:maps[k].encode())
+        pages[-1]['lastmod']='2026-01-02'
+        _,next_dates=builder.build_sitemaps(pages,manifest,'2026-01-02')
+        self.assertEqual(list(next_dates.values()),['2026-01-01','2026-01-01','2026-01-02'])
+        key='sitemap-events-en-001.xml'
+        maps[key]=maps[key].replace('/events/en/00000','/events/en/00001')
+        with self.assertRaisesRegex(ValueError,'SITEMAP_MISMATCH'):
+            gate.validate_maps(manifest,lambda k:maps[k].encode())
+        with patch.object(builder,'SITEMAP_BYTES',250):
+            small,dates=builder.build_sitemaps(pages[:1],{},'2026-01-02')
+            self.assertEqual(len(dates),1)
+        with patch.object(builder,'SITEMAP_BYTES',500):
+            small,dates=builder.build_sitemaps(pages[:5],{},'2026-01-02')
+            self.assertEqual(len(dates),2)
+            self.assertTrue(all(len(v.encode())<=500 for v in small.values()))
+
     def test_english_profile_and_results_archive(self):
         self.player.update(title='GM',chineseName='侯逸凡')
         self.write('data/registry/players.json',[self.player])
@@ -58,7 +81,7 @@ class SeoReleaseTests(unittest.TestCase):
         self.assertNotIn('错误 API 姓名',en)
         self.assertIn('Unrated / unavailable',en)
         self.assertIn(route,(output/'players/en.html').read_text())
-        self.assertIn(route,(output/'sitemap.xml').read_text())
+        self.assertIn(route,(output/'sitemap-players-en-001.xml').read_text())
         for text in [zh,en]:
             self.assertIn('hreflang="en"',text)
             self.assertIn('hreflang="zh-CN"',text)
@@ -115,20 +138,20 @@ class SeoReleaseTests(unittest.TestCase):
         self.assertFalse((site/'players/fide-100000.html').exists())
         for path in ('players.html', 'players/page/2.html', 'players/en.html', 'events/en.html'):
             self.assertEqual((site/path).read_bytes(), (output/path).read_bytes())
-        zh=site/f'data/seo-zh/{100000%256}.json'
+        zh=site/f'data/seo-zh/{100000%256}.bin'
         original=zh.read_bytes()
-        zh.write_bytes((site/f'data/seo-en/{100000%256}.json').read_bytes())
+        zh.write_bytes((site/f'data/seo-en/{100000%256}.bin').read_bytes())
         with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVALID'):
             validate_packed_pages(site,generated)
         zh.unlink()
         with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVENTORY'):
             validate_packed_pages(site,generated)
         zh.write_bytes(original)
-        bucket=site/f'data/seo-en/{100000%256}.json'
+        bucket=site/f'data/seo-en/{100000%256}.bin'
         bucket.write_text('{"100000":"changed"}')
         with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVALID'):
             validate_packed_pages(site,generated)
-        bucket.write_text('{}')
+        bucket.write_bytes(gzip.compress(b'{}'))
         with self.assertRaisesRegex(ValueError,'SEO_BUCKET_MISSING'):
             validate_packed_pages(site,generated)
         bucket.unlink()
@@ -172,7 +195,7 @@ class SeoReleaseTests(unittest.TestCase):
             if path=='/__seo_missing_page_probe__':status=404
             elif path=='/robots.txt':mime='text/plain';body=f'Sitemap: {builder.ORIGIN}/sitemap.xml'.encode()
             elif path=='/llms.txt':mime='text/plain'
-            elif path=='/sitemap.xml':mime='application/xml';body=(output/'sitemap.xml').read_bytes()
+            elif path.startswith('/sitemap'):mime='application/xml';body=(output/path[1:]).read_bytes()
             elif path=='/data/index/event-pgn-objects.json':mime='application/json';body=json.dumps({'events':{'1458883':{'sha256':sha}}}).encode()
             elif path=='/api/event-pgn':
                 if u.query.endswith('0'*16):status=409;mime='text/plain';body=b'PGN snapshot changed'

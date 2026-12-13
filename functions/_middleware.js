@@ -21,19 +21,39 @@ async function packedPage(context, url, match, event) {
     return redirect(url, 308);
   }
   try {
-    const asset = await context.env.ASSETS.fetch(new URL(`/data/seo-${group}/${bucket}.json`, url));
-    if (!asset.ok || !asset.headers.get('content-type')?.includes('json')) throw new Error('Missing bucket');
-    const pages = await asset.json();
+    const asset = await context.env.ASSETS.fetch(new URL(`/data/seo-${group}/${bucket}.bin`, url));
+    if (!asset.ok) throw new Error('Missing bucket');
+    const bytes = await asset.arrayBuffer();
+    // Hash the bound asset so a rollback never serves HTML from a different release.
+    // Only the canonical body is cached. Query and preview robots rules run afterwards.
+    const cache = url.origin === ORIGIN && globalThis.caches?.default;
+    let key;
+    if (cache) {
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const version = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('');
+      key = new Request(ORIGIN + path + '?__seo=' + version);
+      const hit = await cache.match(key).catch(() => null);
+      if (hit) {
+        const headers = new Headers(hit.headers);
+        headers.set('X-SEO-Cache','HIT');
+        return new Response(context.request.method === 'HEAD' ? null : hit.body, {headers});
+      }
+    }
+    const stream = new Response(bytes).body.pipeThrough(new DecompressionStream('gzip'));
+    const pages = await new Response(stream).json();
     if (!Object.hasOwn(pages, id)) return context.next();
     const html = pages[id];
     if (typeof html !== 'string' || !html.includes('<link rel="canonical" href="' + ORIGIN + path + '">')) {
       throw new Error('Mismatched page');
     }
-    return new Response(context.request.method === 'HEAD' ? null : html, {headers: {
+    const response = new Response(html, {headers: {
       'Content-Type':'text/html; charset=utf-8',
       'Cache-Control':'public, max-age=300',
       'X-Content-Type-Options':'nosniff'
     }});
+    if (key) context.waitUntil(cache.put(key,response.clone()).catch(() => {}));
+    response.headers.set('X-SEO-Cache', key ? 'MISS' : 'BYPASS');
+    return context.request.method === 'HEAD' ? new Response(null,{headers:response.headers}) : response;
   } catch {
     return new Response(null, {status:503, headers:{'Cache-Control':'no-store','Retry-After':'60'}});
   }

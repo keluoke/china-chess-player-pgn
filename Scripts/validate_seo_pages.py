@@ -10,10 +10,48 @@ ROOT=Path(__file__).resolve().parents[1]
 ORIGIN='https://db.chessdiff.com'
 
 def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
+SHARD = re.compile(r'sitemap-(?:(?:events|players)-(?:zh|en)|general|names|brilliancies)-[0-9]{3,5}\.xml')
+
+
+def validate_maps(manifest, read, allow_legacy=False):
+    ns = '{http://www.sitemaps.org/schemas/sitemap/0.9}'
+    def parse(name):
+        data = read(name)
+        if len(data)>48_000_000:
+            raise ValueError('SEO_SITEMAP_MISMATCH: size')
+        return ET.fromstring(data)
+    root = parse('sitemap.xml')
+    expected = {ORIGIN+p['route']:p['lastmod'] for p in manifest['pages']}
+    if allow_legacy and root.tag == ns+'urlset':
+        if sorted(x.text for x in root.iter(ns+'loc')) != sorted(expected):
+            raise ValueError('SEO_SITEMAP_MISMATCH: legacy')
+        return
+    files = {f['file'] for f in manifest['files'] if SHARD.fullmatch(f['file'])}
+    dates = manifest.get('sitemapDates',{})
+    if root.tag != ns+'sitemapindex' or not 0<len(root)<=50000 or set(dates)!=files:
+        raise ValueError('SEO_SITEMAP_MISMATCH: index')
+    for item in root:
+        loc = item.findtext(ns+'loc','')
+        name = loc.removeprefix(ORIGIN+'/')
+        if (item.tag!=ns+'sitemap' or name not in files or loc!=ORIGIN+'/'+name
+                or item.findtext(ns+'lastmod')!=dates[name]):
+            raise ValueError('SEO_SITEMAP_MISMATCH: shard')
+        files.remove(name)
+        shard = parse(name)
+        if shard.tag!=ns+'urlset' or not 0<len(shard)<=20000:
+            raise ValueError('SEO_SITEMAP_MISMATCH: bounds')
+        for row in shard:
+            url = row.findtext(ns+'loc','')
+            if row.tag!=ns+'url' or url not in expected or expected.pop(url)!=row.findtext(ns+'lastmod'):
+                raise ValueError('SEO_SITEMAP_MISMATCH: URL')
+    if files or expected:
+        raise ValueError('SEO_SITEMAP_MISMATCH: missing')
+
+
 def safe_file(value):
     p=PurePosixPath(value)
     if p.is_absolute() or '..' in p.parts or not re.fullmatch(r'[a-zA-Z0-9_./-]+',value):raise ValueError('SEO_UNSAFE_PATH')
-    if not (value in {'sitemap.xml','llms.txt','brilliancies.html','index.html','events.html','master-series.html','leaderboards.html','about.html','methodology.html','developers.html','players.html','names.html'} or re.fullmatch(r'(?:players|names|events|leaderboards|master-series)/[a-zA-Z0-9_/-]+\.html',value)):raise ValueError('SEO_UNEXPECTED_OUTPUT')
+    if not (SHARD.fullmatch(value) or value in {'sitemap.xml','llms.txt','brilliancies.html','index.html','events.html','master-series.html','leaderboards.html','about.html','methodology.html','developers.html','players.html','names.html'} or re.fullmatch(r'(?:players|names|events|leaderboards|master-series)/[a-zA-Z0-9_/-]+\.html',value)):raise ValueError('SEO_UNEXPECTED_OUTPUT')
     return p
 
 class Document(HTMLParser):
@@ -41,7 +79,7 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
         for name,expected in manifest[group].items():
             if '/' in name or sha(docs/name)!=expected:raise ValueError('SEO_TEMPLATE_REBUILD_REQUIRED: '+name)
     files=manifest['files'];pages=manifest['pages'];paths=[f['file'] for f in files]
-    if len(paths)!=len(set(paths)) or len(pages)>50000:raise ValueError('SEO_OUTPUT_BUDGET_OR_DUPLICATE')
+    if len(paths)!=len(set(paths)):raise ValueError('SEO_OUTPUT_BUDGET_OR_DUPLICATE')
     paths=set(paths)
     actual={p.relative_to(seo/'output').as_posix() for p in (seo/'output').rglob('*') if p.is_file()}
     if actual!=paths:raise ValueError('SEO_OUTPUT_INVENTORY_MISMATCH')
@@ -99,8 +137,7 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
             if link.startswith(('javascript:','data:','//')):raise ValueError('SEO_UNSAFE_LINK')
             clean=link.split('?')[0].split('#')[0]
             if clean.startswith(('/players/','/names/','/events/','/master-series/','/leaderboards/')) and clean not in routes:raise ValueError('SEO_DANGLING_ENTITY_LINK: '+clean)
-    sitemap=ET.parse(seo/'output/sitemap.xml'); locs=[e.text for e in sitemap.findall('.//{*}loc')]
-    if len(locs)!=len(routes) or set(locs)!={ORIGIN+r for r in routes}:raise ValueError('SEO_SITEMAP_MISMATCH')
+    validate_maps(manifest,lambda name:(seo/'output'/name).read_bytes(),allow_legacy=not check_inputs)
     for mapping in manifest['routes'].values():
         if any(v not in routes for v in mapping.values()):raise ValueError('SEO_ROUTE_MAP_MISMATCH')
     coverage=manifest.get('coverage')
