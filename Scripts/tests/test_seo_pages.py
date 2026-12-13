@@ -70,6 +70,34 @@ class SeoReleaseTests(unittest.TestCase):
         self.write('data/registry/players.json',[self.player])
         self.assertEqual(self.build()['routes']['english']['8602980'],route)
 
+    def test_titled_player_without_games_has_no_download_or_false_event(self):
+        player={**self.player,'fideID':'1234567','title':'IM','name':'Test, Player','displayName':'Test, Player'}
+        self.write('data/registry/players.json',[self.player,player])
+        m=self.build()
+        self.assertNotIn('8602980',m['routes']['english'])
+        route=m['routes']['english']['1234567']
+        page=(self.docs/'data/seo/output'/builder.route_file(route)).read_text()
+        self.assertIn('No playable games',page)
+        self.assertNotIn('Download PGN',page)
+        self.assertNotIn('SportsEvent',page)
+        self.assertIn('/players/fide-1234567',page)
+
+    def test_missing_venue_and_broken_alternates_block_publication(self):
+        self.player['title']='GM'
+        self.write('data/registry/players.json',[self.player])
+        original=builder.english_page
+        def invalid_alternate(*args,**kwargs):
+            return original(*args,**kwargs).replace('hreflang="zh-CN"', 'hreflang="fr"')
+        with patch.object(builder,'english_page',invalid_alternate):
+            with self.assertRaisesRegex(ValueError,'SEO_ALTERNATE_MISMATCH'):
+                self.build()
+        render=builder.render_page
+        def invalid_event(*args,**kwargs):
+            return render(*args,**kwargs).replace('"@type":"CollectionPage"','"@type":"SportsEvent"')
+        with patch.object(builder,'render_page',invalid_event):
+            with self.assertRaisesRegex(ValueError,'SEO_EVENT_WITHOUT_VENUE'):
+                self.build()
+
     def test_mixed_snapshot_is_rejected_before_replacing_previous_output(self):
         self.build();p=self.docs/'data/seo/manifest.json';original=p.read_bytes()
         self.write('data/public-metrics.json',{'snapshotId':'wrong'})
