@@ -10,15 +10,16 @@ const redirect = (url, status) => new Response(null, {status, headers: {
 }});
 // The deployment packs pre-rendered, certified HTML by FIDE ID modulo 256.
 // ASSETS is bound to this release, so a rollback also restores the matching pages.
-async function englishProfile(context, url, match) {
-  const id = match[1];
-  const path = '/players/en/fide-' + id;
+async function playerProfile(context, url, match) {
+  const [, prefix = '', id] = match;
+  const lang = prefix ? 'en' : 'zh';
+  const path = '/players/' + prefix + 'fide-' + id;
   if (url.pathname !== path) {
     url.pathname = path;
     return redirect(url, 308);
   }
   try {
-    const asset = await context.env.ASSETS.fetch(new URL('/data/seo-en/' + Number(id) % 256 + '.json', url));
+    const asset = await context.env.ASSETS.fetch(new URL(`/data/seo-${lang}/${Number(id) % 256}.json`, url));
     if (!asset.ok || !asset.headers.get('content-type')?.includes('json')) throw new Error('Missing bucket');
     const pages = await asset.json();
     if (!Object.hasOwn(pages, id)) return context.next();
@@ -69,8 +70,8 @@ export async function onRequest(context) {
     next.search = url.search;
     return redirect(next, old ? LEGACY_REDIRECT_STATUS : 308);
   }
-  const match = url.pathname.match(/^\/players\/en\/fide-([0-9]{1,12})(?:\.html|\/)?$/);
-  const response = match ? await englishProfile(context, url, match) : await context.next();
+  const match = url.pathname.match(/^\/players\/(en\/)?fide-([0-9]{1,12})(?:\.html|\/)?$/);
+  const response = match ? await playerProfile(context, url, match) : await context.next();
   const headers = new Headers(response.headers);
   const meaningfulParams = [...params.keys()].filter(k=>!['utm_source','utm_medium','utm_campaign','v'].includes(k));
   if (preview || meaningfulParams.length) headers.set('X-Robots-Tag','noindex, follow');

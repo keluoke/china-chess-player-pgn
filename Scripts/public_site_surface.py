@@ -33,46 +33,56 @@ def public_html_paths(docs_root: pathlib.Path = ROOT / "docs") -> list[pathlib.P
     return paths
 
 
-ENGLISH_FILE = re.compile(r"players/en/fide-([0-9]{1,12})\.html")
+PROFILE_FILE = re.compile(r"players/(en/)?fide-([0-9]{1,12})\.html")
+PROFILE_PREFIXES = {"zh": "players/fide-", "en": "players/en/fide-"}
 BUCKETS = 256
 
+
 def pack_public_pages(source, destination, files):
-    """Keep individually validated documents, reducing only deployed file count."""
-    buckets = [{} for _ in range(BUCKETS)]
+    """Use separate language buckets so each request reads only its own language."""
+    buckets = {lang: [{} for _ in range(BUCKETS)] for lang in PROFILE_PREFIXES}
     for row in files:
         relative = row["file"]
-        match = ENGLISH_FILE.fullmatch(relative)
+        match = PROFILE_FILE.fullmatch(relative)
         if match:
-            fid = match[1]
-            buckets[int(fid) % BUCKETS][fid] = (source / relative).read_text(encoding="utf-8")
+            lang = "en" if match[1] else "zh"
+            fid = match[2]
+            buckets[lang][int(fid) % BUCKETS][fid] = (source / relative).read_text(encoding="utf-8")
         else:
             target = destination / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / relative, target)
-    folder = destination / "data/seo-en"
-    folder.mkdir(parents=True, exist_ok=True)
-    for number, pages in enumerate(buckets):
-        (folder / f"{number}.json").write_text(
-            json.dumps(pages, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    for lang, groups in buckets.items():
+        folder = destination / f"data/seo-{lang}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for number, pages in enumerate(groups):
+            (folder / f"{number}.json").write_text(
+                json.dumps(pages, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
 def validate_packed_pages(site, generated):
-    """Require a byte-for-byte match, including bucket assignment and inventory."""
-    folder = site / "data/seo-en"
-    if set(folder.iterdir()) != {folder / f"{n}.json" for n in range(BUCKETS)}:
-        raise ValueError("SEO_BUCKET_INVENTORY")
+    """Check both language inventories and each document against the certified HTML."""
     found = set()
-    for n in range(BUCKETS):
-        path = folder / f"{n}.json"
-        if path.is_symlink():
-            raise ValueError("SEO_BUCKET_SYMLINK")
-        for fid, html in json.loads(path.read_text(encoding="utf-8")).items():
-            key = f"players/en/fide-{fid}.html"
-            if (not ENGLISH_FILE.fullmatch(key) or int(fid) % BUCKETS != n or key not in generated
-                    or (site / key).exists() or html.encode("utf-8") != generated[key].read_bytes()):
-                raise ValueError("SEO_BUCKET_INVALID: "+key)
-            found.add(key)
-    if found != {key for key in generated if ENGLISH_FILE.fullmatch(key)}:
+    for lang, prefix in PROFILE_PREFIXES.items():
+        folder = site / f"data/seo-{lang}"
+        if (not folder.is_dir() or folder.is_symlink() or
+                set(folder.iterdir()) != {folder / f"{n}.json" for n in range(BUCKETS)}):
+            raise ValueError("SEO_BUCKET_INVENTORY: "+lang)
+        for n in range(BUCKETS):
+            path = folder / f"{n}.json"
+            if path.is_symlink():
+                raise ValueError("SEO_BUCKET_SYMLINK")
+            pages = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(pages, dict):
+                raise ValueError("SEO_BUCKET_INVALID: "+str(path))
+            for fid, html in pages.items():
+                key = f"{prefix}{fid}.html"
+                if (not PROFILE_FILE.fullmatch(key) or int(fid) % BUCKETS != n or key not in generated
+                        or (site / key).exists() or not isinstance(html, str)
+                        or html.encode("utf-8") != generated[key].read_bytes()):
+                    raise ValueError("SEO_BUCKET_INVALID: "+key)
+                found.add(key)
+    if found != {key for key in generated if PROFILE_FILE.fullmatch(key)}:
         raise ValueError("SEO_BUCKET_MISSING")
     return found
 

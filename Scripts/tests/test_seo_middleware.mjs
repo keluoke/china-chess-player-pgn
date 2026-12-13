@@ -49,23 +49,32 @@ for (const query of ['view=interactive','game=abc&ply=54','gameId=abc','ply=54',
 }
 console.log('SEO middleware: both hosts, one hop, interactive context and API compatibility passed');
 
-const profile = '/players/en/fide-8602980';
-const html = '<link rel="canonical" href="'+target+profile+'"><h1>Hou Yifan</h1>';
-const serve = (path,method='GET',content=html) => onRequest({
-  request:new Request(target+path,{method}),
-  env:{ASSETS:{fetch:async url=>{
-    assert.equal(url.pathname,'/data/seo-en/'+(8602980 % 256)+'.json');
-    assert.equal(url.search,'');
-    return Response.json({'8602980':content});
-  }}},
-  next:async()=>new Response('missing',{status:404})
-});
-assert.equal(await (await serve(profile)).text(),html);
-assert.equal((await serve(profile)).headers.get('X-Robots-Tag'),null);
-assert.equal(await (await serve(profile,'HEAD')).text(),'');
-assert.equal((await serve(profile+'?utm_source=test')).headers.get('X-Robots-Tag'),null);
-assert.match((await serve(profile+'?q=1')).headers.get('X-Robots-Tag'),/noindex/);
-assert.equal((await serve(profile+'.html')).headers.get('Location'),target+profile);
-assert.equal((await serve('/players/en/fide-'+(8602980+256))).status,404);
-assert.equal((await serve(profile,'GET','mismatched')).status,503);
-assert.equal((await run(old+profile)).headers.get('Location'),target+profile);
+for (const [lang, prefix] of [['zh', ''], ['en', 'en/']]) {
+  const profile = '/players/'+prefix+'fide-8602980';
+  const html = '<link rel="canonical" href="'+target+profile+'"><h1>Hou Yifan</h1>';
+  const serve = (path,method='GET',content=html) => onRequest({
+    request:new Request(target+path,{method}),
+    env:{ASSETS:{fetch:async url=>{
+      assert.equal(url.pathname,'/data/seo-'+lang+'/'+(8602980 % 256)+'.json');
+      assert.equal(url.search,'');
+      return Response.json({'8602980':content});
+    }}},
+    next:async()=>new Response('missing',{status:404})
+  });
+  assert.equal(await (await serve(profile)).text(),html);
+  assert.equal((await serve(profile)).headers.get('X-Robots-Tag'),null);
+  assert.equal(await (await serve(profile,'HEAD')).text(),'');
+  assert.equal((await serve(profile+'?utm_source=test')).headers.get('X-Robots-Tag'),null);
+  assert.match((await serve(profile+'?q=1')).headers.get('X-Robots-Tag'),/noindex/);
+  assert.equal((await serve(profile+'.html')).headers.get('Location'),target+profile);
+  assert.equal((await serve('/players/'+prefix+'fide-'+(8602980+256))).status,404);
+  assert.equal((await serve(profile,'GET','mismatched')).status,503);
+  assert.equal((await run(old+profile)).headers.get('Location'),target+profile);
+  assert.equal((await serve(profile+'/?utm_source=old')).headers.get('Location'),target+profile+'?utm_source=old');
+  assert.equal((await serve(profile,'GET',html.replace(profile, '/players/wrong'))).status,503);
+  const missing = await onRequest({request:new Request(target+profile),env:{ASSETS:{
+    fetch:async()=>new Response('missing',{status:404})
+  }}});
+  assert.equal(missing.status,503);
+  assert.equal(missing.headers.get('Cache-Control'),'no-store');
+}

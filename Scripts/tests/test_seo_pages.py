@@ -98,7 +98,7 @@ class SeoReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'SEO_EVENT_WITHOUT_VENUE'):
                 self.build()
 
-    def test_complete_english_directory_and_packed_html(self):
+    def test_complete_english_directory_and_bilingual_packed_html(self):
         from public_site_surface import pack_public_pages,validate_packed_pages,generated_html_paths
         players=[self.player]+[dict(self.player,fideID=str(100000+i)) for i in range(100)]
         self.write('data/registry/players.json',players)
@@ -110,9 +110,20 @@ class SeoReleaseTests(unittest.TestCase):
         site=self.root/'site'
         pack_public_pages(output,site,manifest['files'])
         generated=generated_html_paths(self.docs)
-        self.assertEqual(len(validate_packed_pages(site,generated)),101)
+        self.assertEqual(len(validate_packed_pages(site,generated)),202)
         self.assertFalse((site/'players/en/fide-100000.html').exists())
-        self.assertTrue((site/'players/fide-100000.html').is_file())
+        self.assertFalse((site/'players/fide-100000.html').exists())
+        for path in ('players.html', 'players/page/2.html', 'players/en.html', 'events/1234567.html'):
+            self.assertEqual((site/path).read_bytes(), (output/path).read_bytes())
+        zh=site/f'data/seo-zh/{100000%256}.json'
+        original=zh.read_bytes()
+        zh.write_bytes((site/f'data/seo-en/{100000%256}.json').read_bytes())
+        with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVALID'):
+            validate_packed_pages(site,generated)
+        zh.unlink()
+        with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVENTORY'):
+            validate_packed_pages(site,generated)
+        zh.write_bytes(original)
         bucket=site/f'data/seo-en/{100000%256}.json'
         bucket.write_text('{"100000":"changed"}')
         with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVALID'):
