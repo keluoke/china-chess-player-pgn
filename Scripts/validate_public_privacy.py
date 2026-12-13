@@ -14,7 +14,7 @@ import json
 import pathlib
 import sys
 
-from public_site_surface import public_html_paths, generated_html_paths
+from public_site_surface import public_html_paths, generated_html_paths, validate_packed_pages
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DOCS_ROOT = REPO_ROOT / "docs"
@@ -117,9 +117,10 @@ def main() -> int:
 
     html_allowlist = {path.relative_to(DOCS_ROOT).as_posix() for path in public_html_paths(DOCS_ROOT)}
     generated_html = generated_html_paths(DOCS_ROOT)
+    packed = validate_packed_pages(public_root, generated_html) if args.site_root and generated_html else set()
     html_allowlist.update(generated_html)
     for relative, generated_path in generated_html.items():
-        html_path = public_root / relative if args.site_root else generated_path
+        html_path = public_root / relative if args.site_root and relative not in packed else generated_path
         if not html_path.is_file():
             failures.append(f"{relative}: generated HTML missing")
             continue

@@ -8,6 +8,34 @@ const redirect = (url, status) => new Response(null, {status, headers: {
   Location: url.href,
   ...(status === 302 ? {'Cache-Control': 'no-store'} : {}),
 }});
+// The deployment packs pre-rendered, certified HTML by FIDE ID modulo 256.
+// ASSETS is bound to this release, so a rollback also restores the matching pages.
+async function englishProfile(context, url, match) {
+  const id = match[1];
+  const path = '/players/en/fide-' + id;
+  if (url.pathname !== path) {
+    url.pathname = path;
+    return redirect(url, 308);
+  }
+  try {
+    const asset = await context.env.ASSETS.fetch(new URL('/data/seo-en/' + Number(id) % 256 + '.json', url));
+    if (!asset.ok || !asset.headers.get('content-type')?.includes('json')) throw new Error('Missing bucket');
+    const pages = await asset.json();
+    if (!Object.hasOwn(pages, id)) return context.next();
+    const html = pages[id];
+    if (typeof html !== 'string' || !html.includes('<link rel="canonical" href="' + ORIGIN + path + '">')) {
+      throw new Error('Mismatched profile');
+    }
+    return new Response(context.request.method === 'HEAD' ? null : html, {headers: {
+      'Content-Type':'text/html; charset=utf-8',
+      'Cache-Control':'public, max-age=300',
+      'X-Content-Type-Options':'nosniff'
+    }});
+  } catch {
+    return new Response(null, {status:503, headers:{'Cache-Control':'no-store','Retry-After':'60'}});
+  }
+}
+
 export async function onRequest(context) {
   const url = new URL(context.request.url);
   if (!['GET','HEAD'].includes(context.request.method) || !htmlPath(url.pathname)) return context.next();
@@ -41,7 +69,8 @@ export async function onRequest(context) {
     next.search = url.search;
     return redirect(next, old ? LEGACY_REDIRECT_STATUS : 308);
   }
-  const response = await context.next();
+  const match = url.pathname.match(/^\/players\/en\/fide-([0-9]{1,12})(?:\.html|\/)?$/);
+  const response = match ? await englishProfile(context, url, match) : await context.next();
   const headers = new Headers(response.headers);
   const meaningfulParams = [...params.keys()].filter(k=>!['utm_source','utm_medium','utm_campaign','v'].includes(k));
   if (preview || meaningfulParams.length) headers.set('X-Robots-Tag','noindex, follow');

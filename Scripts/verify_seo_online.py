@@ -44,9 +44,9 @@ def verify(root=ROOT,site=ORIGIN,legacy_status=None):
     chosen=[]
     for prefix in ['/','/events','/leaderboards','/master-series','/about','/methodology','/developers','/players','/names']:
         chosen.extend(p for p in manifest['pages'] if p['route']==prefix)
-    for prefix in ['/players/','/events/','/master-series/','/leaderboards/','/names/']:
+    for prefix in ['/players/fide-','/players/en/fide-','/events/','/master-series/','/leaderboards/','/names/']:
         chosen.extend([p for p in manifest['pages'] if p['route'].startswith(prefix)][:2])
-    for prefix in ['/players/page/','/events/page/','/names/page/']:
+    for prefix in ['/players/page/','/players/en/page/','/events/page/','/names/page/']:
         extra=[p for p in manifest['pages'] if p['route'].startswith(prefix)]
         if extra:chosen.append(extra[-1])
     for p in chosen:

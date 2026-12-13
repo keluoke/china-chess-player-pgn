@@ -74,7 +74,7 @@ class SeoReleaseTests(unittest.TestCase):
         player={**self.player,'fideID':'1234567','title':'IM','name':'Test, Player','displayName':'Test, Player'}
         self.write('data/registry/players.json',[self.player,player])
         m=self.build()
-        self.assertNotIn('8602980',m['routes']['english'])
+        self.assertIn('8602980',m['routes']['english'])
         route=m['routes']['english']['1234567']
         page=(self.docs/'data/seo/output'/builder.route_file(route)).read_text()
         self.assertIn('No playable games',page)
@@ -97,6 +97,26 @@ class SeoReleaseTests(unittest.TestCase):
         with patch.object(builder,'render_page',invalid_event):
             with self.assertRaisesRegex(ValueError,'SEO_EVENT_WITHOUT_VENUE'):
                 self.build()
+
+    def test_complete_english_directory_and_packed_html(self):
+        from public_site_surface import pack_public_pages,validate_packed_pages,generated_html_paths
+        players=[self.player]+[dict(self.player,fideID=str(100000+i)) for i in range(100)]
+        self.write('data/registry/players.json',players)
+        manifest=self.build()
+        output=self.docs/'data/seo/output'
+        self.assertEqual(len(manifest['routes']['english']),101)
+        self.assertIn('/players/en/page/2',(output/'players/en.html').read_text())
+        self.assertIn('/players/en/fide-8602980',(output/'players/en/page/2.html').read_text())
+        site=self.root/'site'
+        pack_public_pages(output,site,manifest['files'])
+        generated=generated_html_paths(self.docs)
+        self.assertEqual(len(validate_packed_pages(site,generated)),101)
+        self.assertFalse((site/'players/en/fide-100000.html').exists())
+        self.assertTrue((site/'players/fide-100000.html').is_file())
+        bucket=site/f'data/seo-en/{100000%256}.json'
+        bucket.write_text('{"100000":"changed"}')
+        with self.assertRaisesRegex(ValueError,'SEO_BUCKET_INVALID'):
+            validate_packed_pages(site,generated)
 
     def test_mixed_snapshot_is_rejected_before_replacing_previous_output(self):
         self.build();p=self.docs/'data/seo/manifest.json';original=p.read_bytes()

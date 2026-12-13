@@ -17,7 +17,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = 'https://db.chessdiff.com'
 MAX_PAGES = 14500
-ENGLISH_LIMIT = 600
+SITEMAP_LIMIT = 50000
 EVENT_PAGE_LIMIT = 1150
 NAME_PAGE_LIMIT = 1000
 CONTROLS = {'standard': '标准棋', 'rapid': '快棋', 'blitz': '超快棋'}
@@ -81,7 +81,7 @@ def english_page(route, title, description, body, sid, graph, alternate=''):
     graph.append({'@type':'BreadcrumbList','itemListElement':[
         {'@type':'ListItem','position':1,'name':'Chess players','item':ORIGIN+'/players/en'},
         {'@type':'ListItem','position':2,'name':title,'item':url}
-    ]} if route != '/players/en' else {'@type':'CollectionPage','url':url,'name':title,'inLanguage':'en'})
+    ]} if route.startswith('/players/en/fide-') else {'@type':'CollectionPage','url':url,'name':title,'inLanguage':'en'})
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {metadata(route, title, description, graph, english=True)}{alternate}
@@ -102,7 +102,7 @@ def english_profile(player, api, month, zh, en, sid, event_routes):
     ident = str(player['fideID'])
     name = english_name(player)
     count = api.get('playableGameCount', 0)
-    title = f'{name} – FIDE ratings' + (' and chess games' if count else '')
+    title = f'{name} (FIDE {ident}) – ratings' + (' and chess games' if count else '')
     cn = player.get('chineseName') or ''
     heading = ' · '.join(filter(None, [player.get('title') or player.get('womenTitle'), name, cn]))
     desc = f'{heading} (FIDE ID {ident}). Standard, rapid and blitz ratings for {month[:7]}.'
@@ -212,22 +212,33 @@ def build(root: Path, sid: str, now=None):
             ev_name = item.get('event', {}).get('name')
             if ev_name:
                 brilliancies_by_event.setdefault(ev_name, []).append((b_id, title, mv))
-    # Keep existing English URLs even when titles or archive counts change.
-    retained = previous.get('routes', {}).get('english', {})
-    candidates = [p for p in selected if str(p['fideID']) in retained or
-                  p.get('title') or p.get('womenTitle') or
-                  apis.get(str(p['fideID']), {}).get('playableGameCount', 0) >= 70]
-    candidates.sort(key=lambda p: str(p['fideID']) not in retained)
-    english_routes = {str(p['fideID']): '/players/en/fide-'+str(p['fideID']) for p in candidates[:ENGLISH_LIMIT]}
-    directory = []
-    for player in sorted(candidates[:ENGLISH_LIMIT], key=english_name):
-        fid = str(player['fideID'])
-        directory.append('<li>'+anchor(english_routes[fid], english_name(player))+' · '+esc(fid)+'</li>')
-    title = 'Chinese chess players – FIDE ratings and games'
-    outputs['players/en.html'] = english_page('/players/en', title,
-        'Browse selected players by FIDE name. Open a profile for ratings, tournament records and available PGN downloads.',
-        '<p>'+anchor('/players','Full registry (中文)')+'</p><ul>'+''.join(directory)+'</ul>', sid, [])
-    page_specs['/players/en'] = {'title': title}
+    # URLs are independent of titles, ratings and game coverage. Only the
+    # final Pages artifact packs the certified HTML into shared assets.
+    english_routes = {fid: '/players/en/fide-'+fid for fid in players}
+    ordered_players = sorted(selected, key=lambda p: (english_name(p).casefold(), str(p['fideID'])))
+    chunks_en = [ordered_players[i:i+100] for i in range(0, len(ordered_players), 100)]
+    def english_directory(index):
+        return '/players/en' if index == 0 else f'/players/en/page/{index+1}'
+    for index, group in enumerate(chunks_en):
+        route = english_directory(index)
+        title = 'Chinese chess players – FIDE ratings and games' + (f' · Page {index+1}' if index else '')
+        description = f'{english_name(group[0])} – {english_name(group[-1])}. Browse {len(players):,} FIDE profiles by name, with ratings and available PGNs.'
+        links = []
+        for j, label in [(0, 'First'), (index-1, 'Previous'), (index+1, 'Next'), (len(chunks_en)-1, 'Last')]:
+            if 0 <= j < len(chunks_en) and j != index:
+                links.append(anchor(english_directory(j), label))
+        nav = f'<nav class="seo-links" aria-label="Directory pages">Page {index+1} of {len(chunks_en)} '+ ' '.join(links)+'</nav>'
+        directory = []
+        for player in group:
+            fid = str(player['fideID'])
+            directory.append('<li>'+anchor(english_routes[fid], english_name(player))+' · FIDE '+esc(fid)+'</li>')
+        body = '<p>'+anchor('/players','Full registry (中文)')+'</p>'+nav+'<ul>'+''.join(directory)+'</ul>'+nav
+        if index == 0 and len(chunks_en) > 1:
+            body += '<details><summary>Browse by name range</summary><ul>'+''.join(
+                '<li>'+anchor(english_directory(j), f'{english_name(chunk[0])} – {english_name(chunk[-1])}')+'</li>'
+                for j, chunk in enumerate(chunks_en[1:], 1))+'</ul></details>'
+        outputs[route_file(route)] = english_page(route, title, description, body, sid, [])
+        page_specs[route] = {'title': title}
     for p in selected:
         ident=str(p['fideID']); api=apis.get(ident,{}); name=p.get('displayName') or p.get('name') or ident
         count=api.get('playableGameCount',0); desc=f'{name}（FIDE ID {ident}）的官方等级分与本站可复盘棋谱。榜单生效月 {month[:7]}。'
@@ -252,15 +263,13 @@ def build(root: Path, sid: str, now=None):
             person['alternateName'] = english_name(p)
         if count:
             body += '<p>'+anchor('https://chessdiff.com/zh/pgn-analysis/', '如何用 ChessDiff 复盘 PGN 棋谱')+'</p>'
-        en = english_routes.get(ident)
-        if en:
-            body = '<p>'+anchor(en, 'English · '+english_name(p))+'</p>'+body
-            en_title, outputs[route_file(en)] = english_profile(p, api, month, zh, en, sid, event_routes)
-            page_specs[en] = {'title': en_title}
+        en = english_routes[ident]
+        body = '<p>'+anchor(en, 'English · '+english_name(p))+'</p>'+body
+        en_title, outputs[route_file(en)] = english_profile(p, api, month, zh, en, sid, event_routes)
+        page_specs[en] = {'title': en_title}
         add(zh, name+('棋谱与 FIDE 等级分' if count else ' · FIDE 等级分与棋手资料'), desc, body,
             [{'@type':'ProfilePage','mainEntity':person}])
-        if en:
-            outputs[route_file(zh)] = outputs[route_file(zh)].replace('</head>', alternates(zh, en)+'</head>')
+        outputs[route_file(zh)] = outputs[route_file(zh)].replace('</head>', alternates(zh, en)+'</head>')
     def directory_pages(base, title, entries, description):
         chunks=[entries[i:i+100] for i in range(0,len(entries),100)] or [[]]
         routes=[base if i==0 else f'{base}/page/{i+1}' for i in range(len(chunks))]
@@ -389,7 +398,7 @@ def build(root: Path, sid: str, now=None):
         else:
             raw=raw.replace('</main>',fragment+'</main>',1)
         outputs[template]=raw;page_specs[route]={'title':title}
-    if len(page_specs)>MAX_PAGES+ENGLISH_LIMIT+1:raise ValueError('SEO_PAGE_BUDGET_EXCEEDED')
+    if len(page_specs)>SITEMAP_LIMIT:raise ValueError('SEO_PAGE_BUDGET_EXCEEDED')
     # Previous metadata preserves published URL allocation and semantic dates, never facts.
     old={p['route']:p for p in previous.get('pages',[])};pages=[]
     for route, spec in page_specs.items():
@@ -402,10 +411,10 @@ def build(root: Path, sid: str, now=None):
     for p in sorted(pages,key=lambda p:p['route']):
         u=SubElement(urlset,'url');SubElement(u,'loc').text=ORIGIN+p['route'];SubElement(u,'lastmod').text=p['lastmod']
     outputs['sitemap.xml']=tostring(urlset,encoding='unicode',xml_declaration=True)
-    outputs['llms.txt']='# ChessDB 中国国际象棋棋手数据库\n\n公开棋手、FIDE 等级分、赛事成绩与棋谱；完整性以各页标注为准。\n\n'+''.join(f'- [{label}]({ORIGIN}{route})\n' for route,label in [('/players','全部 FIDE 棋手'),('/names','中文姓名目录'),('/events','查棋谱'),('/leaderboards','棋手排行榜'),('/master-series','棋协大师赛'),('/brilliancies','实战妙手'),('/methodology','口径与许可'),('/developers','API 与 PGN')])
+    outputs['llms.txt']='# ChessDB 中国国际象棋棋手数据库\n\n公开棋手、FIDE 等级分、赛事成绩与棋谱；完整性以各页标注为准。\n\n'+''.join(f'- [{label}]({ORIGIN}{route})\n' for route,label in [('/players/en','Chess players in English'),('/players','全部 FIDE 棋手'),('/names','中文姓名目录'),('/events','查棋谱'),('/leaderboards','棋手排行榜'),('/master-series','棋协大师赛'),('/brilliancies','实战妙手'),('/methodology','口径与许可'),('/developers','API 与 PGN')])
     templates={name:digest((docs/name).read_bytes()) for name in TEMPLATES}
     assets={name:digest((docs/name).read_bytes()) for name in ('seo.css','seo.js','ui.css')}
-    manifest={'schemaVersion':1,'snapshotId':sid,'origin':ORIGIN,'generatedAt':now,'registryListDate':month,'templates':templates,'assets':assets,'builderSha256':digest(Path(__file__).read_bytes()),'pages':sorted(pages,key=lambda p:p['route']),'routes':{'players':player_routes,'english':english_routes,'events':event_routes,'names':name_routes},'coverage':{'registryPlayers':len(players),'playerPages':len(player_routes),'eventPages':len(event_routes),'namePages':len(name_routes),'englishProfiles':len(english_routes),'maxPages':MAX_PAGES+ENGLISH_LIMIT+1},'files':[{'file':name,'sha256':digest(body.encode()),'bytes':len(body.encode())} for name,body in sorted(outputs.items())]}
+    manifest={'schemaVersion':1,'snapshotId':sid,'origin':ORIGIN,'generatedAt':now,'registryListDate':month,'templates':templates,'assets':assets,'builderSha256':digest(Path(__file__).read_bytes()),'pages':sorted(pages,key=lambda p:p['route']),'routes':{'players':player_routes,'english':english_routes,'events':event_routes,'names':name_routes},'coverage':{'registryPlayers':len(players),'playerPages':len(player_routes),'eventPages':len(event_routes),'namePages':len(name_routes),'englishProfiles':len(english_routes),'maxPages':SITEMAP_LIMIT},'files':[{'file':name,'sha256':digest(body.encode()),'bytes':len(body.encode())} for name,body in sorted(outputs.items())]}
     target.parent.mkdir(parents=True,exist_ok=True)
     staging=Path(tempfile.mkdtemp(prefix='.seo-',dir=target.parent))
     try:

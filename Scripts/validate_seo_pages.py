@@ -41,14 +41,16 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
         for name,expected in manifest[group].items():
             if '/' in name or sha(docs/name)!=expected:raise ValueError('SEO_TEMPLATE_REBUILD_REQUIRED: '+name)
     files=manifest['files'];pages=manifest['pages'];paths=[f['file'] for f in files]
-    if len(paths)!=len(set(paths)) or len(pages)>15101:raise ValueError('SEO_OUTPUT_BUDGET_OR_DUPLICATE')
+    if len(paths)!=len(set(paths)) or len(pages)>50000:raise ValueError('SEO_OUTPUT_BUDGET_OR_DUPLICATE')
+    paths=set(paths)
     actual={p.relative_to(seo/'output').as_posix() for p in (seo/'output').rglob('*') if p.is_file()}
-    if actual!=set(paths):raise ValueError('SEO_OUTPUT_INVENTORY_MISMATCH')
+    if actual!=paths:raise ValueError('SEO_OUTPUT_INVENTORY_MISMATCH')
     for f in files:
         path=seo/'output'/safe_file(f['file'])
         if path.is_symlink() or not path.resolve().is_relative_to((seo/'output').resolve()) or sha(path)!=f['sha256'] or path.stat().st_size!=f['bytes']:raise ValueError('SEO_OUTPUT_HASH_MISMATCH')
     routes={p['route'] for p in pages}
     if len(routes)!=len(pages):raise ValueError('SEO_DUPLICATE_ROUTE')
+    directory_links=[]
     for p in pages:
         if p['file'] != ('index.html' if p['route']=='/' else p['route'].strip('/')+'.html') or p['file'] not in paths or not p['file'].endswith('.html'):raise ValueError('SEO_PAGE_MISSING')
         path=seo/'output'/p['file']; raw=path.read_text();doc=Document();doc.feed(raw)
@@ -59,6 +61,8 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
         if any(node.get('@type') in ('Event', 'SportsEvent') and not node.get('location')
                for ld in doc.ld for node in ld.get('@graph', [])):
             raise ValueError('SEO_EVENT_WITHOUT_VENUE')
+        if p['route']=='/players/en' or p['route'].startswith('/players/en/page/'):
+            directory_links.extend(x for x in doc.links if x.startswith('/players/en/fide-'))
         if p['route'].startswith('/players/en/fide-'):
             fid = p['route'].split('-')[-1]
             zh = '/players/fide-'+fid
@@ -82,6 +86,10 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
     if check_inputs and coverage:
         registry=json.loads((docs/'data/registry/players.json').read_text())
         expected={str(p['fideID']):'/players/fide-'+str(p['fideID']) for p in registry}
+        english={fid:'/players/en/fide-'+fid for fid in expected}
+        if (manifest['routes'].get('english')!=english or sorted(directory_links)!=sorted(english.values())
+                or {r for r in routes if r.startswith('/players/en/fide-')}!=set(english.values())):
+            raise ValueError('SEO_REGISTRY_COVERAGE_MISMATCH: english')
         if manifest['routes']['players']!=expected:raise ValueError('SEO_REGISTRY_COVERAGE_MISMATCH')
     if check_snapshot:
         snapshot=json.loads((docs/'data/snapshot.json').read_text());refs=[r for r in snapshot.get('outputs',[]) if r['path']=='docs/data/seo/manifest.json']
