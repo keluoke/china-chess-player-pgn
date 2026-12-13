@@ -41,7 +41,7 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
         for name,expected in manifest[group].items():
             if '/' in name or sha(docs/name)!=expected:raise ValueError('SEO_TEMPLATE_REBUILD_REQUIRED: '+name)
     files=manifest['files'];pages=manifest['pages'];paths=[f['file'] for f in files]
-    if len(paths)!=len(set(paths)) or len(pages)>14500:raise ValueError('SEO_OUTPUT_BUDGET_OR_DUPLICATE')
+    if len(paths)!=len(set(paths)) or len(pages)>15101:raise ValueError('SEO_OUTPUT_BUDGET_OR_DUPLICATE')
     actual={p.relative_to(seo/'output').as_posix() for p in (seo/'output').rglob('*') if p.is_file()}
     if actual!=set(paths):raise ValueError('SEO_OUTPUT_INVENTORY_MISMATCH')
     for f in files:
@@ -56,6 +56,19 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
         if doc.canonical!=[ORIGIN+p['route']] or doc.h1!=1 or doc.sid!=[sid] or not doc.ld:raise ValueError('SEO_HTML_CONTRACT: '+p['route'])
         if any('noindex' in r or 'nofollow' in r for r in doc.robots):raise ValueError('SEO_PAGE_NOINDEX')
         if any(x in raw.lower() for x in ('chess-results.com','/volumes/','sourcerefs','sourcechinesename','scripts/local/')):raise ValueError('SEO_PRIVATE_CONTENT')
+        if any(node.get('@type') in ('Event', 'SportsEvent') and not node.get('location')
+               for ld in doc.ld for node in ld.get('@graph', [])):
+            raise ValueError('SEO_EVENT_WITHOUT_VENUE')
+        if p['route'].startswith('/players/en/fide-'):
+            fid = p['route'].split('-')[-1]
+            zh = '/players/fide-'+fid
+            if zh not in doc.links or '<html lang="en">' not in raw or not any(x.startswith('https://chessdiff.com/') for x in doc.links):
+                raise ValueError('SEO_ENGLISH_LINKS')
+            other = (seo/'output'/('players/fide-'+fid+'.html')).read_text()
+            for lang, route in [('en', p['route']), ('zh-CN', zh)]:
+                tag = f'hreflang="{lang}" href="{ORIGIN}{route}"'
+                if tag not in raw or tag not in other:
+                    raise ValueError('SEO_ALTERNATE_MISMATCH')
         for link in doc.links:
             if link.startswith(('javascript:','data:','//')):raise ValueError('SEO_UNSAFE_LINK')
             clean=link.split('?')[0].split('#')[0]

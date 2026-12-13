@@ -1812,6 +1812,10 @@ function pgnViewerBlock(player, info) {
 
       <a class="pgn-download-link" href="${escapeAttribute(viewer.pgnPath)}" download="${escapeAttribute(downloadName)}">${escapeHTML(downloadText)}</a>
 
+      ${game.pgn && ["1-0", "0-1", "1/2-1/2"].includes(game.headers.Result) && game.headers.ResultStatus !== "disputed"
+        ? `<a class="pgn-download-link" rel="noopener noreferrer nofollow" target="_blank" href="https://chessdiff.com/analysis/#${escapeAttribute(new URLSearchParams({ pgn: game.pgn, source: "chessdb" }).toString())}">用 ChessDiff 复盘本局</a>`
+        : ""}
+
       <form id="viewerFilterForm" class="viewer-select"><label for="viewerFilter">筛选棋谱</label><input id="viewerFilter" type="search" value="${escapeAttribute(state.viewer.query || "")}" placeholder="棋手 / 对手 / 年份 / 组别 / 轮次 / 结果 / ECO"><button type="submit">筛选</button><span>${matchingGames.length} 局符合条件</span></form>
       ${matchingGames.length ? `
       <label class="viewer-select">

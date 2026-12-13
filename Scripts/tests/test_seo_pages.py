@@ -45,6 +45,31 @@ class SeoReleaseTests(unittest.TestCase):
         self.assertIn('侯逸凡',text);self.assertNotIn('错误 API 姓名',text);self.assertIn('未提供',text);self.assertIn('2026-09',text)
         event=(self.docs/'data/seo/output/events/1234567.html').read_text();self.assertIn('7,5',event);self.assertIn('侯逸凡',event);self.assertNotIn('错误来源姓名',event)
         self.assertEqual(m['routes']['events']['1234567'],'/events/1234567')
+    def test_english_profile_and_results_archive(self):
+        self.player.update(title='GM',chineseName='侯逸凡')
+        self.write('data/registry/players.json',[self.player])
+        m=self.build()
+        output=self.docs/'data/seo/output'
+        route=m['routes']['english']['8602980']
+        en=(output/builder.route_file(route)).read_text()
+        zh=(output/'players/fide-8602980.html').read_text()
+        self.assertIn('Hou Yifan',en)
+        self.assertIn('Download PGN (2 games)',en)
+        self.assertNotIn('错误 API 姓名',en)
+        self.assertIn('Unrated / unavailable',en)
+        self.assertIn(route,(output/'players/en.html').read_text())
+        self.assertIn(route,(output/'sitemap.xml').read_text())
+        for text in [zh,en]:
+            self.assertIn('hreflang="en"',text)
+            self.assertIn('hreflang="zh-CN"',text)
+            self.assertIn('https://chessdiff.com/',text)
+        event=(output/'events/1234567.html').read_text()
+        self.assertNotIn('SportsEvent',event)
+        self.assertIn('CollectionPage',event)
+        self.player.pop('title')
+        self.write('data/registry/players.json',[self.player])
+        self.assertEqual(self.build()['routes']['english']['8602980'],route)
+
     def test_mixed_snapshot_is_rejected_before_replacing_previous_output(self):
         self.build();p=self.docs/'data/seo/manifest.json';original=p.read_bytes()
         self.write('data/public-metrics.json',{'snapshotId':'wrong'})
