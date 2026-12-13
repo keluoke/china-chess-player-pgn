@@ -1,0 +1,59 @@
+name: ChessDB capacity
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/capacity/**'
+      - '.github/workflows/capacity.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: chessdb-capacity
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/capacity
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check alert and recovery logic
+        run: python3 -m unittest discover -s .github/capacity
+      - name: Load the last inventory including runs with active alerts
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/capacity.yml/runs?branch=main&status=completed&per_page=5" --jq '.workflow_runs[].id')"
+          for run in $runs; do
+            if gh run download "$run" -R "$GITHUB_REPOSITORY" -n r2-totals -D baseline; then exit 0; fi
+          done
+          if [ -n "$runs" ]; then echo "::warning::No recent R2 baseline available"; fi
+      - name: Install R2 client
+        run: python3 -m pip install boto3==1.43.51
+      - name: Check production requests and R2 history
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python3 .github/capacity/monitor.py
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('r2-totals.json') != ''
+        with:
+          name: r2-totals
+          path: r2-totals.json
+          retention-days: 14

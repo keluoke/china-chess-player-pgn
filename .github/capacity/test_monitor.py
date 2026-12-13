@@ -1,0 +1,43 @@
+import unittest
+from unittest.mock import Mock,patch
+from datetime import datetime,timedelta
+import monitor as m
+
+
+class CapacityTests(unittest.TestCase):
+    def test_production_analytics(self):
+        now=datetime(2026,12,13,0,5,tzinfo=m.UTC)
+        project={"result":{"production_script_name":"pages-worker--123-production","uses_functions":True}}
+        group=[{"sum":{"requests":11000,"errors":30}}]
+        analytics={"data":{"viewer":{"accounts":[{"hour":group,"week":group,"rolling":group}]}}}
+        with patch.object(m,"read",side_effect=[project,analytics]) as read:
+            result=m.pages(now,"test")
+            self.assertEqual(result["today"],0)
+            self.assertIn('pages-worker--123-production',read.call_args.args[2])
+            self.assertEqual(m.evaluate(result,None),["warning-functions-hour"])
+        with patch.object(m,"read",side_effect=[project,{"errors":[{}]}]):
+            with self.assertRaises(RuntimeError):
+                m.pages(now,"test")
+
+    def test_paginated_inventory(self):
+        now=datetime.now(m.UTC)
+        client=Mock()
+        client.get_paginator.return_value.paginate.return_value=[
+            {"Contents":[{"Key":"active","Size":10,"LastModified":now}]},
+            {"Contents":[{"Key":"old","Size":30,"LastModified":now-timedelta(days=2)}]}]
+        result=m.inventory(client,"prefix",{"active","missing"},now)
+        self.assertEqual(result,dict(bytes=40,objects=2,history=30,historyObjects=1,
+                                     added24h=10,added7d=40,missing=1))
+        self.assertEqual(m.evaluate(None,{"site":result}),["critical-missing-site"])
+
+    def test_threshold_and_recovery(self):
+        normal=dict(today=1000,hour=100,errors=0,rolling=1000,median=500)
+        baseline={"site":dict(history=0,added24h=0,added7d=0,missing=0)}
+        self.assertEqual(m.evaluate(normal,baseline),[])
+        traffic=dict(normal,today=90000,hour=11000,errors=600,rolling=92000)
+        usage={"site":dict(baseline["site"],history=1024*m.MIB,added24h=512*m.MIB)}
+        self.assertEqual(set(m.evaluate(traffic,usage,baseline)),{
+            "critical-functions-day","warning-functions-hour","critical-functions-surge",
+            "critical-functions-errors","warning-r2-history","critical-r2-new-24h",
+            "critical-r2-history-growth"})
+        self.assertEqual(m.evaluate(normal,baseline,usage),[])

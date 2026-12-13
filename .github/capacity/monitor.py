@@ -1,0 +1,188 @@
+"""Read-only ChessDB capacity checks. Public logs carry alert codes, never raw traffic or keys."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import sys
+import time
+from urllib.request import Request, urlopen
+
+ACCOUNT = "80b22ae648eae984f0c2678f0812cf7d"
+API = "https://api.cloudflare.com/client/v4"
+PROJECT = "china-chess-player-pgn"
+SITE = "https://db.chessdiff.com/data/"
+PREFIXES = {"site":"data/site/v1/sha256/", "player":"data/pgn/objects/sha256/",
+            "event":"events/chess-results/objects/sha256/"}
+MIB = 1024**2
+UTC = timezone.utc
+
+
+def read(url, token=None, query=None):
+    headers = {"User-Agent":"ChessDB-capacity/1"}
+    if token:
+        headers["Authorization"] = "Bearer "+token
+    if query:
+        headers["Content-Type"] = "application/json"
+    for attempt in range(3):
+        try:
+            request = Request(url, data=json.dumps({"query":query}).encode() if query else None,
+                              headers=headers)
+            with urlopen(request, timeout=25) as response:
+                return json.load(response)
+        except (OSError,ValueError):
+            if attempt==2:
+                raise
+            time.sleep(2**attempt)
+
+
+def stamp(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pages(now, token):
+    project = read(f"{API}/accounts/{ACCOUNT}/pages/projects/{PROJECT}",token)["result"]
+    script = project["production_script_name"]
+    if not project["uses_functions"] or not re.fullmatch(r"pages-worker--[0-9]+-production",script):
+        raise ValueError("No production script")
+    end = (now-timedelta(minutes=5)).replace(second=0,microsecond=0)
+    midnight = end.replace(hour=0,minute=0)
+    def group(alias,start,stop,dimensions=""):
+        return (alias+':pagesFunctionsInvocationsAdaptiveGroups(limit:8,filter:{scriptName:"'+script+
+                '",datetime_geq:"'+stamp(start)+'",datetime_lt:"'+stamp(stop)+'"}){'+dimensions+
+                ' sum{requests errors}}')
+    groups = [group("hour",end-timedelta(hours=1),end),
+              group("rolling",end-timedelta(days=1),end),
+              group("week",midnight-timedelta(days=7),midnight,"dimensions{date}")]
+    if midnight < end:
+        groups.append(group("today",midnight,end))
+    query = '{viewer{accounts(filter:{accountTag:"'+ACCOUNT+'"}){'+' '.join(groups)+'}}}'
+    result = read(API+"/graphql",token,query)
+    if result.get("errors"):
+        raise RuntimeError("Analytics unavailable")
+    account, = result["data"]["viewer"]["accounts"]
+    if not account["week"] and not account["rolling"]:
+        raise ValueError("Empty analytics")
+    def count(key,metric="requests"):
+        return sum(row["sum"][metric] for row in account[key])
+    return {"through":stamp(end),"hour":count("hour"),"errors":count("hour","errors"),
+            "today":count("today") if midnight<end else 0,"rolling":count("rolling"),
+            "median":statistics.median([r["sum"]["requests"] for r in account["week"]]) if account["week"] else 0}
+
+
+def live_keys(sid):
+    def get(name):
+        obj=read(SITE+name)
+        if obj["snapshotId"] != sid:
+            raise ValueError("Mixed snapshot")
+        return obj
+    expected = {key:set() for key in PREFIXES}
+    with ThreadPoolExecutor(5) as pool:
+        for part in pool.map(get,[f"site-objects/{n}.json" for n in range(32)]):
+            for digest,_,_ in part["assets"].values():
+                if not re.fullmatch(r"[0-9a-f]{64}",digest):
+                    raise ValueError("Invalid site object")
+                expected["site"].add(PREFIXES["site"]+digest[:2]+"/"+digest+".bin")
+        for kind in ("player","event"):
+            receipt=get(f"index/{kind}-pgn-r2-receipt.json")
+            expected[kind]={row["key"] for row in receipt[kind+"Objects"]}
+    if not all(expected.values()):
+        raise ValueError("Empty manifest")
+    return expected
+
+
+def inventory(client, prefix, active, now):
+    sizes={"bytes":0,"objects":0,"history":0,"historyObjects":0,"added24h":0,"added7d":0}
+    missing=set(active)
+    for part in client.get_paginator("list_objects_v2").paginate(Bucket="chess-data",Prefix=prefix):
+        for row in part.get("Contents",[]):
+            size=row["Size"]
+            sizes["bytes"]+=size
+            sizes["objects"]+=1
+            if row["Key"] not in active:
+                sizes["history"]+=size
+                sizes["historyObjects"]+=1
+            missing.discard(row["Key"])
+            age=now-row["LastModified"]
+            if age<timedelta(days=1): sizes["added24h"]+=size
+            if age<timedelta(days=7): sizes["added7d"]+=size
+    sizes["missing"]=len(missing)
+    return sizes
+
+
+def storage(now):
+    import boto3
+    if os.environ["R2_BUCKET"]!="chess-data":
+        raise ValueError("Wrong bucket")
+    client=boto3.client("s3",endpoint_url=os.environ["R2_ENDPOINT"],region_name="auto",
+                        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+                        aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"])
+    sid=read(SITE+"snapshot.json")["snapshotId"]
+    active=live_keys(sid)
+    result={k:inventory(client,prefix,active[k],now) for k,prefix in PREFIXES.items()}
+    if read(SITE+"snapshot.json")["snapshotId"]!=sid:
+        raise ValueError("Snapshot switched")
+    return result
+
+
+def evaluate(traffic, usage, previous=None):
+    alerts=[]
+    def threshold(name,value,warn,critical):
+        if value>=critical: alerts.append("critical-"+name)
+        elif value>=warn: alerts.append("warning-"+name)
+    if traffic is not None:
+        threshold("functions-day",traffic["today"],70000,90000)
+        threshold("functions-hour",traffic["hour"],10000,25000)
+        if traffic["median"]>0 and traffic["rolling"]>=20000:
+            threshold("functions-surge",traffic["rolling"]/traffic["median"],3,6)
+        if traffic["errors"]>=10:
+            threshold("functions-errors",traffic["errors"]/max(traffic["hour"],1),0.01,0.05)
+    if usage is not None:
+        for name,values in usage.items():
+            if values["missing"]: alerts.append("critical-missing-"+name)
+        def total(rows,key):
+            return sum(row[key] for row in rows.values())
+        threshold("r2-history",total(usage,"history"),1024*MIB,2048*MIB)
+        threshold("r2-new-24h",total(usage,"added24h"),256*MIB,512*MIB)
+        threshold("r2-new-7d",total(usage,"added7d"),1024*MIB,2048*MIB)
+        if previous:
+            threshold("r2-history-growth",total(usage,"history")-total(previous,"history"),128*MIB,256*MIB)
+    return alerts
+
+
+def main():
+    now=datetime.now(UTC)
+    failures=[]
+    def measure(name,call):
+        try:
+            return call()
+        except Exception as exc:
+            # Cloud provider exceptions can include URLs and resource identifiers.
+            print(f"::error::{name} collection failed ({type(exc).__name__})")
+            failures.append("unknown-"+name)
+    traffic=measure("functions",lambda:pages(now,os.environ["CLOUDFLARE_API_TOKEN"]))
+    usage=measure("r2",lambda:storage(now))
+    previous=None
+    if usage:
+        Path("r2-totals.json").write_text(json.dumps({"at":stamp(now),"groups":usage}))
+        old=Path("baseline/r2-totals.json")
+        if old.exists():
+            baseline=json.loads(old.read_text())
+            if timedelta(0)<now-datetime.fromisoformat(baseline["at"])<timedelta(hours=3):
+                previous=baseline["groups"]
+        print("R2 inventory read; comparison baseline:",bool(previous))
+    if traffic:
+        print("Production Pages analytics available through",traffic["through"])
+    alerts=failures+evaluate(traffic,usage,previous)
+    for code in alerts:
+        print("::error::"+code)
+    with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as output:
+        print("ChessDB capacity — "+stamp(now),file=output)
+        print("\n"+(", ".join(alerts) if alerts else "All checks passed"),file=output)
+    return int(bool(alerts))
+
+
+if __name__=="__main__":
+    sys.exit(main())
