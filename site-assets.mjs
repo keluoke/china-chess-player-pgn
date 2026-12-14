@@ -22,7 +22,7 @@ export async function siteAsset(context, pathname, request=context.request) {
   try {
     const map = await context.env.ASSETS.fetch(new URL('/data/site-objects/'+part+'.json',request.url));
     if (!map.ok) return error(503);
-    const {assets, snapshotId} = await map.json();
+    const {assets, snapshotId, tokens} = await map.json();
     if (!snapshotId || !assets) return error(503);
     if (!Object.hasOwn(assets,path)) return error(404);
     const [key, raw, size] = assets[path];
@@ -44,18 +44,36 @@ export async function siteAsset(context, pathname, request=context.request) {
     }
     headers.set('Content-Length',String(size));
     if (request.method==='HEAD') return new Response(null,{headers});
-    const url = origin+'/'+key.slice(0,2)+'/'+key+'.bin';
-    // Workers supports manual redirects. Reject any non-200 without following it.
-    stage = 'fetch';
-    const response = await fetch(url,{redirect:'manual',cf:{cacheEverything:true,cacheTtl:86400}});
-    if (response.status!==200) return error(503,'object-'+response.status);
-    stage = 'compressed';
-    const packed = await response.arrayBuffer();
-    if (await hash(packed)!==key) return error(503,stage);
-    stage = 'inflate';
-    const stream = new Response(packed).body.pipeThrough(new DecompressionStream('gzip'));
-    const data = await new Response(stream).arrayBuffer();
-    if (data.byteLength!==size || await hash(data)!==raw) return error(503,stage);
+    const cache = new URL(request.url).origin === 'https://db.chessdiff.com' && globalThis.caches?.default;
+    const cacheKey = cache && new Request('https://db.chessdiff.com'+pathname+'?__verified='+encodeURIComponent(snapshotId)+'-'+key+'-'+raw);
+    const hit = cache && await cache.match(cacheKey).catch(()=>null);
+    headers.set('X-Data-Cache',hit ? 'HIT' : cache ? 'MISS' : 'BYPASS');
+    let data;
+    if (hit) {
+      if (!request.headers.has('Range')) return new Response(hit.body,{headers});
+      data = await hit.arrayBuffer();
+    } else {
+      const url = origin+'/'+key.slice(0,2)+'/'+key+'.bin';
+      // Workers supports manual redirects. Reject any non-200 without following it.
+      stage = 'fetch';
+      const response = await fetch(url,{redirect:'manual',cf:{cacheEverything:true,cacheTtl:86400}});
+      if (response.status!==200) return error(503,'object-'+response.status);
+      stage = 'compressed';
+      const packed = await response.arrayBuffer();
+      if (await hash(packed)!==key) return error(503,stage);
+      stage = 'inflate';
+      const stream = new Response(packed).body.pipeThrough(new DecompressionStream('gzip'));
+      data = await new Response(stream).arrayBuffer();
+      if (tokens?.[path]) {
+        let json = new TextDecoder('utf-8',{fatal:true}).decode(data);
+        for (const [token,value] of Object.entries(tokens[path])) json = json.replaceAll(token,()=>value);
+        data = new TextEncoder().encode(json).buffer;
+      }
+      if (data.byteLength!==size || await hash(data)!==raw) return error(503,stage);
+      if (cache) context.waitUntil(cache.put(cacheKey,new Response(data,{
+        headers:{'Cache-Control':'public, max-age=86400','Content-Type':headers.get('Content-Type')}
+      })).catch(()=>{}));
+    }
     const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('Range') || '');
     const validator = request.headers.get('If-Range');
     if (range && (range[1] || range[2]) && (!validator || validator===etag)) {

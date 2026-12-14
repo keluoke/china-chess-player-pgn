@@ -47,7 +47,13 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(m.transitions(warning,[])["new"],warning)
         self.assertFalse(m.transitions(warning,warning)["new"])
         critical=["critical-r2-history"]
-        self.assertEqual(m.transitions(critical,warning)["new"],critical)
+        self.assertEqual(m.transitions(critical,warning)["upgraded"],critical)
+        self.assertFalse(m.transitions(critical,warning)["cleared"])
+        self.assertEqual(m.transitions(warning,critical)["downgraded"],warning)
+        self.assertFalse(m.transitions(warning,critical)["new"])
+        last={"at":"t0","groups":{"site":{"history":10}}}
+        failed={"at":"t1","groups":None,"lastInventory":m.last_inventory(last)}
+        self.assertEqual(m.last_inventory(failed),last)
         unknown=m.transitions(["unknown-r2"],critical)
         self.assertFalse(unknown["cleared"])
         self.assertEqual(m.transitions([],unknown["active"])["cleared"],critical+["unknown-r2"])

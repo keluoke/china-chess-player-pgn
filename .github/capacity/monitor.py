@@ -10,7 +10,7 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
-ACCOUNT = "80b22ae648eae984f0c2678f0812cf7d"
+ACCOUNT = os.environ.get("CLOUDFLARE_ACCOUNT_ID","")
 API = "https://api.cloudflare.com/client/v4"
 PROJECT = "china-chess-player-pgn"
 SITE = "https://db.chessdiff.com/data/"
@@ -161,8 +161,22 @@ def transitions(current, prior):
         if not code.startswith("unknown-") and "unknown-"+group in current:
             still_unknown.add(code)
     active = set(current) | still_unknown
-    return {"active":sorted(active), "new":sorted(active-set(prior)),
-            "cleared":sorted(set(prior)-active)}
+    old = set(prior)
+    def changed(level,previous):
+        return sorted(c for c in active-old if c.startswith(level+"-")
+                      and previous+c[len(level):] in old)
+    up = changed("critical","warning")
+    down = changed("warning","critical")
+    replaced = {c.split("-",1)[1] for c in up+down}
+    return {"active":sorted(active), "new":sorted(active-old-set(up+down)),
+            "upgraded":up,"downgraded":down,
+            "cleared":sorted(c for c in old-active if c.split("-",1)[1] not in replaced)}
+
+
+def last_inventory(baseline):
+    if baseline.get("groups"):
+        return {k:baseline[k] for k in ("at","groups")}
+    return baseline.get("lastInventory") or {}
 
 
 def main():
@@ -182,9 +196,10 @@ def main():
     if old.exists():
         baseline=json.loads(old.read_text())
     prior=baseline.get("active",[])
+    inventory_base=last_inventory(baseline)
     previous=None
-    if baseline.get("groups") and timedelta(0)<now-datetime.fromisoformat(baseline["at"])<timedelta(hours=3):
-        previous=baseline["groups"]
+    if inventory_base and timedelta(0)<now-datetime.fromisoformat(inventory_base["at"])<timedelta(hours=3):
+        previous=inventory_base["groups"]
         if "active" not in baseline:
             prior=evaluate(None,previous)
     if usage:
@@ -193,21 +208,28 @@ def main():
         print("Production Pages analytics available through",traffic["through"])
     state=transitions(failures+evaluate(traffic,usage,previous),prior)
     report={"at":stamp(now),"groups":usage,**state}
+    if not usage and inventory_base:
+        report["lastInventory"]=inventory_base
     if previous and usage:
         report["changeBytes"]={key:sum(usage[k][key]-previous[k][key] for k in PREFIXES)
                                for key in ("history","bytes")}
-        report["since"]=baseline["at"]
+        report["since"]=inventory_base["at"]
     Path("r2-totals.json").write_text(json.dumps(report))
     # Fail on new alerts for Actions notifications. Preserve active warnings on later runs.
     for code in state["active"]:
-        level="error" if code in state["new"] or code in failures else "warning"
+        level="error" if code in state["new"]+state["upgraded"] or code in failures else "warning"
         print(f"::{level}::{code}")
     print("CAPACITY_STATE",json.dumps(state))
     with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as output:
         print("ChessDB capacity — "+stamp(now),file=output)
+        if usage:
+            for group,values in usage.items():
+                live=values["bytes"]-values["history"]
+                print(f"- {group}: live {live}, historical {values['history']}, added 24h {values['added24h']}, 7d {values['added7d']} bytes",file=output)
+            print("Historical bytes include protected versions. See the weekly R2 retention audit for recoverable bytes.",file=output)
         for kind,codes in state.items():
             print(f"- {kind} — {', '.join(codes) or 'none'}",file=output)
-    return int(bool(failures or state["new"]))
+    return int(bool(failures or state["new"] or state["upgraded"]))
 
 
 if __name__=="__main__":

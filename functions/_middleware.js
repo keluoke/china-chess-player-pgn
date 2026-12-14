@@ -22,16 +22,15 @@ async function packedPage(context, url, match, event) {
     return redirect(url, 308);
   }
   try {
-    const asset = await context.env.ASSETS.fetch(new URL(`/data/seo-${group}/${bucket}.bin`, url));
-    if (!asset.ok) throw new Error('Missing bucket');
-    const bytes = await asset.arrayBuffer();
-    // Hash the bound asset so a rollback never serves HTML from a different release.
-    // Only the canonical body is cached. Query and preview robots rules run afterwards.
     const cache = url.origin === ORIGIN && globalThis.caches?.default;
+    const folder = '/data/seo-'+group+'/';
+    let version;
     let key;
     if (cache) {
-      const digest = await crypto.subtle.digest('SHA-256', bytes);
-      const version = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('');
+      const index = await context.env.ASSETS.fetch(new URL('/data/seo-'+group+'-digests.json',url));
+      if (!index.ok) throw new Error('Missing deployment index');
+      version = (await index.json())[bucket];
+      if (!/^[a-f0-9]{64}$/.test(version)) throw new Error('Invalid bucket digest');
       key = new Request(ORIGIN + path + '?__seo=' + version);
       const hit = await cache.match(key).catch(() => null);
       if (hit) {
@@ -39,6 +38,14 @@ async function packedPage(context, url, match, event) {
         headers.set('X-SEO-Cache','HIT');
         return new Response(context.request.method === 'HEAD' ? null : hit.body, {headers});
       }
+    }
+    const asset = await context.env.ASSETS.fetch(new URL(folder+bucket+'.bin',url));
+    if (!asset.ok) throw new Error('Missing bucket');
+    const bytes = await asset.arrayBuffer();
+    if (cache) {
+      const digest = await crypto.subtle.digest('SHA-256',bytes);
+      if (Array.from(new Uint8Array(digest), b=>b.toString(16).padStart(2,'0')).join('') !== version)
+        throw new Error('Bucket digest mismatch');
     }
     const stream = new Response(bytes).body.pipeThrough(new DecompressionStream('gzip'));
     const pages = await new Response(stream).json();

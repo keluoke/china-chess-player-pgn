@@ -71,6 +71,14 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
+      # Fail loudly instead of silently skipping, so a missing/rotated token
+      # can't leave Cloudflare quietly serving a stale site.
+      - name: Check token configured
+        if: ${{ env.CLOUDFLARE_API_TOKEN == '' || vars.CLOUDFLARE_ACCOUNT_ID == '' }}
+        run: |
+          echo "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not set; Cloudflare Pages was NOT deployed." >&2
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -197,7 +205,7 @@ jobs:
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ env.CLOUDFLARE_API_TOKEN }}
-          accountId: 80b22ae648eae984f0c2678f0812cf7d
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy .cloudflare-pages-site --project-name china-chess-player-pgn --branch data-canary
 
       - name: Require working preview routes before switching production
@@ -211,16 +219,8 @@ jobs:
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ env.CLOUDFLARE_API_TOKEN }}
-          accountId: 80b22ae648eae984f0c2678f0812cf7d
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy .cloudflare-pages-site --project-name china-chess-player-pgn --branch main
-
-      # Fail loudly instead of silently skipping, so a missing/rotated token
-      # can't leave Cloudflare quietly serving a stale site.
-      - name: Check token configured
-        if: ${{ env.CLOUDFLARE_API_TOKEN == '' }}
-        run: |
-          echo "CLOUDFLARE_API_TOKEN secret is not set; Cloudflare Pages was NOT deployed." >&2
-          exit 1
 
       - name: Verify public R2 routes against this deployment
         run: python3 .github/actions/prepare-static-site/r2_assets.py verify .cloudflare-pages-site "$RUNNER_TEMP/site-r2"

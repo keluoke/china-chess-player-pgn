@@ -100,3 +100,25 @@ assert.equal((await get()).headers.get("etag"),etag);
 corrupt=true;
 assert.equal((await get()).status,503);
 assert.equal((await get()).headers.get("cache-control"),"no-store");
+
+// Two releases share compressed bytes while retaining byte-exact JSON, ETags and ranges.
+const store = new Map();
+globalThis.caches = {default:{
+  match: async k=>store.get(k.url)?.clone(), put:async(k,v)=>store.set(k.url,v)
+}};
+const template = gzipSync('{"snapshotId":"__CHESSDB_snapshotId__"}');
+let downloads=0;
+globalThis.fetch=async()=>{downloads++;return new Response(template);};
+const read = (snapshotId,headers={})=>{
+  const body=Buffer.from(JSON.stringify({snapshotId}));
+  return siteAsset({
+    request:new Request('https://db.chessdiff.com/'+bucketPath,{headers}),
+    env:{ASSETS:{fetch:async()=>Response.json({snapshotId,
+      tokens:{[bucketPath]:{__CHESSDB_snapshotId__:snapshotId}},
+      assets:{[bucketPath]:[hash(template),hash(body),body.length]}})}},
+    waitUntil:promise=>promise
+  },'/'+bucketPath);
+};
+for(const v of ['one','two','one']) assert.deepEqual(await (await read(v)).json(),{snapshotId:v});
+assert.equal(await (await read('one',{Range:'bytes=0-1'})).text(), '{"');
+assert.equal(downloads,2);

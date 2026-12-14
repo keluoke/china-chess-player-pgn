@@ -47,11 +47,38 @@ def inventory(site):
     return files
 
 
+# Preserve the exact JSON layout (including nested player records) and raw digest.
+# Old release maps without tokens remain readable.
+def template(data, sid):
+    fields = {}
+    for name in ("snapshotId","generatedAt"):
+        pattern = rb'"'+name.encode()+rb'"\s*:\s*"([0-9a-zA-Z:+.\-]+)"'
+        values = set(re.findall(pattern,data))
+        if len(values)!=1:
+            continue
+        value = values.pop()
+        if name=="snapshotId" and value.decode()!=sid:
+            raise ValueError("Unexpected snapshot")
+        token = "__CHESSDB_"+name+"__"
+        if token.encode() in data:
+            raise ValueError("Reserved template token")
+        fields[token] = value.decode()
+        data = re.sub(pattern,lambda m:m[0].replace(b'"'+value+b'"',b'"'+token.encode()+b'"'),data)
+    return data,fields
+
+
+def restore(data,fields):
+    for token,value in fields.items():
+        data = data.replace(token.encode(),value.encode())
+    return data
+
+
 def pack(site, staging):
     if site.resolve() == Path("docs").resolve() or staging.resolve().is_relative_to(site.resolve()):
         raise ValueError("Use a separate deployment and staging directory")
     sid = json.loads((site/"data/snapshot.json").read_bytes())["snapshotId"]
     files = inventory(site)
+    tokens = {}
     maps = [{} for _ in range(SHARDS)]
     staging.mkdir(parents=True, exist_ok=False)
     for path, expected in sorted(files.items()):
@@ -61,14 +88,23 @@ def pack(site, staging):
             raise ValueError("Invalid public file: "+path)
         if path.startswith("data/index/") and json.loads(data)["snapshotId"] != sid:
             raise ValueError("Mixed snapshots: "+path)
-        obj = gzip.compress(data, compresslevel=6, mtime=0)
+        payload = data
+        if path.startswith("data/index/"):
+            payload, tokens[path] = template(data,sid)
+            if restore(payload,tokens[path]) != data:
+                raise ValueError("Template roundtrip failed")
+        obj = gzip.compress(payload, compresslevel=6, mtime=0)
         digest = sha(obj)
         (staging/digest).write_bytes(obj)
         maps[shard(path)][path] = [digest,raw,len(data)]
     (site/MAPS).mkdir()
     for n, records in enumerate(maps):
         (site/MAPS/f"{n}.json").write_text(json.dumps(
-            {"snapshotId":sid,"assets":records}, separators=(",",":")))
+            {"snapshotId":sid,"assets":records,"tokens":{k:tokens[k] for k in records if k in tokens}}, separators=(",",":")))
+    for folder in site.glob("data/seo-*"):
+        if folder.is_dir():
+            hashes = {f.stem:sha(f.read_bytes()) for f in folder.glob("*.bin")}
+            (site/"data"/(folder.name+"-digests.json")).write_text(json.dumps(hashes,separators=(",",":")))
     # Only remove files in the disposable Pages artifact, never the certified source tree.
     for path in files:
         (site/path).unlink()
@@ -110,11 +146,13 @@ def publish(site, staging, report):
     if os.environ["R2_BUCKET"] != BUCKET:
         raise ValueError("Wrong R2 bucket")
     sid = json.loads((site/"data/snapshot.json").read_bytes())["snapshotId"]
+    tokens = {}
     records = {}
     for n in range(SHARDS):
         part = json.loads((site/MAPS/f"{n}.json").read_bytes())
         if part["snapshotId"] != sid or any(shard(p)!=n for p in part["assets"]):
             raise ValueError("Invalid release lookup table")
+        tokens.update(part.get("tokens",{}))
         records.update(part["assets"])
     if set(records) != set(inventory(Path("docs"))):
         raise ValueError("Incomplete release lookup")
@@ -123,7 +161,7 @@ def publish(site, staging, report):
         if not re.fullmatch("[a-f0-9]{64}",digest) or (site/path).exists():
             raise ValueError("Invalid staged object")
         body = (staging/digest).read_bytes()
-        data = gzip.decompress(body)
+        data = restore(gzip.decompress(body),tokens.get(path,{}))
         if (sha(body)!=digest or sha(data)!=raw or len(data)!=length
                 or data!=(Path("docs")/path).read_bytes()):
             raise ValueError("Object changed: "+path)
@@ -143,6 +181,36 @@ def publish(site, staging, report):
     report.write_text(json.dumps(dict(receipt,assets=records)))
 
 
+def verify_preview(site,origin,http):
+    import xml.etree.ElementTree as ET
+    from urllib.parse import urlsplit
+    probes = set()
+    def xml(name):
+        response = http.request("GET", origin+"/"+name, redirect=False,timeout=30)
+        if (response.status!=200 or "application/xml" not in response.headers.get("Content-Type","")
+                or "max-age=300" not in response.headers.get("Cache-Control","")
+                or response.data!=(site/name).read_bytes()):
+            raise ValueError("Sitemap preview mismatch: "+name)
+        return ET.fromstring(response.data).findall(".//{*}loc")
+    for loc in xml("sitemap.xml"):
+        name = urlsplit(loc.text).path.lstrip("/")
+        rows = xml(name)
+        for row in rows:
+            path = urlsplit(row.text).path
+            if re.fullmatch(r"/(?:players/(?:en/)?fide-\d+|events/(?:en/)?(?:ev-[a-f0-9]+|\d+))",path):
+                probes.add(path)
+                break
+    for family in ("players","events"):
+        for lang in ("zh","en"):
+            path = next(p for p in sorted(probes) if p.startswith("/"+family+"/") and ("/en/" in p)==(lang=="en"))
+            response = http.request("GET", origin+path, redirect=False,timeout=30)
+            if (response.status!=200 or ('rel="canonical" href="https://db.chessdiff.com'+path+'"').encode() not in response.data
+                    or b'hreflang="en"' not in response.data or b'hreflang="zh' not in response.data
+                    or b'<h1' not in response.data or "noindex" not in response.headers.get("X-Robots-Tag","")):
+                raise ValueError("HTML preview mismatch: "+path)
+    print("Verified preview sitemaps and bilingual HTML")
+
+
 def verify(site, report):
     import urllib3
     http = urllib3.PoolManager(maxsize=4, retries=3)
@@ -154,6 +222,8 @@ def verify(site, report):
     if origin != "https://db.chessdiff.com" and not re.fullmatch(
             r"https://[a-z0-9-]+\.china-chess-player-pgn\.pages\.dev",origin):
         raise ValueError("Invalid preview origin")
+    if origin != "https://db.chessdiff.com":
+        verify_preview(site,origin,http)
     print("Checking R2 on "+origin)
     def check(path):
         _, raw, length = receipt["assets"][path]

@@ -108,9 +108,19 @@ globalThis.caches = {default:{
   async put(key,value) { cached.set(key.url,value); }
 }};
 const page = '/events/en/42';
+let reads=0;
 const request = (version, query='', method='GET') => onRequest({
   request:new Request(target+page+query,{method}),
-  env:{ASSETS:{fetch:async()=>version ? packed({42:'<link rel="canonical" href="'+target+page+'">'+version}) : new Response('broken')}},
+  env:{ASSETS:{fetch:async url=>{
+    if (!version) return new Response('broken');
+    const body = packed({42:'<link rel="canonical" href="'+target+page+'">'+version});
+    if (url.pathname.endsWith('digests.json')) {
+      const digest = Buffer.from(await crypto.subtle.digest('SHA-256',await body.arrayBuffer())).toString('hex');
+      return Response.json(Array(256).fill(digest));
+    }
+    reads++;
+    return body;
+  }}},
   waitUntil:promise=>promise
 });
 assert.equal((await request('a','?q=1')).headers.get('X-SEO-Cache'),'MISS');
@@ -122,3 +132,4 @@ assert.match(await (await request('b')).text(),/>b$/);
 assert.match(await (await request('a')).text(),/>a$/);
 assert.equal((await request(null)).status,503);
 assert.equal(cached.size,2);
+assert.equal(reads,2);
