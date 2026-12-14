@@ -43,7 +43,22 @@ class SiteObjects(unittest.TestCase):
             digest,raw,size=table["assets"][path]
             compressed=(self.staging/digest).read_bytes()
             self.assertEqual(assets.sha(compressed),digest)
-            self.assertEqual((gzip.decompress(compressed),raw,size),(data,assets.sha(data),len(data)))
+            payload=gzip.decompress(compressed)
+            restored=assets.restore(payload,table["tokens"].get(path,{}))
+            self.assertEqual((restored,raw,size),(data,assets.sha(data),len(data)))
+
+    def test_only_release_fields_reuse_the_object(self):
+        def encode(version,time,title="same"):
+            raw=json.dumps({"snapshotId":version,"player":{"snapshotId":version,
+                            "generatedAt":time,"name":title}},indent=2).encode()
+            payload,fields=assets.template(raw,version)
+            self.assertEqual(assets.restore(payload,fields),raw)
+            return payload
+        old=encode("first","2026-12-13")
+        self.assertEqual(old,encode("second","2026-12-14"))
+        self.assertNotEqual(old,encode("second","2026-12-14","new"))
+        with self.assertRaises(ValueError):
+            encode("second","2026-12-14","__CHESSDB_snapshotId__")
 
     def test_invalid_source_never_removes_files(self):
         for name,value in [(self.detail,{"snapshotId":"stale"}),(self.pgn,b"changed"),
