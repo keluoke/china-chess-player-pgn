@@ -105,7 +105,20 @@ class SeoReleaseTests(unittest.TestCase):
         self.assertNotIn('SportsEvent',page)
         self.assertIn('/players/fide-1234567',page)
 
-    def test_missing_venue_and_broken_alternates_block_publication(self):
+    def test_archive_rejects_event_claims_across_formats(self):
+        for data in [
+            {'@type':'Event', 'location':{'name':'unverified'}},
+            [{'@graph':[{'mainEntity':{'@type':['Thing','https://schema.org/SportsEvent']}}]}],
+            {'itemListElement':[{'item':{'@type':'schema:Event'}}]},
+        ]:
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError,'SEO_UNSUPPORTED_EVENT'):
+                gate.Document().feed(f'<script type="Application/LD+JSON; charset=utf-8">{json.dumps(data)}</script>')
+        for attr in ['itemscope itemtype="https://schema.org/SportsEvent"', 'typeof="Thing schema:Event"']:
+            with self.subTest(attr=attr), self.assertRaisesRegex(ValueError,'SEO_UNSUPPORTED_EVENT'):
+                gate.Document().feed(f'<div {attr}></div>')
+        gate.Document().feed('<script type="application/ld+json">{"@type":"CollectionPage","name":"SportsEvent"}</script>')
+
+    def test_unsupported_event_and_broken_alternates_block_publication(self):
         self.player['title']='GM'
         self.write('data/registry/players.json',[self.player])
         original=builder.english_page
@@ -118,7 +131,7 @@ class SeoReleaseTests(unittest.TestCase):
         def invalid_event(*args,**kwargs):
             return render(*args,**kwargs).replace('"@type":"CollectionPage"','"@type":"SportsEvent"')
         with patch.object(builder,'render_page',invalid_event):
-            with self.assertRaisesRegex(ValueError,'SEO_EVENT_WITHOUT_VENUE'):
+            with self.assertRaisesRegex(ValueError,'SEO_UNSUPPORTED_EVENT'):
                 self.build()
 
     def test_complete_english_directory_and_bilingual_packed_html(self):

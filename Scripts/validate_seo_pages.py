@@ -54,21 +54,45 @@ def safe_file(value):
     if not (SHARD.fullmatch(value) or value in {'sitemap.xml','llms.txt','brilliancies.html','index.html','events.html','master-series.html','leaderboards.html','about.html','methodology.html','developers.html','players.html','names.html'} or re.fullmatch(r'(?:players|names|events|leaderboards|master-series)/[a-zA-Z0-9_/-]+\.html',value)):raise ValueError('SEO_UNEXPECTED_OUTPUT')
     return p
 
+def reject_event_types(types):
+    # Results archives cannot substantiate event listings, even with a venue.
+    for value in types if isinstance(types, list) else [types]:
+        if isinstance(value, str) and re.split(r'[/#:]', value.strip().rstrip('/'))[-1] in ('Event', 'SportsEvent'):
+            raise ValueError('SEO_UNSUPPORTED_EVENT: ' + value)
+
+
+def check_archive_markup(node):
+    if isinstance(node, dict):
+        reject_event_types(node.get('@type'))
+        for child in node.values():
+            check_archive_markup(child)
+    elif isinstance(node, list):
+        for child in node:
+            check_archive_markup(child)
+
+
 class Document(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True);self.canonical=[];self.h1=0;self.robots=[];self.sid=[];self.links=[];self.ld=[];self.in_ld=False;self.script=''
     def handle_starttag(self,tag,attrs):
         a=dict(attrs)
+        for attr in ('itemtype', 'typeof'):
+            if a.get(attr):
+                reject_event_types(a[attr].split())
         if tag=='link' and a.get('rel')=='canonical': self.canonical.append(a.get('href'))
         if tag=='h1':self.h1+=1
         if tag=='meta' and a.get('name')=='robots':self.robots.append(a.get('content',''))
         if tag=='meta' and a.get('name')=='chessdb-snapshot':self.sid.append(a.get('content'))
         if tag=='a':self.links.append(a.get('href',''))
-        if tag=='script' and a.get('type')=='application/ld+json':self.in_ld=True;self.script=''
+        if tag=='script' and (a.get('type') or '').split(';')[0].strip().lower()=='application/ld+json':self.in_ld=True;self.script=''
     def handle_data(self,data):
         if self.in_ld:self.script+=data
     def handle_endtag(self,tag):
-        if tag=='script' and self.in_ld:self.ld.append(json.loads(self.script));self.in_ld=False
+        if tag=='script' and self.in_ld:
+            data=json.loads(self.script)
+            check_archive_markup(data)
+            self.ld.append(data)
+            self.in_ld=False
 
 def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,check_inputs=True):
     docs=root/'docs';seo=seo_root or docs/'data/seo'; manifest=json.loads((seo/'manifest.json').read_text())
@@ -109,9 +133,6 @@ def validate(root=ROOT,seo_root=None,expected_snapshot=None,check_snapshot=True,
         if doc.canonical!=[ORIGIN+p['route']] or doc.h1!=1 or doc.sid!=[sid] or not doc.ld:raise ValueError('SEO_HTML_CONTRACT: '+p['route'])
         if any('noindex' in r or 'nofollow' in r for r in doc.robots):raise ValueError('SEO_PAGE_NOINDEX')
         if any(x in raw.lower() for x in ('chess-results.com','/volumes/','sourcerefs','sourcechinesename','scripts/local/')):raise ValueError('SEO_PRIVATE_CONTENT')
-        if any(node.get('@type') in ('Event', 'SportsEvent') and not node.get('location')
-               for ld in doc.ld for node in ld.get('@graph', [])):
-            raise ValueError('SEO_EVENT_WITHOUT_VENUE')
         route=p['route']
         if route in counterparts:
             zh,en=counterparts[route]
