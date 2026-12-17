@@ -1,5 +1,10 @@
 name: ChessDB maintenance audit
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/maintenance/**'
+      - '.github/workflows/data-maintenance-audit.yml'
   schedule:
     - cron: '30 23 * * *'
   workflow_dispatch:
