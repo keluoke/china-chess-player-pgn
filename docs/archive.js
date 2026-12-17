@@ -1,23 +1,26 @@
+import { part, homeFile } from "./archive/data.js";
+import { hit, candidates } from "./archive/search.js";
+import { profile, playerPath } from "./archive/player.js";
+import { roster } from "./archive/master.js";
 const shell =
-  '\n<header><div class="wrap nav"><a class="brand" href="#home"><span class="logo">♞</span><span>Chess<b>DB</b></span></a><nav class="menu"></nav><div class="header-links"><a href="/leaderboards">排行榜</a><a href="/brilliancies">实战妙手</a></div><button class="tag" onclick="about()">数据说明　ⓘ</button></div></header>\n<main></main><footer class="bar"><nav><a href="/events">赛事与棋谱</a><a href="/leaderboards">排行榜</a><a href="/brilliancies">实战妙手</a><a href="/coverage">收录范围</a><a href="/contribute">数据纠错</a><a href="/?classic=1">经典版</a></nav><span>ChessDB　·　中国国际象棋档案</span><button onclick="about()">数据说明 ↗</button></footer><dialog></dialog>\n<template id="art"><svg class="art" viewBox="0 0 490 340" fill="none" aria-hidden="true">\n<defs><linearGradient id="gold" x1="0" y1="0" x2=".89" y2=".45"><stop stop-color="#fff6db"/><stop offset=".5" stop-color="#eddaa7"/><stop offset="1" stop-color="#bb9153"/></linearGradient><linearGradient id="side"><stop stop-color="#b99153"/><stop offset="1" stop-color="#69522f"/></linearGradient><pattern id="board" width="118" height="82" patternUnits="userSpaceOnUse" patternTransform="matrix(1 .25 -1.1 .36 0 0)"><path fill="#d8e6bf" opacity=".13" d="M0 0h59v41H0zM59 41h59v41H59z"/></pattern></defs>\n<g stroke="#e0d4a9" opacity=".24"><circle cx="277" cy="184" r="151"/><circle cx="277" cy="184" r="167"/><path d="M0 184H490M277 0V340M68 308L442 0M105 0L490 302"/></g><path fill="url(#board)" d="M0 275L490 160V340H0Z"/>\n<ellipse cx="297" cy="295" rx="143" ry="18" fill="#032e26" opacity=".5"/>\n<g transform="translate(20 4)"><path fill="url(#side)" d="M190 235Q269 163 227 137L163 173L133 147L191 77L214 37L255 56Q366 61 344 227L326 255Z"/>\n<path fill="url(#gold)" d="M181 233Q184 206 220 184Q261 159 239 119Q225 141 189 147L167 166Q141 166 132 143L163 99L177 75L204 64L210 33L234 55L254 42L251 62Q342 97 314 234Z"/>\n<path d="M251 62Q348 95 314 234L278 234Q324 133 251 62" fill="#987039"/><path d="M181 233Q194 204 234 187Q271 171 239 119Q255 159 218 181Q184 202 181 233" fill="#fffae1"/>\n<path d="M189 96L212 85L201 100Z M144 142L155 137L150 146Z" fill="#694923"/><path stroke="#ffedc6" stroke-width="3" d="M166 102L136 144M178 77L203 67M266 65Q343 94 327 207"/>\n<path d="M172 230H325L333 248H165Z" fill="url(#gold)"/><path d="M165 248H333L324 258H175Z" fill="url(#side)"/><path d="M175 258H324L349 281H149Z" fill="url(#gold)"/><path d="M149 281H349V292H149Z" fill="url(#side)"/><path stroke="#fff1cb" stroke-width="3" d="M154 279H345M176 232H323"/></g></svg></template>\n';
+  '\n<header><div class="wrap nav"><a class="brand" href="#home"><span class="logo">♞</span><span>Chess<b>DB</b></span></a><nav class="menu"></nav><div class="header-links"><a href="/leaderboards">排行榜</a><a href="/brilliancies">实战妙手</a></div><button class="tag" data-click="about">数据说明　ⓘ</button></div></header>\n<main></main><footer class="bar"><nav><a href="/events">赛事与棋谱</a><a href="/leaderboards">排行榜</a><a href="/brilliancies">实战妙手</a><a href="/coverage">收录范围</a><a href="/contribute">数据纠错</a><a href="/?classic=1">经典版</a></nav><span>ChessDB　·　中国国际象棋档案</span><button data-click="about">数据说明 ↗</button></footer><dialog></dialog>\n<template id="art"><svg class="art" viewBox="0 0 490 340" fill="none" aria-hidden="true">\n<defs><linearGradient id="gold" x1="0" y1="0" x2=".89" y2=".45"><stop stop-color="#fff6db"/><stop offset=".5" stop-color="#eddaa7"/><stop offset="1" stop-color="#bb9153"/></linearGradient><linearGradient id="side"><stop stop-color="#b99153"/><stop offset="1" stop-color="#69522f"/></linearGradient><pattern id="board" width="118" height="82" patternUnits="userSpaceOnUse" patternTransform="matrix(1 .25 -1.1 .36 0 0)"><path fill="#d8e6bf" opacity=".13" d="M0 0h59v41H0zM59 41h59v41H59z"/></pattern></defs>\n<g stroke="#e0d4a9" opacity=".24"><circle cx="277" cy="184" r="151"/><circle cx="277" cy="184" r="167"/><path d="M0 184H490M277 0V340M68 308L442 0M105 0L490 302"/></g><path fill="url(#board)" d="M0 275L490 160V340H0Z"/>\n<ellipse cx="297" cy="295" rx="143" ry="18" fill="#032e26" opacity=".5"/>\n<g transform="translate(20 4)"><path fill="url(#side)" d="M190 235Q269 163 227 137L163 173L133 147L191 77L214 37L255 56Q366 61 344 227L326 255Z"/>\n<path fill="url(#gold)" d="M181 233Q184 206 220 184Q261 159 239 119Q225 141 189 147L167 166Q141 166 132 143L163 99L177 75L204 64L210 33L234 55L254 42L251 62Q342 97 314 234Z"/>\n<path d="M251 62Q348 95 314 234L278 234Q324 133 251 62" fill="#987039"/><path d="M181 233Q194 204 234 187Q271 171 239 119Q255 159 218 181Q184 202 181 233" fill="#fffae1"/>\n<path d="M189 96L212 85L201 100Z M144 142L155 137L150 146Z" fill="#694923"/><path stroke="#ffedc6" stroke-width="3" d="M166 102L136 144M178 77L203 67M266 65Q343 94 327 207"/>\n<path d="M172 230H325L333 248H165Z" fill="url(#gold)"/><path d="M165 248H333L324 258H175Z" fill="url(#side)"/><path d="M175 258H324L349 281H149Z" fill="url(#gold)"/><path d="M149 281H349V292H149Z" fill="url(#side)"/><path stroke="#fff1cb" stroke-width="3" d="M154 279H345M176 232H323"/></g></svg></template>\n';
 // All roster keys are stable FIDE IDs or isolated tournament/slot keys.
 // Source display strings are encoded before insertion into HTML.
 const style = document.createElement("link");
 style.rel = "stylesheet";
-style.href = "/archive.css?v=3a1";
+style.href = "/archive.css?v=3cp1";
 const styled = new Promise((resolve, reject) => {
   style.onload = resolve;
   style.onerror = reject;
 });
 document.head.append(style);
-const $ = (s) => document.querySelector(s);
+const $ = (s) => document.getElementById("archive")?.querySelector(s);
 let main,
   years,
   G,
-  profileList = [],
-  directory,
+  lookupToken = 0,
+  resultCount = 0,
   homeData,
-  dataTask,
   routeToken = 0;
 const profiles = Object.create(null),
   stations = [],
@@ -25,11 +28,6 @@ const profiles = Object.create(null),
   otherById = new Map(),
   same = new Map();
 const tone = (i) => String(i).charCodeAt(String(i).length - 1) % 4;
-const dataFile = async (url) => {
-  const response = await fetch(url, { cache: "no-cache" });
-  if (!response.ok) throw Error("HTTP " + response.status);
-  return response.json();
-};
 function register(rows) {
   for (const [i, [raw, alias, history, fed, title]] of Object.entries(rows)) {
     const h = {
@@ -73,11 +71,6 @@ function stationsFrom(rows) {
     }
     s.list.push(g);
     g.parent = s;
-    if (Array.isArray(g.p))
-      g.p.forEach((p) => {
-        g.map[p[0]] = p;
-        profiles[p[3]].rows.push({ g, p });
-      });
   });
   stations.forEach((s) => {
     s.list.sort(
@@ -90,71 +83,33 @@ function stationsFrom(rows) {
   });
   years = [...new Set(G.map((g) => g.y))];
 }
-async function full() {
-  if (directory) return;
-  if (!dataTask)
-    dataTask = dataFile("/archive-data/directory.json")
-      .then((d) => {
-        if (d.snapshot !== homeData.snapshot) throw Error("Snapshot changed");
-        register(d.players);
-        stationsFrom(d.groups);
-        profileList = Object.values(profiles).sort(
-          (a, b) =>
-            Number(!!b.id) - Number(!!a.id) ||
-            b.rows.length - a.rows.length ||
-            (b.elo || 0) - (a.elo || 0),
-        );
-        for (let h of profileList) same.set(h.raw, (same.get(h.raw) || 0) + 1);
-        for (let [id, title, date, label] of d.events) {
-          const e = {
-            id,
-            title: esc(title),
-            d: esc(date || ""),
-            y: String(date || "").slice(0, 4),
-            key: [title, label, date].join(" "),
-          };
-          otherById.set(String(id), e);
-        }
-        directory = d;
-      })
-      .catch((e) => {
-        dataTask = null;
-        throw e;
-      });
-  return dataTask;
+const loadRounds = (g) => roster(g, profiles, register, esc);
+function eventRow([id, title, date, label]) {
+  return {
+    id,
+    title: esc(title),
+    d: esc(date || ""),
+    y: String(date || "").slice(0, 4),
+    key: [title, label, date].join(" "),
+  };
 }
-async function loadRounds(g) {
-  if (g.r) return;
-  if (!g.request)
-    g.request = dataFile(
-      "/data/index/event-details/tnr" + g.t + ".json?v=" + homeData.snapshot,
-    )
-      .then((d) => {
-        if (
-          d.snapshotId !== homeData.snapshot ||
-          String(d.tournamentID) !== g.t ||
-          d.rounds.length !== g.rounds
-        )
-          throw Error("Snapshot changed");
-        g.r = d.rounds.map((r) =>
-          r.pairings.map((p) => [
-            Number(p.white?.playerNo || 0),
-            Number(p.black?.playerNo || 0),
-            esc(p.result),
-            esc(p.board || "—"),
-          ]),
-        );
-      })
-      .finally(() => {
-        g.request = null;
-      });
-  return g.request;
+async function openProfile(id) {
+  const record = await profile(id);
+  if (!record) return;
+  const [fields, count, rows, games, events] = record;
+  register({ [id]: fields });
+  const h = profiles[id];
+  same.set(h.raw, count);
+  h.rows = rows.map(([t, p]) => ({ g: by[t], p }));
+  h.games = games;
+  for (const e of events) otherById.set(String(e[0]), eventRow(e));
+  return h;
 }
 function failure() {
-  return '<div class="empty">数据暂时无法读取或已更新，请刷新重试。 <button class="btn" onclick="location.reload()">刷新</button> <a class="link" href="/?classic=1">经典版</a></div>';
+  return '<div class="empty">数据暂时无法读取或已更新，请刷新重试。 <button class="btn" data-click="refresh">刷新</button> <a class="link" href="/?classic=1">经典版</a></div>';
 }
 function more(h) {
-  return h.id ? "/?fideID=" + h.i : "/?player=" + h.i;
+  return h.id ? "/?view=interactive&fideID=" + h.i : "/?player=" + h.i;
 }
 function playerRow(h, compact = false) {
   let i = h.i,
@@ -166,16 +121,16 @@ function playerRow(h, compact = false) {
     : g
       ? label(g) + " · " + g.g
       : "国内参赛记录";
-  const href = !h.id && !g ? more(h) : "#player/" + i;
+  const href = !h.id && !g ? more(h) : playerPath(i);
   return (
     '<a class="row" href="' +
     href +
     '">' +
-    av(i) +
+    av(h) +
     '<div class="grow"><strong>' +
     h.name +
     " " +
-    (!compact && same.get(h.raw) > 1
+    (!compact && (h.names || same.get(h.raw)) > 1
       ? '<span class="tag amber">同名</span>'
       : "") +
     "</strong><small>" +
@@ -223,21 +178,10 @@ const num = (n) => Number(n).toLocaleString("en-US"),
       .replaceAll('"', "&quot;"),
   join = (ar, f) => ar.map(f).join(""),
   arrow = '<span class="arr">›</span>',
-  clean = (s) => s.toLowerCase().replace(/[\s·年]/g, ""),
-  hit = (s, q) =>
-    q
-      .toLowerCase()
-      .trim()
-      .split(/\s+/)
-      .every((w) => clean(s).includes(clean(w))),
   icon =
     '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>';
-const av = (i) =>
-    '<span class="avatar c' +
-    tone(i) +
-    '">' +
-    esc(profiles[i].raw[0]) +
-    "</span>",
+const av = (h) =>
+    '<span class="avatar c' + tone(h.i) + '">' + esc(h.raw[0]) + "</span>",
   stats = (ar) =>
     '<div class="stats">' +
     join(
@@ -271,7 +215,7 @@ const av = (i) =>
   empty = (t = "没有符合条件的记录") => '<div class="empty">' + t + "</div>",
   note = (t) => '<div class="note">' + t + "</div>",
   sel = (ar, v, fn) =>
-    '<select aria-label="筛选" onchange="' +
+    '<select aria-label="筛选" data-change="' +
     fn +
     '">' +
     join(
@@ -318,7 +262,7 @@ function remember(q) {
 }
 function search(value = "", hero = false) {
   return (
-    '<form class="search" onsubmit="goSearch(event)">' +
+    '<form class="search" data-submit="search">' +
     icon +
     '<input type="search" aria-label="搜索棋手或赛事" name="q" maxlength="60" autocomplete="off" value="' +
     esc(value) +
@@ -398,13 +342,9 @@ function find(m, q) {
     "<h1>查找棋手与赛事</h1>" +
     search(q) +
     '<div id="rec"></div><div id="modes"></div><div class="filters">' +
-    sel(["全部年份", ...years], yr, "yr=this.value;lookup()") +
-    sel(
-      ["全部分站", ...new Set(stations.map((s) => s.s))],
-      site,
-      "site=this.value;lookup()",
-    ) +
-    '<button class="link" onclick="find(mode,\'\')">清空</button></div><div id="results" class="stack"></div></div>';
+    sel(["全部年份", ...years], yr, "year") +
+    sel(["全部分站", ...new Set(stations.map((s) => s.s))], site, "site") +
+    '<button class="link" data-click="reset">清空</button></div><div id="results" class="stack"></div></div>';
   let input = $("main input");
   input.oninput = () => {
     Q = input.value;
@@ -425,61 +365,95 @@ function find(m, q) {
           esc(x) +
           "</a>",
       ) +
-      '<button class="mut" onclick="try{localStorage.removeItem(\'chessdbRecent\')}catch{};this.parentNode.remove()">清除</button></div>';
+      '<button class="mut" data-click="clear">清除</button></div>';
   lookup();
 }
-function lookup() {
+async function lookup(requested = 20) {
+  const token = ++lookupToken,
+    q = Q,
+    screen = routeToken;
   limit = 20;
-  let suitable = (g) =>
-    (yr == "全部年份" || g.y == yr) && (site == "全部分站" || g.s == site);
-  people = profileList.filter(
-    (h) =>
-      hit(h.key, Q) &&
-      ((yr == "全部年份" && site == "全部分站") ||
-        h.rows.some((r) => suitable(r.g)) ||
-        (site == "全部分站" &&
-          directory.history[h.i]?.some((r) => String(r[1]).startsWith(yr)))),
-  );
-  if (Q.trim()) {
-    const exact = (h) => h.i === Q.trim() || h.raw === Q.trim();
-    people.sort((a, b) => Number(exact(b)) - Number(exact(a)));
-  }
-  events = stations.filter((s) => suitable(s) && hit(s.key, Q));
-  if (site == "全部分站")
-    events.push(
-      ...[...otherById.values()].filter((e) => suitable(e) && hit(e.key, Q)),
+  const result = $("#results");
+  result.setAttribute("aria-busy", "true");
+  try {
+    const [{ rows: matches, count }, catalog] = await Promise.all([
+      candidates(
+        q,
+        requested === 20 && yr === "全部年份" && site === "全部分站",
+      ),
+      part("events"),
+    ]);
+    if (token !== lookupToken || screen !== routeToken || Q !== q) return;
+    limit = requested;
+    const profileList = matches.map(
+      ([i, raw, elo, fed, names, ids, played]) => ({
+        i,
+        raw,
+        name: esc(raw),
+        elo,
+        fed: esc(fed || ""),
+        names,
+        id: /^\d+$/.test(i),
+        rows: ids.map((id) => ({ g: by[id] })),
+        played,
+      }),
     );
-  $("#modes").innerHTML =
-    '<div class="tabs">' +
-    join(
-      [
-        ["all", "全部"],
-        ["players", "棋手 " + num(people.length)],
-        ["events", "赛事 " + events.length],
-      ],
-      ([m, l]) =>
-        '<button class="' +
-        (m == mode ? "on" : "") +
-        '" onclick="mode=\'' +
-        m +
-        "';lookup()\">" +
-        l +
-        "</button>",
-    ) +
-    "</div>";
-  history.replaceState(
-    null,
-    "",
-    "#find/" +
-      mode +
-      "/" +
-      encodeURIComponent(Q) +
-      "/" +
-      encodeURIComponent(yr) +
-      "/" +
-      encodeURIComponent(site),
-  );
-  listResults();
+    let suitable = (g) =>
+      (yr == "全部年份" || g.y == yr) && (site == "全部分站" || g.s == site);
+    people = profileList.filter(
+      (h) =>
+        (yr == "全部年份" && site == "全部分站") ||
+        h.rows.some((r) => suitable(r.g)) ||
+        (site == "全部分站" && h.played.includes(String(yr))),
+    );
+    resultCount = count ?? people.length;
+    if (Q.trim()) {
+      const exact = (h) => h.i === Q.trim() || h.raw === Q.trim();
+      people.sort((a, b) => Number(exact(b)) - Number(exact(a)));
+    }
+    events = stations.filter((s) => suitable(s) && hit(s.key, Q));
+    if (site == "全部分站")
+      events.push(
+        ...catalog.map(eventRow).filter((e) => suitable(e) && hit(e.key, Q)),
+      );
+    $("#modes").innerHTML =
+      '<div class="tabs">' +
+      join(
+        [
+          ["all", "全部"],
+          ["players", "棋手 " + num(resultCount)],
+          ["events", "赛事 " + events.length],
+        ],
+        ([m, l]) =>
+          '<button class="' +
+          (m == mode ? "on" : "") +
+          '" data-click="mode:' +
+          m +
+          '">' +
+          l +
+          "</button>",
+      ) +
+      "</div>";
+    history.replaceState(
+      null,
+      "",
+      "#find/" +
+        mode +
+        "/" +
+        encodeURIComponent(Q) +
+        "/" +
+        encodeURIComponent(yr) +
+        "/" +
+        encodeURIComponent(site),
+    );
+    listResults();
+  } catch (e) {
+    if (token === lookupToken && screen === routeToken)
+      result.innerHTML = failure();
+    console.error(e);
+  } finally {
+    if (token === lookupToken) result.removeAttribute("aria-busy");
+  }
 }
 function listResults() {
   let html = "";
@@ -493,18 +467,16 @@ function listResults() {
       '<section class="panel"><div class="bar"><h2>' +
       (pp ? "棋手" : "赛事") +
       " · " +
-      num(arr.length) +
+      num(pp ? resultCount : arr.length) +
       "</h2><small>" +
       (pp ? "含独立参赛记录" : "含其他赛事档案") +
       "</small></div>" +
       join(arr.slice(0, ln), (v) =>
         pp ? playerRow(v) : v.list ? stationRow(v) : externalEvent(v),
       ) +
-      (arr.length > ln
-        ? '<button class="row link" onclick="mode=\'' +
-          (ln === 4 ? k : mode) +
-          "';" +
-          (ln == 4 ? "lookup()" : "limit+=30;listResults()") +
+      ((pp ? resultCount : arr.length) > ln
+        ? '<button class="row link" data-click="' +
+          (ln === 4 ? "mode:" + k : "more") +
           '">查看更多 ↓</button>'
         : "") +
       "</section>";
@@ -537,11 +509,7 @@ function master(y) {
       y,
     ) +
     '<div class="bar"><h2>分站与总决赛</h2>' +
-    sel(
-      ["按日期", "按参赛人次", "按组别数量"],
-      "按日期",
-      "cards(" + y + ",this.selectedIndex)",
-    ) +
+    sel(["按日期", "按参赛人次", "按组别数量"], "按日期", "order:" + y + "") +
     '</div><div id="cards" class="grid"></div><a class="link" href="/master-series?classic=1">查看棋谱覆盖报告 ↗</a></div>';
   cards(y, 0);
 }
@@ -577,7 +545,7 @@ function station(s) {
     s.y +
     " 棋协大师赛 · " +
     s.s +
-    '</h1><button class="btn" onclick="share()">分享 ↗</button></div><p class="mut">' +
+    '</h1><button class="btn" data-click="share">分享 ↗</button></div><p class="mut">' +
     s.d +
     "　·　已完赛</p>" +
     stats([
@@ -659,10 +627,7 @@ function distribution(g) {
         " · " +
         a.g +
         "</strong><small>" +
-        a.p
-          .filter((p) => p[1] && p[1] <= 3)
-          .map((p) => profiles[p[3]].name + " " + p[2])
-          .join("　") +
+        a.top.map(([name, points]) => esc(name) + " " + points).join("　") +
         "</small></div>" +
         arrow +
         "</a>",
@@ -757,7 +722,7 @@ function group(g, t, r, n) {
     s.s +
     " · " +
     g.g +
-    '</h1><button class="btn" onclick="share()">分享 ↗</button></div>' +
+    '</h1><button class="btn" data-click="share">分享 ↗</button></div>' +
     tabs(
       s.list.map((x) => [x.t, x.g, gid(x)]),
       g.t,
@@ -776,12 +741,12 @@ function group(g, t, r, n) {
       ? sel(
           g.r.map((_, i) => "第 " + (i + 1) + " 轮"),
           "第 " + round + " 轮",
-          "location.hash=gid(active)+'/pairs/'+(this.selectedIndex+1)",
+          "round",
         )
       : "") +
     '<label class="search">' +
     icon +
-    '<input aria-label="组内搜索" type="search" placeholder="本组姓名、拼音或序号" oninput="query=this.value;page=0;draw()"></label></div></div><div id="table"></div></div><div class="mut"><a class="link" href="/?event=' +
+    '<input aria-label="组内搜索" type="search" placeholder="本组姓名、拼音或序号" data-input="query"></label></div></div><div id="table"></div></div><div class="mut"><a class="link" href="/?event=' +
     g.t +
     '">赛事详情与棋谱 ↗</a>　积分按原榜展示。胜和负只统计正常完赛的对局，轮空及弃权另列。</div>' +
     distribution(g) +
@@ -827,9 +792,9 @@ function draw(n = 0) {
         pl(g, x[0]) +
         "</td><td>" +
         (ro ? profiles[x[3]].id || "—" : x[2]) +
-        '</td><td><button class="link" onclick="expand(this,' +
+        '</td><td><button class="link" data-click="expand:' +
         x[0] +
-        ')">逐轮 ＋</button></td></tr>',
+        '">逐轮 ＋</button></td></tr>',
   );
   $("#table").innerHTML = arr.length
     ? table(
@@ -842,7 +807,7 @@ function draw(n = 0) {
       ) +
       '<div class="bar foot"><button class="btn" ' +
       (!page ? "disabled" : "") +
-      ' onclick="page--;draw();backTable()">上一页</button><small>' +
+      ' data-click="prev">上一页</button><small>' +
       (page + 1) +
       " / " +
       Math.ceil(arr.length / 20) +
@@ -850,7 +815,7 @@ function draw(n = 0) {
       arr.length +
       ' 条</small><button class="btn" ' +
       ((page + 1) * 20 >= arr.length ? "disabled" : "") +
-      ' onclick="page++;draw();backTable()">下一页</button></div>'
+      ' data-click="next">下一页</button></div>'
     : empty();
 }
 function backTable() {
@@ -871,8 +836,7 @@ function expand(el, n) {
 }
 function modal(html) {
   $("dialog").innerHTML =
-    html +
-    '<button class="solid btn" onclick="this.closest(\'dialog\').close()">关闭</button>';
+    html + '<button class="solid btn" data-click="close">关闭</button>';
   $("dialog").showModal();
 }
 function player(h, from) {
@@ -882,7 +846,7 @@ function player(h, from) {
   let rows = h.rows,
     tt = sum(rows, (x) => x.g.rounds),
     pts = sum(rows, (x) => x.p[2]);
-  const history = directory.history[h.i] || [];
+  const history = h.games || [];
   main.innerHTML =
     '<div class="stack">' +
     crumb(
@@ -903,7 +867,7 @@ function player(h, from) {
       : "仅此场参赛记录") +
     '</small></div></div><div class="filters">' +
     (h.id ? '<a class="btn" href="' + more(h) + '">棋谱与资料</a>' : "") +
-    '<button class="btn" onclick="share()">分享档案 ↗</button></div></div>' +
+    '<button class="btn" data-click="share">分享档案 ↗</button></div></div>' +
     (rows.length
       ? stats([
           [rows.length, "大师赛场次"],
@@ -916,7 +880,7 @@ function player(h, from) {
     (h.id
       ? ""
       : note("本场未核实跨赛事身份，仅展示该场成绩，不合并同名记录。")) +
-    (same.get(h.raw) > 1
+    ((h.names || same.get(h.raw)) > 1
       ? '<a class="bar note" href="#find/players/' +
         encodeURIComponent(h.raw) +
         '">存在同名记录，查看并区分 ' +
@@ -930,12 +894,12 @@ function player(h, from) {
         sel(
           ["全部年份", ...new Set(rows.map((x) => x.g.y))],
           yr,
-          "yr=this.value;timeline()",
+          "timelineYear",
         ) +
         sel(
           ["全部分站", ...new Set(rows.map((x) => x.g.s))],
           site,
-          "site=this.value;timeline()",
+          "timelineSite",
         ) +
         '</div><div id="timeline"></div></div>'
       : "") +
@@ -958,7 +922,7 @@ function player(h, from) {
             ),
           ],
           "全部年份",
-          "otherHistory(this.value)",
+          "history",
         ) +
         '</div><div id="other"></div></div>'
       : "") +
@@ -971,7 +935,7 @@ function player(h, from) {
   if (history.length) otherHistory();
 }
 function otherHistory(y = "全部年份") {
-  const data = directory.history[active.i].filter(
+  const data = active.games.filter(
     (r) => y == "全部年份" || String(r[1]).startsWith(y),
   );
   $("#other").innerHTML = join(
@@ -1012,7 +976,7 @@ function timeline() {
         " 分</strong><small>" +
         rank(p) +
         " · " +
-        g.p.length +
+        (g.p.length || g.p) +
         ' 人</small></div><span class="link"><span class="shut">展开</span><span class="opened">收起</span></span></summary><div class="detail">正在加载逐轮成绩…</div></details>',
     ) || empty();
   document.querySelectorAll("#timeline details").forEach(
@@ -1054,9 +1018,9 @@ function chart(k) {
       (t, j) =>
         '<button class="' +
         (k == j ? "on" : "") +
-        '" onclick="chart(' +
+        '" data-click="chart:' +
         j +
-        ')">' +
+        '">' +
         t +
         " " +
         (latest[j + 1] || "—") +
@@ -1098,16 +1062,21 @@ function chart(k) {
             : "暂无该时限等级分",
         ));
 }
+function shareURL() {
+  return location.pathname.startsWith("/players/fide-")
+    ? location.origin + location.pathname
+    : location.href;
+}
 function share() {
   modal(
     '<h2>分享当前页面</h2><p>复制链接，直接打开这份记录。</p><input style="width:100%;padding:12px;background:#eef5ef" readonly value="' +
-      esc(location.href) +
-      '" onclick="this.select()"><p><button class="btn" onclick="copyURL(this)">复制链接</button></p>',
+      esc(shareURL()) +
+      '" data-click="select"><p><button class="btn" data-click="copy">复制链接</button></p>',
   );
 }
 async function copyURL(b) {
   try {
-    await navigator.clipboard.writeText(location.href);
+    await navigator.clipboard.writeText(shareURL());
     b.textContent = "已复制";
   } catch {
     $("dialog input").select();
@@ -1135,7 +1104,34 @@ async function route() {
         return "";
       }
     });
-  if (!k && location.pathname.includes("master-series")) k = "master";
+  if (!k || k === "from" || k === "view") {
+    const path = location.pathname;
+    const playerID = path.match(/^\/players\/fide-(\d+)$/)?.[1];
+    const eventID = path.match(/^\/events\/(\d+)$/)?.[1];
+    if (playerID) [k, a, b] = ["player", playerID, a];
+    else if (eventID) [k, a, b, c, d] = ["group", eventID, a, b, c];
+    else if (path.includes("master-series")) k = "master";
+  }
+  let path = "/" + location.hash;
+  if (k === "player" && /^\d+$/.test(a)) path = playerPath(a, by[b]?.t);
+  if (k === "group" && by[a])
+    path =
+      "/events/" +
+      a +
+      (["pairs", "roster"].includes(b)
+        ? "#view/" +
+          b +
+          [c, d]
+            .filter((v) => /^\d+$/.test(v))
+            .map((v) => "/" + v)
+            .join("")
+        : "");
+  if (k === "master")
+    path = "/master-series" + (a ? "#master/" + Number(a) : "");
+  if (k === "home") path = "/";
+  if (location.pathname + location.hash !== path)
+    history.replaceState(null, "", path);
+
   if (k === "find" && !["events", "all", "players"].includes(a)) a = "all";
   $("nav").innerHTML = join(
     [
@@ -1163,16 +1159,10 @@ async function route() {
   );
   window.scrollTo(0, 0);
   try {
-    if (["find", "group", "player"].includes(k) && !directory) {
-      main.innerHTML =
-        '<div class="loader" role="status">正在载入棋手和比赛记录…</div>';
-      await full();
-      if (token !== routeToken) return;
-    }
     if (k == "find") {
       find(a, b || "");
       if (c) {
-        let filters = document.querySelectorAll("main select");
+        let filters = main.querySelectorAll("select");
         if (years.includes(Number(c))) yr = c;
         if (stations.some((s) => s.s == d)) site = d;
         filters[0].value = yr;
@@ -1196,10 +1186,18 @@ async function route() {
         Number.isInteger(+c) && +c > 0 && +c <= g.r.length ? +c : 1,
         d,
       );
-    } else if (k == "player" && profiles[a]) player(profiles[a], by[b]);
-    else if (["station", "player", "group"].includes(k))
+    } else if (k == "player") {
+      main.innerHTML = '<div class="loader">正在加载棋手档案…</div>';
+      const h = await openProfile(a);
+      if (token !== routeToken) return;
+      if (h) player(h, by[b]);
+      else main.innerHTML = empty("未找到该记录，请重新搜索。");
+    } else if (["station", "player", "group"].includes(k))
       main.innerHTML = empty("未找到该记录，请重新搜索。");
     else home();
+    document
+      .querySelector('link[rel="canonical"]')
+      ?.setAttribute("href", location.origin + location.pathname);
     document.title =
       ($("main h1")?.textContent || "中国国际象棋档案") + " · ChessDB";
     window.scrollTo(0, 0);
@@ -1209,24 +1207,124 @@ async function route() {
   }
 }
 async function start() {
-  await styled;
+  [, homeData] = await Promise.all([styled, homeFile()]);
+  const original =
+    document.getElementById("source-content") ||
+    document.getElementById("pageContent");
+  const mount = document.createElement("div");
+  mount.id = "archive";
+  mount.innerHTML = shell;
+  const actions = {
+    about,
+    refresh: () => location.reload(),
+    reset: () => find(mode, ""),
+    clear: (el) => {
+      try {
+        localStorage.removeItem("chessdbRecent");
+      } catch {}
+      el.parentNode.remove();
+    },
+    share,
+    prev: () => {
+      page--;
+      draw();
+      backTable();
+    },
+    next: () => {
+      page++;
+      draw();
+      backTable();
+    },
+    close: (el) => el.closest("dialog").close(),
+    select: (el) => el.select(),
+    copy: copyURL,
+    mode: (el, v) => {
+      mode = v;
+      lookup();
+    },
+    more: () => {
+      if (resultCount > people.length && mode !== "events")
+        return lookup(limit + 30);
+      limit += 30;
+      listResults();
+    },
+    expand: (el, n) => expand(el, +n),
+    chart: (el, j) => chart(+j),
+    query: (el) => {
+      query = el.value;
+      page = 0;
+      draw();
+    },
+    year: (el) => {
+      yr = el.value;
+      lookup();
+    },
+    site: (el) => {
+      site = el.value;
+      lookup();
+    },
+    timelineYear: (el) => {
+      yr = el.value;
+      timeline();
+    },
+    timelineSite: (el) => {
+      site = el.value;
+      timeline();
+    },
+    history: (el) => otherHistory(el.value),
+    order: (el, y) => cards(+y, el.selectedIndex),
+    round: (el) =>
+      (location.hash = gid(active) + "/pairs/" + (el.selectedIndex + 1)),
+    search: (_, v, e) => goSearch(e),
+  };
+  for (const event of ["submit", "click", "input", "change"])
+    mount.addEventListener(event, (e) => {
+      if (
+        event === "click" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.button === 0
+      ) {
+        const link = e.target.closest('a[href^="/players/fide-"]');
+        if (link) {
+          e.preventDefault();
+          history.pushState(null, "", link.href);
+          navigate();
+          return;
+        }
+      }
+      const el = e.target.closest("[data-" + event + "]");
+      if (!el) return;
+      const [name, arg] = el.dataset[event].split(":");
+      if (Object.hasOwn(actions, name)) actions[name](el, arg, e);
+    });
+  for (const icon of document.querySelectorAll("link[rel=icon]"))
+    icon.href = icon.href;
+  document.body.prepend(mount);
+  if (original) original.hidden = true;
   document.querySelectorAll("link[rel=stylesheet]").forEach((link) => {
-    if (link !== style) link.remove();
+    if (link !== style) link.disabled = true;
   });
-  document.body.className = "";
-  document.documentElement.classList.remove("archive-loading");
-  document.body.innerHTML = shell;
-  main = $("main");
-  main.innerHTML =
-    '<div class="loader" role="status">正在加载中国国际象棋档案…</div>';
-  homeData = await dataFile("/archive-data/home.json");
+  document.body.className = "archive-ready";
+  main = mount.querySelector("main");
   register(homeData.featured);
   stationsFrom(homeData.groups);
-  onhashchange = route;
-  await route();
+  let previous = "";
+  const navigate = () => {
+    if (previous !== location.href) {
+      route();
+      previous = location.href;
+    }
+  };
+  addEventListener("popstate", navigate);
+  addEventListener("hashchange", navigate);
+
+  navigate();
 }
 start().catch((e) => {
   console.error(e);
   if (main) main.innerHTML = failure();
-  else location.replace("?classic=1");
+  else style.remove();
 });

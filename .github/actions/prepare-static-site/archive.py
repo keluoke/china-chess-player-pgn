@@ -54,6 +54,7 @@ def build(out):
             for item in row["sightings"]:
                 tid = item["eventID"].split("tnr")[-1]
                 domestic.setdefault((tid,str(item["playerNo"])), []).append(row)
+    pairings = {}
     groups = []
     seen = set()
     for g in report["groups"]:
@@ -61,6 +62,12 @@ def build(out):
         detail = read(f"index/event-details/tnr{tid}.json")
         if detail["snapshotId"] != snapshot or str(detail["tournamentID"]) != tid:
             raise ValueError("Event belongs to another release")
+        pairings[tid] = [[[integer((p.get("white") or {}).get("playerNo")),
+                           integer((p.get("black") or {}).get("playerNo")),
+                           p["result"],p.get("board") or "—"] for p in r["pairings"]]
+                         for r in detail["rounds"]]
+        if len(pairings[tid]) != g["rounds"]:
+            raise ValueError("Invalid round count")
         rows = []
         for p in detail["standings"]:
             number = str(p["playerNo"])
@@ -109,33 +116,89 @@ def build(out):
                 groups=[dict(g,p=len(g["p"])) for g in groups])
     folder = out / "archive-data"
     folder.mkdir(exist_ok=True)
-    def save(name,payload):
-        path = folder / name
-        path.write_text(json.dumps(payload,ensure_ascii=False,separators=(",",":")))
-        print(name,path.stat().st_size)
-    save("home.json", home)
-    save("directory.json", dict(snapshot=snapshot,players=players,groups=groups,events=events,history=history))
-    for page, module in (("index","app"), ("master-series","master-series")):
-        path = out / (page+".html")
-        html = path.read_text()
-        # Keep existing detail, PGN, search and report URLs intact.
-        tag = re.search(r'<script type="module" src="((?:\./)?'+module+r'\.js[^"]*)"></script>',html)
-        if not tag:
-            raise ValueError("Missing legacy entrypoint")
-        guard = """<style>.archive-loading body{visibility:hidden}</style><script>
-        if ([...new URLSearchParams(location.search).keys()].some(k=>!/^utm_|^(gclid|fbclid)$/.test(k)) || (location.hash && !/^#(?:home|master|find|station|group|player)(?:[/]|$)/.test(location.hash))) {
+    publish(folder, home, groups, players, events, history, pairings)
 
-        } else {
-          document.documentElement.classList.add('archive-loading');
-        }</script>"""
-        loader = """<script>
-        const entry=document.createElement('script');
-        if(document.documentElement.classList.contains('archive-loading')){
-          entry.src='./archive.js?v=3a1';
-          entry.onerror=()=>location.replace('?classic=1');
-        }else{entry.type='module';entry.src='%s'}
-        document.body.append(entry);</script>""" % tag.group(1)
-        path.write_text(html.replace("</head>",guard+"</head>").replace(tag.group(0),loader))
+
+def slot(text, size):
+    value = 0
+    for c in text:
+        value = (value * 31 + ord(c)) % size
+    return value
+
+
+def search_slots(key):
+    # A query can start anywhere in any alias. Index all possible anchors.
+    key = re.sub(r"[\s·年]", "", key.lower())
+    return {slot(key[i:i+n], 2048) for i in range(len(key))
+            for n in range(1, min(3, len(key)-i)+1)
+            if (n == 1 and not key[i].isascii()) or
+            (key[i:i+n].isascii() and (n == 3 or (n == 2 and not key[i:i+n].isdigit())))}
+
+
+def publish(folder, home, groups, players, events, history, pairings):
+    from collections import Counter, defaultdict
+    import hashlib
+    refs = {}
+    def save(name, data):
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        digest = hashlib.sha256(raw).hexdigest()[:32]
+        (folder / "v" / (digest + ".json")).write_bytes(raw)
+        refs[name] = [digest,len(raw)]
+    (folder / "v").mkdir(exist_ok=True)
+    counts = Counter(v[0] for v in players.values())
+    rows = defaultdict(list)
+    for g, meta in zip(groups, home["groups"]):
+        meta["top"] = [[players[p[3]][0],p[2]] for p in g["p"] if 0 < p[1] <= 3]
+        for p in g["p"]:
+            rows[p[3]].append([g["t"],p])
+        save("g"+g["t"], [pairings[g["t"]], [[p, *players[p[3]][:2]] for p in g["p"]]])
+    details = defaultdict(dict)
+    search = defaultdict(list)
+    previews = {}
+    def preview(term, item):
+        top = previews.setdefault(term, [0, []])
+        top[0] += 1
+        if len(top[1]) < 20:
+            top[1].append(item)
+    event_map = {str(e[0]):e for e in events}
+    def order(key):
+        p = players[key]
+        return (len(p) <= 2, -len(rows[key]), -p[2][-1][1] if len(p)>2 else 0)
+    # Object.values enumerates FIDE IDs numerically before non-index identities.
+    ids = sorted(players, key=lambda k: int(k) if k.isdigit() else 10**14)
+    for key in sorted(ids, key=order):
+        fields = players[key]
+        raw, alias = fields[:2]
+        fide = len(fields)>2
+        games = history.get(key, [])
+        details[slot(key,128)][key] = [fields, counts[raw], rows[key], games,
+                                      [event_map[str(r[0])] for r in games]]
+        item = [key,raw,fields[2][-1][1] if fide else None,fields[3] if fide else "",
+                counts[raw], [r[0] for r in rows[key]], sorted({str(r[1])[:4] for r in games})]
+        clean = re.sub(r"[\s·年]", "", (raw+" "+alias+" "+key).lower())
+        preview("",item)
+        for term in set(re.findall(r"(?=([a-z0-9]))", clean)+re.findall(r"(?=([a-z0-9]{2,3}))", clean)+
+                        re.findall(r"(?=([a-z0-9]{2}))", clean)):
+            preview(term,item)
+        search["browse"].append(item)
+        search["short"].append(item+[alias])
+        for bucket in search_slots(raw+" "+alias+" "+key):
+            search[str(bucket)].append(item+[alias])
+    for n, data in details.items():
+        save("p"+str(n),data)
+    save("events",events)
+    save("home",home)
+    for name, data in search.items():
+        save("s"+name,data)
+    # Retain previews only where fetching every match would dominate typing.
+    for term, summary in previews.items():
+        if len(term) < 2 or term.isdigit() and len(term)==2 or summary[0] >= 1200:
+            save("top"+term,summary)
+    save("index",refs.copy())
+    manifest = dict(snapshot=home["snapshot"],home=refs["home"],index=refs["index"])
+    (folder/"manifest.json").write_text(json.dumps(manifest,separators=(",",":")))
+    print("Archive files",len(refs),"players",len(players))
+
 
 if __name__ == "__main__":
     build(Path(sys.argv[1]))

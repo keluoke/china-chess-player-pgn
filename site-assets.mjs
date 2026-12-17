@@ -31,7 +31,8 @@ export async function siteAsset(context, pathname, request=context.request) {
     const etag = '"sha256-'+raw+'"';
     const headers = new Headers({
       'Content-Type':path.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/x-chess-pgn; charset=utf-8',
-      'Cache-Control':'public, no-cache',
+      'Cache-Control':new URL(request.url).searchParams.get("v") === snapshotId
+        ? "public, max-age=31536000, immutable" : "public, no-cache",
       'Access-Control-Allow-Origin':'*',
       'X-Content-Type-Options':'nosniff',
       'X-ChessDB-Snapshot':snapshotId,

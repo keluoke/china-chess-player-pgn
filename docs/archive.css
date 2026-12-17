@@ -46,7 +46,7 @@ input {
   outline: 0;
   border: 0;
 }
-body > header {
+#archive > header {
   background: white;
   border-bottom: 1px solid var(--line);
 }
@@ -880,4 +880,10 @@ select {
   min-height: 42px;
   color: inherit;
   background-color: white;
+}
+.archive-ready #source-content[hidden],
+.archive-ready .seo-home-directory,
+.archive-ready > .skip-link,
+.archive-ready #pageContent[hidden] {
+  display: none !important;
 }

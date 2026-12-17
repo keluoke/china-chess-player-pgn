@@ -215,7 +215,12 @@ def build(root: Path, sid: str, now=None):
     def event_table(rows):
         return table(['日期','赛事 / 组别','可复盘棋谱','覆盖说明'],[[esc(e.get('date') or '日期未记录'),event_link(e),esc(e.get('gameCount',e.get('playableGames','未统计'))),esc(coverage(e))] for e in rows])
     outputs={}; page_specs={}
+    archive_events = {"/events/"+str(g["tournamentID"]) for y in master["years"]
+                      for station in y["stations"] for g in station["groups"]}
     def add(route,title,description,body,graph=None):
+        if route in archive_events or route.startswith("/players/fide-"):
+            body += '<script type="module" src="/archive-entry.js?v=3cp1"></script>'
+
         outputs[route_file(route)] = render_page(route,title,description,body,sid,graph)
         page_specs[route]={'title':title}
     info = {

@@ -246,9 +246,8 @@ jobs:
 
       - name: Verify SEO routes and readable HTML
         run: |
-          python3 .github/actions/prepare-static-site/archive_canary.py .cloudflare-pages-site "$RUNNER_TEMP/archive-canary"
           for attempt in 1 2 3; do
-            python3 Scripts/verify_seo_online.py --root "$RUNNER_TEMP/archive-canary" --output /tmp/seo-canary.json && exit 0
+            python3 Scripts/verify_seo_online.py --output /tmp/seo-canary.json && exit 0
             if [ "$attempt" -lt 3 ]; then sleep 30; fi
           done
           exit 1

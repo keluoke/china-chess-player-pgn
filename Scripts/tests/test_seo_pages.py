@@ -44,7 +44,9 @@ class SeoReleaseTests(unittest.TestCase):
     def test_registry_authority_missing_rating_and_scores_survive_projection(self):
         m=self.build();text=(self.docs/'data/seo/output/players/fide-8602980.html').read_text()
         self.assertIn('侯逸凡',text);self.assertNotIn('错误 API 姓名',text);self.assertIn('未提供',text);self.assertIn('2026-09',text)
-        event=(self.docs/'data/seo/output/events/1234567.html').read_text();self.assertIn('7,5',event);self.assertIn('侯逸凡',event);self.assertNotIn('错误来源姓名',event)
+        event=(self.docs/'data/seo/output/events/1234567.html').read_text();self.assertIn('src="/archive-entry.js?', event)
+        self.assertIn('src="/archive-entry.js?', text)
+        self.assertIn('7,5',event);self.assertIn('侯逸凡',event);self.assertNotIn('错误来源姓名',event)
         self.assertEqual(m['routes']['events']['1234567'],'/events/1234567')
     def test_sitemap_growth_dates_and_invalid_shards(self):
         pages=[{'route':f'/events/en/{i:05}', 'lastmod':'2026-01-01'} for i in range(50001)]
