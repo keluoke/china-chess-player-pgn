@@ -149,8 +149,47 @@ def discover(
     }
 
 
+def master_directory(root):
+    """Only the public CHN directory. Never follow arbitrary page links."""
+    from source_http import fetch_bytes
+    from sync_static_pgn import decode_response, USER_AGENT
+    from urllib.request import Request
+    import html
+
+    url = "https://s3.chess-results.com/fed.aspx?lan=1&fed=CHN"
+    data, _, _ = fetch_bytes(Request(url, headers={"User-Agent": USER_AGENT}),
+                             timeout=45, retries=1, expected_types=("text/html", "application/xhtml+xml"))
+    raw = root / "raw" / "chess-results"
+    raw.mkdir(parents=True, exist_ok=True)
+    with gzip.open(raw / "chn.html.gz", "wb") as stream:
+        stream.write(data)
+    rows = re.findall(r"""<a\b[^>]*href=["'][^"']*?tnr(\d+)\.aspx[^"']*["'][^>]*>(.*?)</a>""",
+                      decode_response(data), re.I | re.S)
+    if not rows:
+        raise ValueError("CHN directory missing tournament links")
+    pool = load(DISCOVERY_POOL, {"schemaVersion": 1, "candidates": {}})
+    overrides = target_overrides()
+    found = []
+    for tid, title in rows:
+        title = html.unescape(re.sub("<[^>]+>", "", title)).strip()
+        if not re.search(r"棋协大师赛|\bCCA\s+Master\s+(?:Tournament|Championship)\b", title, re.I):
+            continue
+        if overrides.get(tid, {}).get("action") in {"exclude", "aggregate", "duplicate"}:
+            continue
+        row = pool["candidates"].setdefault(tid, {"tournamentID": tid, "firstDiscoveredAt": now_iso(),
+                                                "status": "pending", "fideIDs": []})
+        row.update(eventName=title[:180], masterDirectory=True, lastDiscoveredAt=now_iso())
+        found.append(tid)
+    pool["updatedAt"] = now_iso()
+    atomic_json(DISCOVERY_POOL, pool)
+    return {"schemaVersion": 1, "command": "discover-events", "status": "ok",
+            "candidatesFound": len(set(found)), "directoryRows": len(rows),
+            "candidateTNRs": sorted(set(found)), "completedAt": now_iso()}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--master-directory", action="store_true")
     parser.add_argument("players", nargs="*")
     parser.add_argument("--private-root", required=True, type=pathlib.Path)
     parser.add_argument("--max-players", type=int, default=10)
@@ -159,6 +198,11 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.max_players <= 50 or not 1 <= args.latest_per_player <= 20:
         parser.error("max-players must be 1..50 and latest-per-player must be 1..20")
+    if args.master_directory:
+        result = master_directory(args.private_root)
+        atomic_json(args.private_root / "result.json", result)
+        print(json.dumps(result))
+        return 0
     state = load(DISCOVERY_STATE, {"players": {}})
     players = select_players(args.players, args.max_players, state)
     if not players:

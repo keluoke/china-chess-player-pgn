@@ -1,0 +1,225 @@
+"""Single local scheduler. All provider traffic goes through the collector."""
+from collections import Counter
+from datetime import datetime, timedelta
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+ZONE = ZoneInfo("Asia/Shanghai")
+ROOT = Path.home() / "Library/Application Support/ChinaChessPlayerPGN"
+BASE = ROOT / "maintenance"
+POOL = ROOT / "chess-results"
+REPO = "keluoke/china-chess-player-pgn"
+MASTER = "chess-association-master"
+
+
+def read(path, default=None):
+    if default is not None and not path.exists():
+        return default
+    return json.loads(path.read_bytes())
+
+
+def save(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    tmp.replace(path)
+
+
+def epoch(value):
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=ZONE).timestamp() if len(value) == 10 else datetime.fromisoformat(value).timestamp()
+    except (ValueError, TypeError):
+        return 0
+
+
+def window(now, hours):
+    options = [now.replace(hour=h, minute=0, second=0, microsecond=0) for h in hours]
+    return int(max([t for t in options if t <= now] + [options[-1]-timedelta(days=1)]).timestamp())
+
+
+def rank_players(people, history, candidates, now):
+    latest = {}
+    for c in candidates.values():
+        for fid in c.get("fideIDs", []):
+            latest[fid] = max(latest.get(fid, 0), epoch(c.get("date")))
+    due = []
+    for p in people:
+        fid = p["fideID"]
+        if p.get("federation") != "CHN" or not re.fullmatch(r"\d{5,10}", fid):
+            continue
+        state = history.get(fid, {})
+        checked = epoch(state.get("checkedAt"))
+        age = (now-latest.get(fid, 0))/86400
+        days = 7 if age <= 30 else 30 if age <= 365 else 365 if p.get("inactive") else 180
+        if state.get("error"):
+            days = 1
+        if checked + days*86400 <= now:
+            due.append((0 if days == 7 else 1 if not p.get("inactive") else 2, checked, fid))
+    return [x[-1] for x in sorted(due)]
+
+
+def interval(age):
+    if age < -7:
+        return 72
+    if age < -2:
+        return 24
+    if age < 0:
+        return 6
+    if age < 1:
+        return 2
+    for day in (3, 7):
+        if age < day:
+            return (day-age)*24
+    return None
+
+
+def github(*args):
+    return subprocess.check_output(["gh", *args], timeout=60, env=dict(os.environ, HTTPS_PROXY="http://127.0.0.1:15236"))
+
+
+def tick(collector):
+    now = datetime.now(ZONE)
+    ts = int(now.timestamp())
+    db = sqlite3.connect(BASE / "maintenance.sqlite")
+    db.execute("CREATE TABLE IF NOT EXISTS runs(task, started, finished, result, run_id, detail)")
+    db.execute("CREATE INDEX IF NOT EXISTS latest ON runs(task,started)")
+    db.execute("UPDATE runs SET result='interrupted',finished=? WHERE finished IS NULL", (ts,))
+    db.commit()
+
+    def last(key):
+        return db.execute("SELECT started,result,detail FROM runs WHERE task=? ORDER BY rowid DESC LIMIT 1", (key,)).fetchone() or (0, "", "")
+
+    def perform(key, action):
+        row = db.execute("INSERT INTO runs(task,started,result) VALUES(?,?,'running')", (key, int(time.time()))).lastrowid
+        db.commit()
+        run_id = detail = ""
+        try:
+            if callable(action):
+                action()
+                result = "ok"
+            else:
+                before = read(ROOT/"current.json", {}).get("runId")
+                rc = subprocess.run(["bash", "Scripts/local/refresh.sh", *action], cwd=collector, timeout=3600).returncode
+                current = read(ROOT/"current.json")
+                if before == current["runId"] or current["command"] != action[0]:
+                    raise RuntimeError("collector busy or preflight failed")
+                run_id = current["runId"]
+                result = "ok" if rc == 0 and current["result"] == "ok" else "failed"
+                detail = current.get("errorCode") or ""
+                if action[0] == "event-queue":
+                    target = read(ROOT/"runs"/run_id/"result.json", {}).get("targets", {}).get(action[2], {})
+                    detail = target.get("errorCode") or target.get("status") or detail
+        except Exception as exc:
+            result, detail = "failed", type(exc).__name__
+        db.execute("UPDATE runs SET finished=?,result=?,run_id=?,detail=? WHERE rowid=?",
+                   (int(time.time()), result, run_id, detail, row))
+        db.commit()
+        return result == "ok"
+
+    if ts-last("heartbeat")[0] >= 6*3600 or last("heartbeat")[1] != "ok":
+        perform("heartbeat", lambda: github("variable","set","COLLECTOR_HEARTBEAT","--body",str(ts),"-R",REPO))
+
+    def sync():
+        # Read only the public projections. Never pull or rebase the collector.
+        data = {}
+        for key, path in (("people","registry/players"),("events","index/public-events")):
+            data[key] = json.loads(subprocess.check_output(["curl","--fail","--silent","--show-error","--max-time","90",
+                "https://db.chessdiff.com/data/"+path+".json"]))
+        if len(data["people"]) < 12000 or len(data["events"]["events"]) < 352:
+            raise ValueError("incomplete projection")
+        save(BASE/"inputs.json", data)
+
+    if ts-last("inputs")[0] >= 21600 or last("inputs")[1] != "ok":
+        perform("inputs", sync)
+    inputs = read(BASE/"inputs.json")
+    events = inputs["events"]["events"]
+    master = [e for e in events if e.get("series") == MASTER]
+    published = {str(e.get("tournamentID")) for e in events if e.get("detailStatus") == "published"}
+    gaps = [e for e in master if e.get("detailStatus") != "published"]
+    save(BASE/"review.json", [{"id": e["id"], "name": e["displayName"], "tnr":e.get("tournamentID"),
+        "action":"check-source" if e.get("tournamentID") else "needs-verified-source-link"} for e in gaps])
+    deliveries = [read(p) for p in (ROOT/"outbox").glob("*/delivery.json")]
+    pending = [d for d in deliveries if d["status"] not in ("abandoned","online-verified") and not d.get("lastError") == "RELEASE_BASE_CONFLICT"]
+    if any(d["status"] == "pending" for d in pending):
+        perform("publish", ["publish"])
+    elif pending and ts-last("receipts")[0] >= (900 if any(ts-epoch(d["createdAt"])<86400 for d in pending) else 21600):
+        perform("receipts", ["receipts"])
+    if last("directory")[0] < window(now, [8,20]):
+        perform("directory", ["discover-events","--","--master-directory"])
+
+    def pool():
+        return read(POOL/"event-discovery-pool.json", {}).get("candidates", {})
+
+    history = read(POOL/"player-event-discovery-state.json", {}).get("players", {})
+    players = rank_players(inputs["people"], history, pool(), ts)
+    if players and last("players")[0] < window(now,[7,12,18,23]):
+        for offset in (0,10,20):
+            batch = players[offset:min(25,offset+10)]
+            if batch and not perform("players", ["discover-events","--",*batch]):
+                break
+    capture = read(POOL/"capture-state.json", {}).get("events", {})
+    def isolated(tid):
+        state = capture.get(tid, {})
+        return (state.get("status") == "quarantined" and
+                (state.get("errorCode") != "EVENT_EMPTY" or ts-epoch(state.get("updatedAt")) < 604800))
+
+    queue = []
+    for tid, item in pool().items():
+        if isolated(tid) or not tid.isdigit() or tid in published or item.get("status") != "pending":
+            continue
+        is_master = item.get("masterDirectory") or re.search(r"棋协大师赛|CCA Master Tournament", item.get("eventName",""), re.I)
+        if not is_master and not item.get("fideIDs"):
+            continue
+        date = epoch(item.get("date")) or epoch(item.get("firstDiscoveredAt"))
+        age = (ts-date)/86400
+        started, result, detail = last("event:"+tid)
+        hours = interval(age)
+        if result == "ok" and hours is None:
+            continue
+        if result == "failed":
+            hours = 168 if detail == "EVENT_EMPTY" else 24
+        if started and ts-started < (hours or 24)*3600:
+            continue
+        if is_master and age < 1 and not 8 <= now.hour < 22:
+            continue
+        if not is_master and (age > 365 or not item.get("date")):
+            continue
+        queue.append((0 if is_master else 1, -date, tid))
+    if queue and (min(queue)[0] == 0 or ts-last("ordinary")[0] >= 7200):
+        priority, _, tid = min(queue)
+        if priority:
+            perform("ordinary", lambda: None)
+        perform("event:"+tid, ["event-queue","--",tid])
+    if (now.hour,now.minute) >= (1,30) and last("history")[0] < window(now,[1]):
+        perform("history", lambda: None)
+        for e in [e for e in gaps if e.get("tournamentID")][:5]:
+            tid = str(e["tournamentID"])
+            if not tid.isdigit() or isolated(tid):
+                continue
+            key = "history:"+tid
+            when, result, detail = last(key)
+            if result != "ok" and ts-when >= (7 if detail=="EVENT_EMPTY" else 1)*86400:
+                perform(key, ["event-queue","--",tid,"--force-source","--overwrite"])
+    latest = db.execute("SELECT task,result,detail,run_id,started FROM runs WHERE rowid IN (SELECT max(rowid) FROM runs GROUP BY task)").fetchall()
+    status = dict(checkedAt=ts, snapshot=inputs["events"].get("snapshotId"), playerQueue=len(players),
+        eventsDue=len(queue), masterGroups=len(master), masterGaps=len(gaps), needsSource=sum(not e.get("tournamentID") for e in gaps),
+        delivery=Counter(d["status"] for d in deliveries), tasks=latest)
+    save(BASE/"status.json",status)
+    save(BASE/"reports"/(str(now.date())+".json"),status)
+    db.close()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    BASE.mkdir(exist_ok=True, parents=True)
+    (BASE/"reports").mkdir(exist_ok=True)
+    with (BASE/"lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        tick(Path(sys.argv[1]))

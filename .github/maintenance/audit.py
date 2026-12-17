@@ -1,0 +1,57 @@
+"""Offline snapshot checks plus public deployment and collector freshness."""
+import csv
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import urllib.request
+
+
+def audit(now, heartbeat, live):
+    def read(path):
+        return json.loads((Path("docs/data") / (path + ".json")).read_bytes())
+
+    issues = []
+    registry = read("registry/manifest")
+    people = read("registry/players")
+    names = {p["fideID"]: p.get("chineseName") for p in people}
+    with open("data/community/name-corrections.csv", encoding="utf-8-sig") as stream:
+        for row in csv.DictReader(stream):
+            if names.get(row["fide_id"]) != row["correct_chinese_name"]:
+                issues.append("name correction " + row["fide_id"])
+    month = now.date().replace(day=1)
+    previous = (month - dt.timedelta(days=1)).replace(day=1)
+    if registry["listDate"] < str(month if now.day >= 5 else previous):
+        issues.append("FIDE stale")
+    shards = {s["month"] for s in read("bulk/lichess-broadcast/manifest")["shards"]}
+    end = previous if now.day >= 7 else (previous - dt.timedelta(days=1)).replace(day=1)
+    while str(end)[:7] >= "2020-01":
+        if str(end)[:7] not in shards:
+            issues.append("broadcast missing " + str(end)[:7])
+        end = (end - dt.timedelta(days=1)).replace(day=1)
+    totals = read("master-series-summary")["totals"]
+    events = read("index/public-events")
+    master = [e for e in events["events"] if e["series"] == "chess-association-master"]
+    missing = [e for e in master if e["detailStatus"] != "published"]
+    metrics = read("public-metrics")
+    if len(names) != len(people) or len(names) < 12297 or len(names) != metrics["totals"]["players"]:
+        issues.append("registry regression")
+    if totals["stations"] < 70 or totals["groups"] < 352 or len(master)-len(missing) != totals["groups"]:
+        issues.append("master regression")
+    snapshot = read("snapshot")["snapshotId"]
+    if {events["snapshotId"], metrics["snapshotId"], live} != {snapshot}:
+        issues.append("snapshot mismatch")
+    if not heartbeat or not 0 <= now.timestamp()-int(heartbeat) <= 86400:
+        issues.append("collector heartbeat missing or stale")
+    return dict(snapshot=snapshot, players=len(names), listDate=registry["listDate"],
+                groups=totals["groups"], missing=len(missing), needsSource=sum(not e.get("tournamentID") for e in missing),
+                issues=issues)
+
+
+if __name__ == "__main__":
+    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+    with urllib.request.urlopen("https://db.chessdiff.com/data/snapshot.json", timeout=30) as response:
+        live = json.load(response)["snapshotId"]
+    result = audit(now, os.getenv("HEARTBEAT"), live)
+    print(json.dumps(result))
+    raise SystemExit(bool(result["issues"]))

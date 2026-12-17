@@ -1,0 +1,33 @@
+name: ChessDB maintenance audit
+on:
+  schedule:
+    - cron: '30 23 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: chessdb-maintenance-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/maintenance/
+            /data/community/name-corrections.csv
+            /docs/data/registry/manifest.json
+            /docs/data/registry/players.json
+            /docs/data/bulk/lichess-broadcast/manifest.json
+            /docs/data/index/public-events.json
+            /docs/data/master-series-summary.json
+            /docs/data/snapshot.json
+            /docs/data/public-metrics.json
+      - run: python3 .github/maintenance/audit.py
+        env:
+          HEARTBEAT: ${{ vars.COLLECTOR_HEARTBEAT }}
