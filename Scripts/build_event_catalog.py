@@ -737,6 +737,7 @@ def parse_master_title_hints(event: dict[str, Any]) -> tuple[str | None, str | N
         *(event.get("aliases") or []),
     ]))
     station = None
+    title = title.replace("(", "（").replace(")", "）")
     chinese_station = re.search(r"（([^（）]{1,20}?站)(?:[·）])", title)
     if chinese_station:
         station = clean(chinese_station.group(1))
@@ -835,8 +836,17 @@ def public_event(event: dict[str, Any], series: str, master_group: dict[str, str
     if series == "chess-association-master":
         title_station, title_group = parse_master_title_hints(event)
         station = station or title_station
+        if station == "广西南宁站" and year == "2025":
+            station = "南宁站"
+        if clean(event.get("tournamentID")) == "664058":
+            station = "杭州赛区"
+        if year == "2024" and "总决赛" in str(event.get("name")) and "儋州" in str(event.get("name")):
+            station = "儋州总决赛"
         code = clean(master_group.get("group_code"))
-        group_label = master_group_label(MASTER_GROUP_LABELS.get(code) or title_group, year)
+        label = MASTER_GROUP_LABELS.get(code) or title_group
+        if level in {"LEVEL_1_A", "LEVEL_1_B", "LEVEL_1_C"} and label and label.endswith("棋士组"):
+            label = label[:-1] + level[-1] + "组"
+        group_label = master_group_label(label, year)
         if not level and group_label in {"棋协大师组", "公开组"}:
             level = "OPEN"
         sex = clean(master_group.get("sex")) or None
@@ -927,6 +937,9 @@ def public_catalog(events: list[dict[str, Any]], master_groups: dict[str, dict[s
         if (event.get("level") or "event") != "event":
             continue
         series = classify_series(event)
+        if clean(event.get("tournamentID")) == "1214030" and series == "chess-association-master":
+            # Bilingual Shaoxing mirror. Keep its direct link; 1214031 carries PGNs.
+            series = "other"
         if not series:
             continue
         reason = excluded_from_public(event, today)

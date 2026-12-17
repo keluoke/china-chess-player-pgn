@@ -119,6 +119,10 @@ jobs:
         if: steps.dedup.outputs.built != 'true'
         uses: ./.github/actions/rebuild-indexes
 
+      - name: Validate master results and source-backed identity links
+        if: steps.dedup.outputs.built != 'true'
+        run: python3 -B .github/maintenance/quality.py
+
       - name: Compare pre-push reference against actual rebuilt archive (non-blocking)
         if: github.event_name == 'workflow_dispatch' && steps.dedup.outputs.built != 'true' && inputs.brilliancy_shadow_reference != ''
         continue-on-error: true
