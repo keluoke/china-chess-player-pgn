@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261215T004749Z-e519e0ba",
-  "generatedAt": "2026-12-15T00:59:25+00:00",
+  "snapshotId": "20261217T025807Z-fd8cdc79",
+  "generatedAt": "2026-12-17T03:04:19+00:00",
   "player": {
     "fideID": "8650497",
     "id": "fide-8650497",
@@ -17,17 +17,18 @@
     ]
   },
   "totals": {
-    "games": 1,
-    "archivedGames": 1,
-    "playableGames": 1,
+    "games": 2,
+    "archivedGames": 2,
+    "playableGames": 2,
     "excludedGames": 0,
-    "events": 1,
-    "pgnEvents": 1,
-    "participationEvents": 2,
-    "packages": 2,
-    "bytes": 5206,
+    "events": 2,
+    "pgnEvents": 2,
+    "participationEvents": 3,
+    "packages": 3,
+    "bytes": 6875,
     "stages": {
-      "U14": 1
+      "U14": 1,
+      "U16": 1
     }
   },
   "packages": [
@@ -35,13 +36,14 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-8650497/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/72/728bc31a727374c2f0dbfa2086d305c7bead472f1c77c187460ed853759a981a.pgn",
-      "objectPath": "data/pgn/objects/sha256/72/728bc31a727374c2f0dbfa2086d305c7bead472f1c77c187460ed853759a981a.pgn",
-      "gameCount": 1,
-      "pgnBytes": 2603,
-      "sha256": "728bc31a727374c2f0dbfa2086d305c7bead472f1c77c187460ed853759a981a",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/fe/fe5945098e333da1af5b6807714416743aa57469b49a85004c0a2e5373e511f4.pgn",
+      "objectPath": "data/pgn/objects/sha256/fe/fe5945098e333da1af5b6807714416743aa57469b49a85004c0a2e5373e511f4.pgn",
+      "gameCount": 2,
+      "pgnBytes": 3391,
+      "sha256": "fe5945098e333da1af5b6807714416743aa57469b49a85004c0a2e5373e511f4",
       "stages": {
-        "U14": 1
+        "U14": 1,
+        "U16": 1
       },
       "sources": [
         "Lichess Broadcasts"
@@ -62,9 +64,39 @@
       "sources": [
         "Lichess Broadcasts"
       ]
+    },
+    {
+      "id": "U16",
+      "label": "U16 PGN",
+      "pgnPath": "data/pgn/by-player/fide-8650497/U16.pgn",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/fb/fbbdcc62f75452722ec642f911e402450817c101b6248207590ddd600cdbcdea.pgn",
+      "objectPath": "data/pgn/objects/sha256/fb/fbbdcc62f75452722ec642f911e402450817c101b6248207590ddd600cdbcdea.pgn",
+      "gameCount": 1,
+      "pgnBytes": 881,
+      "sha256": "fbbdcc62f75452722ec642f911e402450817c101b6248207590ddd600cdbcdea",
+      "stages": {
+        "U16": 1
+      },
+      "sources": []
     }
   ],
   "events": [
+    {
+      "id": "chess-results:1562531",
+      "source": "",
+      "name": "“2026??????????”?????????",
+      "date": "2026-12-12",
+      "tournamentID": "1562531",
+      "canonicalEventID": null,
+      "stage": "U16",
+      "naturalStage": "U16",
+      "eventStage": "",
+      "gameCount": 1,
+      "results": {
+        "1-0": 1
+      },
+      "nameTranslationPending": true
+    },
     {
       "id": "ev-d4a2d543f074b189",
       "source": "Lichess Broadcasts",
@@ -83,6 +115,33 @@
     }
   ],
   "games": [
+    {
+      "id": "21b82e907a443a3a898c3ec9458a60bfa730e45a749887f05a0ecddd84ff5a0f",
+      "event": "“2026??????????”?????????",
+      "date": "2026-12-12",
+      "white": "Yuan, Qingyu",
+      "black": "Yi, Bule",
+      "result": "1-0",
+      "round": "1",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "black",
+      "rank": "55",
+      "tournamentID": "1562531",
+      "sourcePgnPath": "api/event-pgn?tnr=1562531&sha=42ee42f6b5d78cfa",
+      "sha256": "21b82e907a443a3a898c3ec9458a60bfa730e45a749887f05a0ecddd84ff5a0f",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 83,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "05852848a9149643ef661300bef843187f28a4f6448dc68efc36d43c5a4ceae9",
       "event": "2025 Chinese Youth Team Championship 中国全国国际象棋青少年锦标赛(团体) | B14",
