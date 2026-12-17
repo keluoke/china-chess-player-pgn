@@ -689,6 +689,7 @@ upload_event_archives_to_r2() {
 upload_selected_r2_files() {
   local source_root="$1" prefix="$2" receipt_field="$3" file_list="$4" label="$5"
   [ -s "$file_list" ] || return 0
+  grep -q "[^[:space:]]" "$file_list" || return 0
   ensure_pymod boto3
   local secrets_file="${R2_SECRETS_FILE:-$REPO_ROOT/.secrets.local}"
   [ -d "$source_root" ] || fail "R2_SOURCE_MISSING" "R2 ${label}源目录不存在：$source_root"

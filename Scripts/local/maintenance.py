@@ -126,6 +126,18 @@ def tick(collector):
     if ts-last("heartbeat")[0] >= 6*3600 or last("heartbeat")[1] != "ok":
         perform("heartbeat", lambda: github("variable","set","COLLECTOR_HEARTBEAT","--body",str(ts),"-R",REPO))
 
+    def observe():
+        data = json.loads(subprocess.check_output(["curl","-fsSL","--max-time","40",
+                          "https://db.chessdiff.com/data/snapshot.json"]))
+        sid = data["snapshotId"]
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]+", sid):
+            raise ValueError("invalid snapshot")
+        github("variable","set","COLLECTOR_VERIFIED_SNAPSHOT","--body",f"{ts}/{sid}","-R",REPO)
+        save(BASE/"production.json", {"snapshotId":sid,"observed":ts})
+
+    if ts-last("production")[0] >= 3600 or last("production")[1] != "ok":
+        perform("production", observe)
+
     def sync():
         # Read only the public projections. Never pull or rebase the collector.
         data = {}
@@ -136,7 +148,7 @@ def tick(collector):
             raise ValueError("incomplete projection")
         save(BASE/"inputs.json", data)
 
-    if ts-last("inputs")[0] >= 21600 or last("inputs")[1] != "ok":
+    if read(BASE/"production.json", {}).get("snapshotId") != read(BASE/"inputs.json", {}).get("events", {}).get("snapshotId") or ts-last("inputs")[0] >= 21600 or last("inputs")[1] != "ok":
         perform("inputs", sync)
     inputs = read(BASE/"inputs.json")
     events = inputs["events"]["events"]
@@ -189,6 +201,8 @@ def tick(collector):
             continue
         if is_master and age < 1 and not 8 <= now.hour < 22:
             continue
+        if (BASE/"quarantine"/tid).exists() or age < 0:
+            continue
         if not is_master and (age > 365 or not item.get("date")):
             continue
         queue.append((0 if is_master else 1, -date, tid))
@@ -207,6 +221,15 @@ def tick(collector):
             when, result, detail = last(key)
             if result != "ok" and ts-when >= (7 if detail=="EVENT_EMPTY" else 1)*86400:
                 perform(key, ["event-queue","--",tid,"--force-source","--overwrite"])
+    deliveries = [read(p) for p in (ROOT/"outbox").glob("*/delivery.json")]
+    capture = read(POOL/"capture-state.json", {}).get("events", {})
+    check = read(BASE/"review.json")
+    for item in check:
+        state = capture.get(str(item["tnr"]), {})
+        if state:
+            item.update(sourceStatus=state.get("status"), reason=state.get("errorCode"),
+                        nextRetryAt=state.get("nextRetryAt"), checked=state.get("updatedAt"))
+    save(BASE/"review.json",check)
     latest = db.execute("SELECT task,result,detail,run_id,started FROM runs WHERE rowid IN (SELECT max(rowid) FROM runs GROUP BY task)").fetchall()
     status = dict(checkedAt=ts, snapshot=inputs["events"].get("snapshotId"), playerQueue=len(players),
         eventsDue=len(queue), masterGroups=len(master), masterGaps=len(gaps), needsSource=sum(not e.get("tournamentID") for e in gaps),

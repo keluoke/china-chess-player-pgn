@@ -1261,6 +1261,13 @@ def parse_timestamp(value: Any) -> dt.datetime | None:
     return stamp.astimezone(dt.timezone.utc)
 
 
+def check_event_calendar(payload, today):
+    start = parse_timestamp(payload.get("dateBegin"))
+    if start and start.date() > today and payload.get("rounds"):
+        raise EventCaptureError("FUTURE_RESULTS", "开赛日期晚于当前日期，已有赛果须核实。",
+                                failed_page="metadata", structural=True)
+
+
 def cache_max_age(entry: dict[str, Any]) -> int | None:
     """Only final results older than the correction window are immutable."""
     end = parse_timestamp(str(entry.get("dateEnd") or ""))
@@ -1646,11 +1653,15 @@ def main() -> int:
                 and not args.replay
             ):
                 payload = json.loads(reusable_output.read_text(encoding="utf-8"))
+                if publish:
+                    check_event_calendar(payload, dt.date.today())
                 if args.pgn_only and payload.get("captureStatus", "complete") != "complete":
                     raise EventCaptureError("PGN_REQUIRES_COMPLETE_EVENT", "赛事结果尚未完整，不能仅补棋谱。", structural=False)
                 preview_output = reusable_output
             else:
                 payload = collector.collect()
+                if publish:
+                    check_event_calendar(payload, dt.date.today())
                 payload["releasePolicy"] = chess_results_release_policy()
                 if not args.dry_run:
                     output.parent.mkdir(parents=True, exist_ok=True)

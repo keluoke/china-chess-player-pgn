@@ -4,6 +4,14 @@ from Scripts.local.maintenance import interval, rank_players, window, ZONE
 
 
 class MaintenanceTest(unittest.TestCase):
+    def test_future_results(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from sync_chess_results_event import check_event_calendar, EventCaptureError
+        with self.assertRaises(EventCaptureError):
+            check_event_calendar({"dateBegin":"2027-04-21","rounds":[{}]}, datetime(2026,12,17).date())
+
     def test_windows(self):
         t = datetime(2026,12,17,6,tzinfo=ZONE)
         self.assertEqual(datetime.fromtimestamp(window(t,[7,23]),ZONE).day,16)
