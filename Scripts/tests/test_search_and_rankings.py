@@ -163,7 +163,12 @@ class PublicNavigationTests(unittest.TestCase):
         self.assertIn('fetchJSON(snapshotVersionedPath(`./${event.detailPath}`), true)', app)
         self.assertIn('fetchJSON(snapshotVersionedPath("./data/index/public-events.json"), true)', app)
         self.assertIn('/data/index/event-details/*\n  Cache-Control: no-cache', headers)
-        self.assertRegex(index, r'app\.js\?v=\d{8}[-\w]*')
+        entry = (ROOT / "docs" / "archive-entry.js").read_text(encoding="utf-8")
+        self.assertRegex(index, r'src="/archive-entry\.js\?v=[\w-]+"')
+        self.assertRegex(entry, r'/app\.js\?v=\d{8}[-\w]*')
+        self.assertRegex(entry, r'import\("\./archive\.js\?v=[\w-]+"\)')
+        self.assertIn('/archive-data/manifest.json\n  Cache-Control: no-cache', headers)
+        self.assertIn('/archive-data/v/*\n  Cache-Control: public, max-age=31536000, immutable', headers)
 
     def test_r2_cors_policy_allows_production_read_origins_only(self) -> None:
         policy = (
