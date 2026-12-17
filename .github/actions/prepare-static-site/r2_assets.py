@@ -182,6 +182,20 @@ def publish(site, staging, report):
 
 
 def verify_preview(site,origin,http):
+    # Newly staged Pages routes can propagate at different times. Require
+    # every sitemap and bilingual page to pass in the same attempt.
+    for delay in (0, 10, 30, 60):
+        if delay:
+            time.sleep(delay)
+        try:
+            return verify_preview_once(site, origin, http)
+        except ValueError as error:
+            if delay == 60:
+                raise
+            print("Rechecking staged Pages routes:", error, flush=True)
+
+
+def verify_preview_once(site,origin,http):
     import xml.etree.ElementTree as ET
     from urllib.parse import urlsplit
     probes = set()
