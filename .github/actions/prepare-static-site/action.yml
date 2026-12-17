@@ -51,6 +51,7 @@ runs:
           docs/ "$out"/
 
         python3 Scripts/public_site_surface.py --copy-html "$out"
+        python3 .github/actions/prepare-static-site/archive.py "$out"
 
         # Markdown is deny-by-default. Only documents explicitly listed in the
         # shared allowlist are copied into the public artifact; reviews,

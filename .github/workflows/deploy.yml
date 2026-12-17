@@ -109,7 +109,7 @@ jobs:
       - name: Set up product verification
         uses: ./.github/actions/setup-python-deps
         with:
-          packages: chess==1.11.2 boto3==1.43.51
+          packages: chess==1.11.2 boto3==1.43.51 pypinyin==0.55.0
 
       - name: Require rebuilt game quality before publication
         run: |
