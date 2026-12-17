@@ -6039,7 +6039,7 @@
     "sex": "F",
     "publicLocation": "上海",
     "identityStatus": "unlinked",
-    "publicIdentityStatus": "same-name",
+    "publicIdentityStatus": "presentation-high",
     "entityType": "domestic-player",
     "aliases": [
       "domestic-d6a902ac6c48",
@@ -6049,9 +6049,11 @@
     ],
     "sightingCount": 1,
     "confidence": {
-      "score": 0,
-      "level": "low",
-      "weights": {},
+      "score": 90,
+      "level": "high",
+      "weights": {
+        "presentationEvidence": 90
+      },
       "sameNameConflictCount": 5,
       "sameNameClusterSize": 6,
       "crossEventCount": 1,
@@ -6059,8 +6061,11 @@
       "reviewRequired": true,
       "machineNominationAllowed": false,
       "reasons": [
-        "同名簇共 6 条，仅允许人工区分"
-      ]
+        "同名簇共 6 条，仅允许人工区分",
+        "成员级证据通过 presentation-high 展示归组"
+      ],
+      "presentationGroupID": "pg-2c3563b728e7",
+      "presentationRuleVersion": "identity-presentation-v4"
     },
     "sightings": [
       {
