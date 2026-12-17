@@ -2,6 +2,7 @@
 from collections import Counter
 from datetime import datetime, timedelta
 import fcntl
+import csv
 import json
 import os
 from pathlib import Path
@@ -177,7 +178,13 @@ def tick(collector):
             if batch and not perform("players", ["discover-events","--",*batch]):
                 break
     capture = read(POOL/"capture-state.json", {}).get("events", {})
+    with (collector / "data/community/tournament-target-overrides.csv").open(encoding="utf-8-sig") as stream:
+        suppressed = {row["tournament_id"] for row in csv.DictReader(stream)
+                      if row["action"] in {"exclude", "aggregate", "duplicate"}}
+
     def isolated(tid):
+        if tid in suppressed:
+            return True
         state = capture.get(tid, {})
         return (state.get("status") == "quarantined" and
                 (state.get("errorCode") != "EVENT_EMPTY" or ts-epoch(state.get("updatedAt")) < 604800))

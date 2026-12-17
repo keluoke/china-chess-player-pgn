@@ -19,7 +19,7 @@ from game_quality import inspect_game, replayable
 import build_static_player_pgn as pgn
 from canonical_player_facts import PLAYER_GAME_FACTS, load_fact_dataset
 from event_identity import describe, stable_id
-from build_event_catalog import TEST_NAME_RE
+from build_event_catalog import MASTER_MIRRORS, TEST_NAME_RE
 from stable_json import write_json
 from snapshot_context import snapshot_id
 
@@ -89,15 +89,20 @@ def build_editions(events, fingerprints):
             group_targets = collections.defaultdict(list)
             for member, info in cluster:
                 if member.get('tournamentID') and info['groupLabel']:
-                    group_targets[(info['timeControl'], info['groupLabel'])].append(member['tournamentID'])
+                    targets = group_targets[(info['timeControl'], info['groupLabel'])]
+                    number = member['tournamentID']
+                    canonical = MASTER_MIRRORS.get(number, number)
+                    if canonical not in targets:
+                        targets.append(canonical)
             for row, info in cluster:
                 group_key = (info['timeControl'], info['groupLabel'] or row.get('name'))
                 targets = group_targets.get(group_key, [])
                 tid = row.get('tournamentID') or (targets[0] if len(targets) == 1 else None)
+                tid = MASTER_MIRRORS.get(tid, tid)
                 key = ('tnr', str(tid)) if tid else group_key
                 sections[key].append(row)
             for members in sections.values():
-                primary = min(members, key=lambda r:(not bool(r.get('tournamentID')), r['id']))
+                primary = min(members, key=lambda r:(not bool(r.get('tournamentID')), r.get('tournamentID') in MASTER_MIRRORS, r['id']))
                 combined = set().union(*(fingerprints.get(r['id'],set()) for r in members))
                 child_ids.append(primary['id'])
                 for member in members:
@@ -110,7 +115,7 @@ def build_editions(events, fingerprints):
                 row['groupLabel'] = info['groupLabel'] or row.get('groupLabel')
                 if info.get('station'):
                     row['station'] = row.get('station') or info['station']
-                if info['series']:
+                if info['series'] and row.get('tournamentID') not in MASTER_MIRRORS:
                     row['series'] = info['series']; row['seriesLabel'] = info['seriesLabel']
                     row['displayName'] = row.get('chineseName') or (info['title'] + (' · '+row['groupLabel'] if row.get('groupLabel') and row['groupLabel'] not in info['title'] else ''))
                     row['nameTranslationPending'] = False

@@ -8,6 +8,21 @@ from build_event_library import build_editions, playable, validate_catalog
 from sync_lichess_broadcast_bulk import compatible_target_broadcast, target_identity_compatible
 
 class EventLibraryTests(unittest.TestCase):
+    def test_bilingual_master_does_not_reenter_series(self):
+        from build_event_catalog import public_catalog
+        events = [dict(id="chess-results:"+tid, tournamentID=tid,
+                       name="2025年全国国际象棋棋协大师赛（绍兴站）棋协大师组",
+                       canonicalEventID="chess-association-master-2025-shaoxing",
+                       date="2025-07-14", detailPath=tid+".json")
+                  for tid in ("1214030", "1214031")]
+        rows, excluded = public_catalog(events, {})
+        self.assertFalse(excluded)
+        editions = build_editions(rows, {"chess-results:1214031": {"pgn"}})
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(editions[0]["sections"], ["chess-results:1214031"])
+        self.assertEqual(editions[0]["gameCount"], 1)
+        self.assertEqual([r["tournamentID"] for r in rows if r["series"]=="chess-association-master"], ["1214031"])
+
     def test_master_group_history_and_level_c_are_preserved(self):
         for year, expected in [(2025, '棋协大师组'), (2026, '公开组')]:
             for label in ['棋协大师组', '公开组']:

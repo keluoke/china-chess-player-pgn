@@ -37,7 +37,14 @@ def audit(now, heartbeat, live):
     metrics = read("public-metrics")
     if len(names) != len(people) or len(names) < 12297 or len(names) != metrics["totals"]["players"]:
         issues.append("registry regression")
-    if totals["stations"] < 70 or totals["groups"] < 352 or len(master)-len(missing) != totals["groups"]:
+    # Count the Nanning aliases once and retain one PGN-bearing Shaoxing edition.
+    published = [e for e in master if e["detailStatus"] == "published"]
+    tids = {e.get("tournamentID") for e in published}
+    if (totals["stations"] < 69 or totals["groups"] < 348 or
+            len(published) != totals["groups"] or len(tids) != len(published) or
+            tids & {"1213358", "1084865", "1002737", "1214030"} or
+            not {"1084860", "1084864", "1213319", "1213354", "1214031"} <= tids or
+            any(not e.get("groupLabel") for e in published)):
         issues.append("master regression")
     snapshot = read("snapshot")["snapshotId"]
     if {events["snapshotId"], metrics["snapshotId"], live} != {snapshot}:

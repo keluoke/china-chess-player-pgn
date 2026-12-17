@@ -928,6 +928,10 @@ def excluded_from_public(event: dict[str, Any], today: str) -> str | None:
     return None
 
 
+# Verified bilingual duplicates must not be restored by edition enrichment.
+MASTER_MIRRORS = {"1214030": "1214031"}
+
+
 def public_catalog(events: list[dict[str, Any]], master_groups: dict[str, dict[str, str]],
                    today: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     today = today or dt.date.today().isoformat()
@@ -937,7 +941,7 @@ def public_catalog(events: list[dict[str, Any]], master_groups: dict[str, dict[s
         if (event.get("level") or "event") != "event":
             continue
         series = classify_series(event)
-        if clean(event.get("tournamentID")) == "1214030" and series == "chess-association-master":
+        if clean(event.get("tournamentID")) in MASTER_MIRRORS and series == "chess-association-master":
             # Bilingual Shaoxing mirror. Keep its direct link; 1214031 carries PGNs.
             series = "other"
         if not series:
