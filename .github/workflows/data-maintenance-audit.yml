@@ -35,4 +35,5 @@ jobs:
             /docs/data/public-metrics.json
       - run: python3 .github/maintenance/audit.py
         env:
+          VERIFIED_SNAPSHOT: ${{ vars.COLLECTOR_VERIFIED_SNAPSHOT }}
           HEARTBEAT: ${{ vars.COLLECTOR_HEARTBEAT }}

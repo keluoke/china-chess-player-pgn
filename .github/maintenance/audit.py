@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import urllib.request
+import urllib.error
 
 
 def audit(now, heartbeat, live):
@@ -50,8 +51,18 @@ def audit(now, heartbeat, live):
 
 if __name__ == "__main__":
     now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
-    with urllib.request.urlopen("https://db.chessdiff.com/data/snapshot.json", timeout=30) as response:
-        live = json.load(response)["snapshotId"]
+    request = urllib.request.Request("https://db.chessdiff.com/data/snapshot.json",
+                                     headers={"User-Agent": "ChessDB/MaintenanceAudit"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            live = json.load(response)["snapshotId"]
+    except urllib.error.HTTPError as error:
+        if error.code != 403:
+            raise
+        observed, _, live = os.getenv("VERIFIED_SNAPSHOT", "").partition("/")
+        if not observed or not 0 <= now.timestamp() - int(observed) < 25200:
+            raise
+        print("::warning::HTTP 403 from runner. Comparing independent Mac production observation", observed)
     result = audit(now, os.getenv("HEARTBEAT"), live)
     print(json.dumps(result))
     raise SystemExit(bool(result["issues"]))
