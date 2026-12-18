@@ -18,6 +18,15 @@ def entry(kind, minutes):
 
 
 class ArchiveBatchTests(unittest.TestCase):
+    def test_main_writers_share_a_non_cancelling_queue(self):
+        import yaml
+        folder = Path(__file__).resolve().parents[2]/".github/workflows"
+        for name in ("ingest-local-data", "rebuild-indexes"):
+            config = yaml.safe_load((folder/(name+".yml")).read_text())
+            self.assertEqual(config["concurrency"], {
+                "group":"ingest-local-data","cancel-in-progress":False,"queue":"max"
+            })
+
     def test_classification(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

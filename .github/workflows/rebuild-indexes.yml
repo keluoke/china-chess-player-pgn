@@ -48,8 +48,11 @@ permissions:
   actions: write
 
 concurrency:
-  group: rebuild-indexes
+  # Both writers push immutable snapshots to main without rebasing.
+  # Ingest only dispatches builds, never waits for them in this queue.
+  group: ingest-local-data
   cancel-in-progress: false
+  queue: max
 
 jobs:
   rebuild:
