@@ -219,7 +219,7 @@ def build(root: Path, sid: str, now=None):
                       for station in y["stations"] for g in station["groups"]}
     def add(route,title,description,body,graph=None):
         if route in archive_events or route.startswith("/players/fide-"):
-            body += '<script type="module" src="/archive-entry.js?v=3cp1"></script>'
+            body += '<script type="module" src="/archive-entry.js?v=3cp2"></script>'
 
         outputs[route_file(route)] = render_page(route,title,description,body,sid,graph)
         page_specs[route]={'title':title}

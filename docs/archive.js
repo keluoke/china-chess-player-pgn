@@ -1,7 +1,7 @@
-import { part, homeFile } from "./archive/data.js";
-import { hit, candidates } from "./archive/search.js";
-import { profile, playerPath } from "./archive/player.js";
-import { roster } from "./archive/master.js";
+import { homeFile } from "./archive/data.js?v=3cp2";
+import { hit, candidates } from "./archive/search.js?v=3cp2";
+import { profile, playerPath } from "./archive/player.js?v=3cp2";
+import { roster } from "./archive/master.js?v=3cp2";
 const shell =
   '\n<header><div class="wrap nav"><a class="brand" href="#home"><span class="logo">♞</span><span>Chess<b>DB</b></span></a><nav class="menu"></nav><div class="header-links"><a href="/leaderboards">排行榜</a><a href="/brilliancies">实战妙手</a></div><button class="tag" data-click="about">数据说明　ⓘ</button></div></header>\n<main></main><footer class="bar"><nav><a href="/events">赛事与棋谱</a><a href="/leaderboards">排行榜</a><a href="/brilliancies">实战妙手</a><a href="/coverage">收录范围</a><a href="/contribute">数据纠错</a><a href="/?classic=1">经典版</a></nav><span>ChessDB　·　中国国际象棋档案</span><button data-click="about">数据说明 ↗</button></footer><dialog></dialog>\n<template id="art"><svg class="art" viewBox="0 0 490 340" fill="none" aria-hidden="true">\n<defs><linearGradient id="gold" x1="0" y1="0" x2=".89" y2=".45"><stop stop-color="#fff6db"/><stop offset=".5" stop-color="#eddaa7"/><stop offset="1" stop-color="#bb9153"/></linearGradient><linearGradient id="side"><stop stop-color="#b99153"/><stop offset="1" stop-color="#69522f"/></linearGradient><pattern id="board" width="118" height="82" patternUnits="userSpaceOnUse" patternTransform="matrix(1 .25 -1.1 .36 0 0)"><path fill="#d8e6bf" opacity=".13" d="M0 0h59v41H0zM59 41h59v41H59z"/></pattern></defs>\n<g stroke="#e0d4a9" opacity=".24"><circle cx="277" cy="184" r="151"/><circle cx="277" cy="184" r="167"/><path d="M0 184H490M277 0V340M68 308L442 0M105 0L490 302"/></g><path fill="url(#board)" d="M0 275L490 160V340H0Z"/>\n<ellipse cx="297" cy="295" rx="143" ry="18" fill="#032e26" opacity=".5"/>\n<g transform="translate(20 4)"><path fill="url(#side)" d="M190 235Q269 163 227 137L163 173L133 147L191 77L214 37L255 56Q366 61 344 227L326 255Z"/>\n<path fill="url(#gold)" d="M181 233Q184 206 220 184Q261 159 239 119Q225 141 189 147L167 166Q141 166 132 143L163 99L177 75L204 64L210 33L234 55L254 42L251 62Q342 97 314 234Z"/>\n<path d="M251 62Q348 95 314 234L278 234Q324 133 251 62" fill="#987039"/><path d="M181 233Q194 204 234 187Q271 171 239 119Q255 159 218 181Q184 202 181 233" fill="#fffae1"/>\n<path d="M189 96L212 85L201 100Z M144 142L155 137L150 146Z" fill="#694923"/><path stroke="#ffedc6" stroke-width="3" d="M166 102L136 144M178 77L203 67M266 65Q343 94 327 207"/>\n<path d="M172 230H325L333 248H165Z" fill="url(#gold)"/><path d="M165 248H333L324 258H175Z" fill="url(#side)"/><path d="M175 258H324L349 281H149Z" fill="url(#gold)"/><path d="M149 281H349V292H149Z" fill="url(#side)"/><path stroke="#fff1cb" stroke-width="3" d="M154 279H345M176 232H323"/></g></svg></template>\n';
 // All roster keys are stable FIDE IDs or isolated tournament/slot keys.
@@ -20,6 +20,7 @@ let main,
   G,
   lookupToken = 0,
   resultCount = 0,
+  eventTotal = 0,
   homeData,
   routeToken = 0;
 const profiles = Object.create(null),
@@ -330,7 +331,7 @@ function home() {
     ]) +
     "</section>";
 }
-function find(m, q) {
+function find(m, q, defer = false) {
   mode = m;
   Q = q;
   site = "全部分站";
@@ -366,23 +367,43 @@ function find(m, q) {
           "</a>",
       ) +
       '<button class="mut" data-click="clear">清除</button></div>';
-  lookup();
+  if (!defer) lookup();
 }
 async function lookup(requested = 20) {
   const token = ++lookupToken,
     q = Q,
     screen = routeToken;
-  limit = 20;
   const result = $("#results");
   result.setAttribute("aria-busy", "true");
+  history.replaceState(
+    null,
+    "",
+    "#find/" +
+      mode +
+      "/" +
+      encodeURIComponent(Q) +
+      "/" +
+      encodeURIComponent(yr) +
+      "/" +
+      encodeURIComponent(site),
+  );
+
   try {
-    const [{ rows: matches, count }, catalog] = await Promise.all([
-      candidates(
-        q,
-        requested === 20 && yr === "全部年份" && site === "全部分站",
-      ),
-      part("events"),
-    ]);
+    const year = yr === "全部年份" ? "" : String(yr);
+    const stationName = site === "全部分站" ? "" : site;
+    const local = stations.filter(
+      (s) =>
+        (!year || s.y == year) &&
+        (!stationName || s.s === stationName) &&
+        hit(s.key, q),
+    );
+    const filter = [year, stationName].filter(Boolean).join("/");
+    const {
+      rows: matches,
+      count,
+      catalog,
+      eventCount,
+    } = await candidates(q, filter, mode, requested, local.length);
     if (token !== lookupToken || screen !== routeToken || Q !== q) return;
     limit = requested;
     const profileList = matches.map(
@@ -398,31 +419,17 @@ async function lookup(requested = 20) {
         played,
       }),
     );
-    let suitable = (g) =>
-      (yr == "全部年份" || g.y == yr) && (site == "全部分站" || g.s == site);
-    people = profileList.filter(
-      (h) =>
-        (yr == "全部年份" && site == "全部分站") ||
-        h.rows.some((r) => suitable(r.g)) ||
-        (site == "全部分站" && h.played.includes(String(yr))),
-    );
-    resultCount = count ?? people.length;
-    if (Q.trim()) {
-      const exact = (h) => h.i === Q.trim() || h.raw === Q.trim();
-      people.sort((a, b) => Number(exact(b)) - Number(exact(a)));
-    }
-    events = stations.filter((s) => suitable(s) && hit(s.key, Q));
-    if (site == "全部分站")
-      events.push(
-        ...catalog.map(eventRow).filter((e) => suitable(e) && hit(e.key, Q)),
-      );
+    people = profileList;
+    resultCount = count;
+    events = local.concat(catalog.map(eventRow));
+    eventTotal = eventCount;
     $("#modes").innerHTML =
       '<div class="tabs">' +
       join(
         [
           ["all", "全部"],
           ["players", "棋手 " + num(resultCount)],
-          ["events", "赛事 " + events.length],
+          ["events", "赛事 " + eventTotal],
         ],
         ([m, l]) =>
           '<button class="' +
@@ -434,25 +441,13 @@ async function lookup(requested = 20) {
           "</button>",
       ) +
       "</div>";
-    history.replaceState(
-      null,
-      "",
-      "#find/" +
-        mode +
-        "/" +
-        encodeURIComponent(Q) +
-        "/" +
-        encodeURIComponent(yr) +
-        "/" +
-        encodeURIComponent(site),
-    );
     listResults();
   } catch (e) {
     if (token === lookupToken && screen === routeToken)
       result.innerHTML = failure();
     console.error(e);
   } finally {
-    if (token === lookupToken) result.removeAttribute("aria-busy");
+    if (token === lookupToken) result.setAttribute("aria-busy","false");
   }
 }
 function listResults() {
@@ -467,14 +462,14 @@ function listResults() {
       '<section class="panel"><div class="bar"><h2>' +
       (pp ? "棋手" : "赛事") +
       " · " +
-      num(pp ? resultCount : arr.length) +
+      num(pp ? resultCount : eventTotal) +
       "</h2><small>" +
       (pp ? "含独立参赛记录" : "含其他赛事档案") +
       "</small></div>" +
       join(arr.slice(0, ln), (v) =>
         pp ? playerRow(v) : v.list ? stationRow(v) : externalEvent(v),
       ) +
-      ((pp ? resultCount : arr.length) > ln
+      ((pp ? resultCount : eventTotal) > ln
         ? '<button class="row link" data-click="' +
           (ln === 4 ? "mode:" + k : "more") +
           '">查看更多 ↓</button>'
@@ -485,7 +480,7 @@ function listResults() {
     html ||
     empty(
       "没有找到匹配项" +
-        (people.length || events.length
+        (resultCount || eventTotal
           ? "，请切换到「全部」查看其他结果"
           : "，请更换关键词或清空筛选"),
     );
@@ -1160,7 +1155,7 @@ async function route() {
   window.scrollTo(0, 0);
   try {
     if (k == "find") {
-      find(a, b || "");
+      find(a, b || "", Boolean(c));
       if (c) {
         let filters = main.querySelectorAll("select");
         if (years.includes(Number(c))) yr = c;
@@ -1242,12 +1237,7 @@ async function start() {
       mode = v;
       lookup();
     },
-    more: () => {
-      if (resultCount > people.length && mode !== "events")
-        return lookup(limit + 30);
-      limit += 30;
-      listResults();
-    },
+    more: () => lookup(limit + 30),
     expand: (el, n) => expand(el, +n),
     chart: (el, j) => chart(+j),
     query: (el) => {

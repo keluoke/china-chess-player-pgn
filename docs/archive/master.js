@@ -1,4 +1,4 @@
-import { part } from "./data.js";
+import { part } from "./data.js?v=3cp2";
 export async function roster(g, profiles, register, esc) {
   if (g.r) return;
   const [rounds, rows] = await part("g" + g.t);

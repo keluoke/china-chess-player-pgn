@@ -1,0 +1,36 @@
+name: Flush queued tournament batches
+on:
+  schedule:
+    - cron: '10,40 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: flush-tournament-batches
+  cancel-in-progress: false
+jobs:
+  flush:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: |
+            .github/maintenance
+            .github/actions/dispatch-workflow
+      - name: Inspect pending inputs and rebuild boundary
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/maintenance/batches.py check
+      - name: Dispatch only a due batch
+        if: steps.plan.outputs.action == 'dispatch'
+        uses: ./.github/actions/dispatch-workflow
+        with:
+          workflow: rebuild-indexes.yml
+          workflow_inputs: >-
+            {"target_sha":"${{ steps.plan.outputs.target }}"}
+          token: ${{ github.token }}

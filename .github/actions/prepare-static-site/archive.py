@@ -126,15 +126,6 @@ def slot(text, size):
     return value
 
 
-def search_slots(key):
-    # A query can start anywhere in any alias. Index all possible anchors.
-    key = re.sub(r"[\s·年]", "", key.lower())
-    return {slot(key[i:i+n], 2048) for i in range(len(key))
-            for n in range(1, min(3, len(key)-i)+1)
-            if (n == 1 and not key[i].isascii()) or
-            (key[i:i+n].isascii() and (n == 3 or (n == 2 and not key[i:i+n].isdigit())))}
-
-
 def publish(folder, home, groups, players, events, history, pairings):
     from collections import Counter, defaultdict
     import hashlib
@@ -153,13 +144,7 @@ def publish(folder, home, groups, players, events, history, pairings):
             rows[p[3]].append([g["t"],p])
         save("g"+g["t"], [pairings[g["t"]], [[p, *players[p[3]][:2]] for p in g["p"]]])
     details = defaultdict(dict)
-    search = defaultdict(list)
-    previews = {}
-    def preview(term, item):
-        top = previews.setdefault(term, [0, []])
-        top[0] += 1
-        if len(top[1]) < 20:
-            top[1].append(item)
+    records = []
     event_map = {str(e[0]):e for e in events}
     def order(key):
         p = players[key]
@@ -175,25 +160,12 @@ def publish(folder, home, groups, players, events, history, pairings):
                                       [event_map[str(r[0])] for r in games]]
         item = [key,raw,fields[2][-1][1] if fide else None,fields[3] if fide else "",
                 counts[raw], [r[0] for r in rows[key]], sorted({str(r[1])[:4] for r in games})]
-        clean = re.sub(r"[\s·年]", "", (raw+" "+alias+" "+key).lower())
-        preview("",item)
-        for term in set(re.findall(r"(?=([a-z0-9]))", clean)+re.findall(r"(?=([a-z0-9]{2,3}))", clean)+
-                        re.findall(r"(?=([a-z0-9]{2}))", clean)):
-            preview(term,item)
-        search["browse"].append(item)
-        search["short"].append(item+[alias])
-        for bucket in search_slots(raw+" "+alias+" "+key):
-            search[str(bucket)].append(item+[alias])
+        records.append((item,alias))
     for n, data in details.items():
         save("p"+str(n),data)
-    save("events",events)
+    from search_index import publish_search
+    publish_search(save, slot, records, events, groups)
     save("home",home)
-    for name, data in search.items():
-        save("s"+name,data)
-    # Retain previews only where fetching every match would dominate typing.
-    for term, summary in previews.items():
-        if len(term) < 2 or term.isdigit() and len(term)==2 or summary[0] >= 1200:
-            save("top"+term,summary)
     save("index",refs.copy())
     manifest = dict(snapshot=home["snapshot"],home=refs["home"],index=refs["index"])
     (folder/"manifest.json").write_text(json.dumps(manifest,separators=(",",":")))

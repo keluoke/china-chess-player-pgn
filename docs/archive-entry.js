@@ -18,5 +18,5 @@ if (root && legacy) {
     : "/app.js?v=20261213-review";
   document.body.append(entry);
 } else if (!legacy) {
-  import("./archive.js?v=3cp1").catch(console.error);
+  import("./archive.js?v=3cp2").catch(console.error);
 }

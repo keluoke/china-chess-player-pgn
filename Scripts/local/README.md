@@ -256,8 +256,14 @@ runs/<run-id>/
    `RELEASE_BASE_CONFLICT` 整包隔离且不修改 worktree/index。检查通过后才应用
    manifest 文件清单，并在 job summary 写入 run-id / source SHA / baseline /
    main commit 的 receipt；
-9. Actions 离线重建索引和部署。ingest 必须把实际推入 main 的提交 SHA 作为
-   `target_sha` 传给 rebuild；rebuild 精确检出并核对该提交。构建期间 main 若有
+9. Actions 离线重建索引和部署。逐批校验并提交后，用提交正文 Archive-Batch 标记时效。
+   正在进行、当天结束、日期不明、混合更新或注册表变更立即传实际 main SHA 给 rebuild。
+   七天内的完赛记录等待 30 分钟，历史补录在北京时间 02:00、14:00 到期。
+   flush-archive.yml 每小时第 10 和 40 分钟及后续延迟入库时检查到期队列，
+   GitHub 调度延迟会影响实际时间。只改投递清单不触发重建。一次构建纳入所有已验证输入。
+   以最近的 Rebuild derived indexes 提交为边界，不依赖运行器临时文件。
+   紧急纠错可手动执行 rebuild-indexes.yml，传递最新 main 的 `target_sha`。
+   rebuild 精确检出并核对当时最新且包含目标的提交。构建期间 main 若有
    更新，派生快照禁止 rebase 到新输入后继续发布，必须 fail-closed 并由新提交的
    rebuild 接管。`docs/data/snapshot.json` 同时记录本次
    实际输入提交 `inputCommit`。回执沿该提交可达的 local-release-manifest 历史

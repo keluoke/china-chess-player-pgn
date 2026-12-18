@@ -12,7 +12,6 @@ export async function part(key) {
     key === "home" || key === "index" ? await manifest : await part("index")
   )[key];
   if (!ref) {
-    if (key.startsWith("s")) return [];
     throw Error("Archive unavailable");
   }
   const [digest] = ref;
@@ -25,7 +24,12 @@ export async function part(key) {
         throw e;
       }),
     );
-    if (pending.size > 20) pending.delete(pending.keys().next().value);
+    if (pending.size > 64) {
+      const old = Array.from(pending.keys()).find(
+        (k) => !["home", "index", "search"].includes(k),
+      );
+      pending.delete(old);
+    }
   }
   return pending.get(key);
 }
@@ -34,10 +38,4 @@ export async function homeFile() {
   if (home.snapshot !== (await manifest).snapshot)
     throw Error("Snapshot mismatch");
   return home;
-}
-export async function smallest(keys) {
-  const files = await part("index");
-  return keys.reduce((a, b) =>
-    (files[a]?.[1] || 0) <= (files[b]?.[1] || 0) ? a : b,
-  );
 }

@@ -127,8 +127,11 @@ jobs:
           while IFS= read -r path; do
             [ -n "$path" ] && paths+=("$path")
           done < "$RUNNER_TEMP/local-release-paths.txt"
+          batch="$(python3 .github/maintenance/batches.py classify)"
+          echo "batch=$batch" >> "$GITHUB_OUTPUT"
+          message="$(printf 'Ingest validated local release %s\n\nArchive-Batch: %s' "${{ steps.apply.outputs.run_id }}" "$batch")"
           bash Scripts/ci_commit_push.sh \
-            "Ingest validated local release ${{ steps.apply.outputs.run_id }}" \
+            "$message" \
             "${paths[@]}"
           echo "main_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -148,14 +151,22 @@ jobs:
             echo "| baseline paths verified | \`${{ steps.apply.outputs.baseline_verified || '0' }}\` |"
             echo "| idempotent paths | \`${{ steps.apply.outputs.idempotent_paths || '0' }}\` |"
             echo "| main commit | \`${{ steps.commit.outputs.main_sha || 'n/a' }}\` |"
+            echo "| batch | ${{ steps.commit.outputs.batch }} |"
             echo "| committed | \`${{ steps.commit.outputs.committed || 'false' }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Trigger index rebuild + deploy
-        if: steps.commit.outputs.committed == 'true'
+        if: steps.commit.outputs.committed == 'true' && steps.commit.outputs.batch == 'immediate'
         uses: ./.github/actions/dispatch-workflow
         with:
           workflow: rebuild-indexes.yml
           workflow_inputs: >-
             {"target_sha":"${{ steps.commit.outputs.main_sha }}"}
+          token: ${{ github.token }}
+
+      - name: Check due batches on later ingests as a schedule fallback
+        if: steps.commit.outputs.committed == 'true' && steps.commit.outputs.batch != 'immediate'
+        uses: ./.github/actions/dispatch-workflow
+        with:
+          workflow: flush-archive.yml
           token: ${{ github.token }}
