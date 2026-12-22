@@ -27,16 +27,51 @@ def load_date_corrections(root: Path) -> dict:
     for item_id, row in rows.items():
         if (not re.fullmatch(r"br-[0-9a-f]{64}", item_id)
                 or not isinstance(row, dict)
-                or set(row) != {"from", "to", "archiveSha256"}
-                or not all(isinstance(v, str) for v in row.values())
+                or set(row) not in ({"from", "to", "archiveSha256"}, {"from", "to", "archiveSha256", "previousBroadcast"})
+                or not all(isinstance(row[k], str) for k in ("from", "to", "archiveSha256"))
                 or not re.fullmatch(r"[0-9a-f]{64}", row["archiveSha256"])
                 or row["from"] == row["to"]
                 or any(not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", row[k]) for k in ("from", "to"))):
             raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
+        if "previousBroadcast" in row:
+            previous = row["previousBroadcast"]
+            if (not isinstance(previous, dict)
+                    or set(previous) != {"asset", "gameIndex", "archiveSha256"}
+                    or not isinstance(previous["asset"], str)
+                    or not re.fullmatch(r"docs/data/bulk/youth/pgn/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.pgn", previous["asset"])
+                    or type(previous["gameIndex"]) is not int or previous["gameIndex"] < 0
+                    or not isinstance(previous["archiveSha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", previous["archiveSha256"])):
+                raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
     return rows
 
 
-def apply_reviewed_date(item: dict, matches: dict[str, str], correction: dict) -> None:
+def verify_previous_broadcast(root: Path | None, item: dict, proof: dict, previous_date: str) -> bool:
+    if root is None:
+        return False
+    asset = root.resolve() / proof["asset"]
+    if asset.resolve() != asset.absolute() or not asset.is_file():
+        return False
+    games = pgn_helper.split_pgn_games(asset.read_text(encoding="utf-8"))
+    index = proof["gameIndex"]
+    if not 0 <= index < len(games):
+        return False
+    raw = games[index]
+    if pgn_helper.stable_game_hash(raw) != proof["archiveSha256"]:
+        return False
+    game = chess.pgn.read_game(io.StringIO(raw))
+    if game is None or game.errors:
+        return False
+    canonical = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
+    return (game.headers.get("Date") == previous_date
+            and game.headers.get("BroadcastURL", "").startswith("https://lichess.org/broadcast/")
+            and pgn_helper.game_fingerprint(canonical) == item["game"]["fingerprint"]
+            and game.board().fen() == item["game"]["initialFen"]
+            and [move.uci() for move in game.mainline_moves()] == item["game"]["movesUci"]
+            and game.headers.get("Result") == item["game"]["result"])
+
+
+def apply_reviewed_date(item: dict, matches: dict[str, str], correction: dict, *, root: Path | None = None) -> None:
     """Verify both dates from the exact original, then run the normal rebind gate."""
     expected = correction["archiveSha256"]
     raw = matches.get(expected)
@@ -45,7 +80,13 @@ def apply_reviewed_date(item: dict, matches: dict[str, str], correction: dict) -
             or when not in (correction["from"], correction["to"])):
         raise ValueError(f"BRILLIANCY_ARCHIVE_DATE_PROOF_MISMATCH: {item['id']}")
     headers = pgn_helper.pgn_headers(raw)
-    if headers.get("EventDate") != correction["from"] or headers.get("Date") != correction["to"]:
+    previous = correction.get("previousBroadcast")
+    if previous is not None:
+        date_proof = (headers.get("EventDate") == correction["to"]
+                      and verify_previous_broadcast(root, item, previous, correction["from"]))
+    else:
+        date_proof = headers.get("EventDate") == correction["from"]
+    if not date_proof or headers.get("Date") != correction["to"]:
         raise ValueError(f"BRILLIANCY_ARCHIVE_DATE_PROOF_MISMATCH: {item['id']}")
     proposed = {**item, "event": {**item["event"], "date": correction["to"]}}
     if choose_game(proposed, matches) != expected:

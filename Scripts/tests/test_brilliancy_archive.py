@@ -65,4 +65,33 @@ class BrilliancyArchiveTests(unittest.TestCase):
         apply_reviewed_date(candidate, {digest: raw}, proof)
 
 
+    def test_reviewed_date_cross_archive_requires_exact_broadcast_proof(self):
+        raw = ('[Event "Synthetic"]\n[EventDate "2026.01.02"]\n[Date "2026.01.02"]\n'
+               '[White "Alpha"]\n[Black "Beta"]\n[Result "*"]\n\n1. e4 e5 *')
+        previous = (raw.replace('2026.01.02', '2026.01.01')
+                    .replace('[Result', '[BroadcastURL "https://lichess.org/broadcast/example"]\n[Result'))
+        canonical = chess.pgn.read_game(io.StringIO(raw)).accept(
+            chess.pgn.StringExporter(headers=True, variations=False, comments=False))
+        item = {'id': 'br-fixture', 'event': {'date': '2026.01.01'},
+                'game': {'fingerprint': game_fingerprint(canonical), 'id': 'previous',
+                         'initialFen': chess.Board().fen(), 'movesUci': ['e2e4', 'e7e5'], 'result': '*'}}
+        digest = stable_game_hash(raw)
+        asset = 'docs/data/bulk/youth/pgn/U10/fixture.pgn'
+        proof = {'from': '2026.01.01', 'to': '2026.01.02', 'archiveSha256': digest,
+                 'previousBroadcast': {'asset': asset, 'gameIndex': 0, 'archiveSha256': stable_game_hash(previous)}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / asset
+            path.parent.mkdir(parents=True)
+            path.write_text(previous.replace('e4 e5', 'd4 d5'))
+            with self.assertRaisesRegex(ValueError, 'PROOF_MISMATCH'):
+                apply_reviewed_date(item, {digest: raw}, proof, root=root)
+            self.assertEqual(item['event']['date'], '2026.01.01')
+            path.write_text(previous)
+            apply_reviewed_date(item, {digest: raw}, proof, root=root)
+        self.assertEqual(item['event']['date'], '2026.01.02')
+        self.assertEqual(item['game']['id'], digest)
+        self.assertEqual(item['game']['movesUci'], ['e2e4', 'e7e5'])
+
+
 if __name__=='__main__':unittest.main()

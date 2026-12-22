@@ -440,7 +440,7 @@ def build(root: pathlib.Path = ROOT, sid: Optional[str] = None,
                 global_archive_cache = brilliancy_archive.matching_games(root, wanted_fingerprints, archive_games)
             matches = global_archive_cache.get(item["game"]["fingerprint"], {})
         if b_id in date_corrections:
-            brilliancy_archive.apply_reviewed_date(item, matches, date_corrections[b_id])
+            brilliancy_archive.apply_reviewed_date(item, matches, date_corrections[b_id], root=root)
         if matches and item["game"]["id"] not in matches:
             item["game"]["id"] = brilliancy_archive.choose_game(item, matches)
         if matches:
