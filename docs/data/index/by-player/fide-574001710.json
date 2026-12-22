@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261221T222812Z-78d5241c",
-  "generatedAt": "2026-12-21T22:36:13+00:00",
+  "snapshotId": "20261222T084900Z-05b51556",
+  "generatedAt": "2026-12-22T08:56:58+00:00",
   "player": {
     "fideID": "574001710",
     "id": "fide-574001710",
@@ -20,17 +20,17 @@
     ]
   },
   "totals": {
-    "games": 1,
-    "archivedGames": 1,
-    "playableGames": 1,
+    "games": 2,
+    "archivedGames": 2,
+    "playableGames": 2,
     "excludedGames": 0,
-    "events": 1,
-    "pgnEvents": 1,
-    "participationEvents": 0,
+    "events": 2,
+    "pgnEvents": 2,
+    "participationEvents": 1,
     "packages": 2,
-    "bytes": 7392,
+    "bytes": 8758,
     "stages": {
-      "U10": 1
+      "U10": 2
     }
   },
   "packages": [
@@ -38,13 +38,13 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-574001710/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/87/872a6f28913ae8d639f6754bbf0797abba255aaad7400814ed12dfb54236a752.pgn",
-      "objectPath": "data/pgn/objects/sha256/87/872a6f28913ae8d639f6754bbf0797abba255aaad7400814ed12dfb54236a752.pgn",
-      "gameCount": 1,
-      "pgnBytes": 3696,
-      "sha256": "872a6f28913ae8d639f6754bbf0797abba255aaad7400814ed12dfb54236a752",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/ca/caf7f95542087986b5672435eb1564b548247ed4343ba8294538749f55c6ce30.pgn",
+      "objectPath": "data/pgn/objects/sha256/ca/caf7f95542087986b5672435eb1564b548247ed4343ba8294538749f55c6ce30.pgn",
+      "gameCount": 2,
+      "pgnBytes": 4379,
+      "sha256": "caf7f95542087986b5672435eb1564b548247ed4343ba8294538749f55c6ce30",
       "stages": {
-        "U10": 1
+        "U10": 2
       },
       "sources": [
         "Lichess Broadcasts"
@@ -54,13 +54,13 @@
       "id": "U10",
       "label": "U10 PGN",
       "pgnPath": "data/pgn/by-player/fide-574001710/U10.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/5b/5b8f6117d4be81fbf553b19043b16d818c816e8e4199187e7fbc7cfbfd1db770.pgn",
-      "objectPath": "data/pgn/objects/sha256/5b/5b8f6117d4be81fbf553b19043b16d818c816e8e4199187e7fbc7cfbfd1db770.pgn",
-      "gameCount": 1,
-      "pgnBytes": 3696,
-      "sha256": "5b8f6117d4be81fbf553b19043b16d818c816e8e4199187e7fbc7cfbfd1db770",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/ab/ab534790c113ce8ec29c5537cb40bbc605b4f44998c017c09323bb99d82beaa7.pgn",
+      "objectPath": "data/pgn/objects/sha256/ab/ab534790c113ce8ec29c5537cb40bbc605b4f44998c017c09323bb99d82beaa7.pgn",
+      "gameCount": 2,
+      "pgnBytes": 4379,
+      "sha256": "ab534790c113ce8ec29c5537cb40bbc605b4f44998c017c09323bb99d82beaa7",
       "stages": {
-        "U10": 1
+        "U10": 2
       },
       "sources": [
         "Lichess Broadcasts"
@@ -68,6 +68,22 @@
     }
   ],
   "events": [
+    {
+      "id": "chess-results:1477447",
+      "source": "",
+      "name": "10th Eastern Asia Youth Chess Championship 2026 - B10",
+      "date": "2026-08-22",
+      "tournamentID": "1477447",
+      "canonicalEventID": null,
+      "stage": "U10",
+      "naturalStage": "U10",
+      "eventStage": "",
+      "gameCount": 1,
+      "results": {
+        "0-1": 1
+      },
+      "nameTranslationPending": true
+    },
     {
       "id": "ev-17458358cdad95fc",
       "source": "Lichess Broadcasts",
@@ -86,6 +102,33 @@
     }
   ],
   "games": [
+    {
+      "id": "8de290c74d1d169b50a8f67d93e46c5529d0d8e52dcfcac4ec1c23282815dacc",
+      "event": "10th Eastern Asia Youth Chess Championship 2026 - B10",
+      "date": "2026-08-22",
+      "white": "Zhuo, Shuhong",
+      "black": "Meiyazhagan, Kaviinayan",
+      "result": "0-1",
+      "round": "3",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "white",
+      "rank": "18",
+      "tournamentID": "1477447",
+      "sourcePgnPath": "api/event-pgn?tnr=1477447&sha=c7d211e27d4e16ab",
+      "sha256": "8de290c74d1d169b50a8f67d93e46c5529d0d8e52dcfcac4ec1c23282815dacc",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 58,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "17a8ea7db6e7d4ba17fe49a7724f258145e258f4327a45478357fe8ca83ab2ae",
       "event": "10th Eastern Asia Youth Chess Championships 2026 | Classical | B10",
