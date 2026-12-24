@@ -1799,6 +1799,21 @@ function pgnViewerBlock(player, info) {
   const black = displayText(game.headers.Black ?? "黑方");
   const result = displayText(game.headers.Result ?? "*") + (game.headers.ResultStatus === "disputed" ? " · 比分待核" : "");
   const gameInfo = viewerGameInfo(game);
+  const canReview = Boolean(game.pgn && ["1-0", "0-1", "1/2-1/2"].includes(game.headers.Result) && game.headers.ResultStatus !== "disputed");
+  let reviewHref = "";
+  if (canReview) {
+    const orientation = state.viewer.orientation || preferredBoardOrientation(player, game);
+    const params = new URLSearchParams({
+      pgn: game.pgn,
+      source: "chessdb",
+      overview: "1",
+      orientation: orientation === "black" ? "black" : "white"
+    });
+    if (window.location?.origin === "https://db.chessdiff.com") {
+      params.set("dbReturn", window.location.href);
+    }
+    reviewHref = `https://chessdiff.com/analysis/#${params.toString()}`;
+  }
 
   return `
     <section class="pgn-viewer" aria-label="${escapeAttribute(title)}">
@@ -1810,11 +1825,12 @@ function pgnViewerBlock(player, info) {
         <button class="tool-button viewer-flip" type="button" id="viewerFlip" title="翻转棋盘" aria-label="翻转棋盘">↕</button>
       </div>
 
-      <a class="pgn-download-link" href="${escapeAttribute(viewer.pgnPath)}" download="${escapeAttribute(downloadName)}">${escapeHTML(downloadText)}</a>
-
-      ${game.pgn && ["1-0", "0-1", "1/2-1/2"].includes(game.headers.Result) && game.headers.ResultStatus !== "disputed"
-        ? `<a class="pgn-download-link" rel="noopener noreferrer nofollow" target="_blank" href="https://chessdiff.com/analysis/#${escapeAttribute(new URLSearchParams({ pgn: game.pgn, source: "chessdb" }).toString())}">用 ChessDiff 复盘本局</a>`
-        : ""}
+      <div class="pgn-viewer-actions">
+        ${reviewHref
+          ? `<a class="pgn-download-link pgn-review-link" rel="noopener noreferrer nofollow" target="_blank" href="${escapeAttribute(reviewHref)}">用 ChessDiff 复盘本局</a>`
+          : ""}
+        <a class="pgn-download-link" href="${escapeAttribute(viewer.pgnPath)}" download="${escapeAttribute(downloadName)}">${escapeHTML(downloadText)}</a>
+      </div>
 
       <form id="viewerFilterForm" class="viewer-select"><label for="viewerFilter">筛选棋谱</label><input id="viewerFilter" type="search" value="${escapeAttribute(state.viewer.query || "")}" placeholder="棋手 / 对手 / 年份 / 组别 / 轮次 / 结果 / ECO"><button type="submit">筛选</button><span>${matchingGames.length} 局符合条件</span></form>
       ${matchingGames.length ? `

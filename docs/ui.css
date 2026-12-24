@@ -269,3 +269,34 @@ table.events-table { min-width: 640px; font-size: 13px; background: var(--panel)
   .landing:not(.landing-active) .hero-search-box input::placeholder { font-size: 13px; }
   .hero-description { text-wrap: balance; }
 }
+
+.pgn-viewer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pgn-review-link {
+  color: #fff;
+  background: var(--brand-navy);
+  border-color: var(--brand-navy);
+}
+
+.pgn-review-link:hover {
+  color: #fff;
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+:root[data-theme="dark"] .pgn-review-link {
+  color: #151c24;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+:root[data-theme="dark"] .pgn-review-link:hover {
+  color: #151c24;
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
