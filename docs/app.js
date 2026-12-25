@@ -503,6 +503,7 @@ function initialize() {
   window.addEventListener("popstate", event => {
     const fideID = initialSelectedPlayerID();
     state.eventFocus = initialEventFocus();
+    state.gameFocus = initialGameFocus();
     state.selectedFideID = players.some(player => playerKey(player) === fideID) ? fideID : null;
     state.selectedEventID = state.selectedFideID ? null : initialSelectedEventID();
     state.query = String(event.state?.query || new URLSearchParams(location.search).get("q") || "");
@@ -966,7 +967,22 @@ function renderEvent() {
   const sections = (parent?.sections ?? []).map(id=>findCatalogEvent(id)).filter(Boolean);
   const viewerIdentity = eventViewerPlayer(event);
   if (eventArchive && state.viewer.fideID !== viewerIdentity.fideID) {
-    state.viewer = {fideID:viewerIdentity.fideID,pgnPath:eventArchive.pgnPath,packageLabel:"赛事棋谱",packageGameCount:eventArchive.gameCount,visible:true,status:"idle",gameIndex:0,orientation:"",error:"",autoplay:false};
+    const gameFocus = state.gameFocus && !state.gameFocus.applied ? state.gameFocus : null;
+    state.viewer = {
+      fideID: viewerIdentity.fideID,
+      pgnPath: eventArchive.pgnPath,
+      packageLabel: "赛事棋谱",
+      packageGameCount: eventArchive.gameCount,
+      targetGameId: gameFocus?.gameId || "",
+      targetPly: gameFocus?.ply ?? null,
+      visible: true,
+      status: "idle",
+      gameIndex: 0,
+      orientation: "",
+      error: "",
+      autoplay: false
+    };
+    if (gameFocus) gameFocus.applied = true;
   }
   const archivedGameCount = eventArchive?.gameCount || Number(event.gameCount || 0);
   const coverageLabel = completenessLabel(event, eventDetail);
@@ -1504,27 +1520,11 @@ function requestPGNViewer(player, info) {
   if (cached) {
     if (state.viewer.targetGameId) {
       const targetId = state.viewer.targetGameId.toLowerCase().replace(/^fp:/, "");
-      if (!staticPlayerCache.has(fideID)) {
-        requestStaticPlayerDetail(player).then(() => {
-          if (state.viewer.fideID === fideID && state.viewer.pgnPath === pgnPath) {
-            const idx = findTargetGameIndex(fideID, cached.games, targetId);
-            if (idx >= 0) {
-              state.viewer.gameIndex = idx;
-              state.viewer.status = "loaded";
-            } else {
-              console.error(`Target game ID ${state.viewer.targetGameId} not matched in player archive.`);
-              state.viewer.status = "error";
-              state.viewer.error = `未能找到指定棋局 (${state.viewer.targetGameId})`;
-            }
-            renderViewerTarget(fideID);
-          }
-        });
-        return;
-      }
       const idx = findTargetGameIndex(fideID, cached.games, targetId);
       if (idx >= 0) {
         state.viewer.gameIndex = idx;
         state.viewer.status = "loaded";
+        state.viewer.focusApplied = true;
       } else {
         console.error(`Target game ID ${state.viewer.targetGameId} not matched in player archive.`);
         state.viewer.status = "error";
@@ -1578,23 +1578,19 @@ function requestPGNViewer(player, info) {
       if (state.viewer.fideID === fideID && state.viewer.pgnPath === pgnPath) {
         if (state.viewer.targetGameId) {
           const targetId = state.viewer.targetGameId.toLowerCase().replace(/^fp:/, "");
-          return requestStaticPlayerDetail(player).then(() => {
-            if (state.viewer.fideID !== fideID || state.viewer.pgnPath !== pgnPath) return;
-            const idx = findTargetGameIndex(fideID, games, targetId);
-            if (idx >= 0) {
-              state.viewer.gameIndex = idx;
-              state.viewer.status = "loaded";
-            } else {
-              console.error(`Target game ID ${state.viewer.targetGameId} not matched in player archive.`);
-              state.viewer.status = "error";
-              state.viewer.error = `未能找到指定棋局 (${state.viewer.targetGameId})`;
-              renderViewerTarget(fideID);
-              return;
-            }
+          const idx = findTargetGameIndex(fideID, games, targetId);
+          if (idx >= 0) {
+            state.viewer.gameIndex = idx;
+            state.viewer.status = "loaded";
             state.viewer.focusApplied = true;
             state.viewer.orientation = preferredBoardOrientation(player, games[state.viewer.gameIndex]);
-            renderViewerTarget(fideID);
-          });
+          } else {
+            console.error(`Target game ID ${state.viewer.targetGameId} not matched in player archive.`);
+            state.viewer.status = "error";
+            state.viewer.error = `未能找到指定棋局 (${state.viewer.targetGameId})`;
+          }
+          renderViewerTarget(fideID);
+          return;
         }
         if (state.viewer.focusRound) {
           state.viewer.gameIndex = focusedGameIndex(games, state.viewer.focusRound, state.viewer.focusBoard);
@@ -1674,7 +1670,9 @@ function ensureFocusedGameViewer(player, info) {
   if (!focus || focus.applied || !info) return;
   const packages = pgnPackages(info);
   if (!packages.length) return;
-  const pkg = packages.find(p => p.id === "all") || packages[0];
+  const pkg = (focus.packageId && packages.find(p => p.id === focus.packageId))
+    || packages.find(p => p.id === "all")
+    || packages[0];
   let targetIndex = -1;
   if (focus.gameId) {
     if (Array.isArray(info.games) && info.games.length > 0) {
@@ -1800,20 +1798,7 @@ function pgnViewerBlock(player, info) {
   const result = displayText(game.headers.Result ?? "*") + (game.headers.ResultStatus === "disputed" ? " · 比分待核" : "");
   const gameInfo = viewerGameInfo(game);
   const canReview = Boolean(game.pgn && ["1-0", "0-1", "1/2-1/2"].includes(game.headers.Result) && game.headers.ResultStatus !== "disputed");
-  let reviewHref = "";
-  if (canReview) {
-    const orientation = state.viewer.orientation || preferredBoardOrientation(player, game);
-    const params = new URLSearchParams({
-      pgn: game.pgn,
-      source: "chessdb",
-      overview: "1",
-      orientation: orientation === "black" ? "black" : "white"
-    });
-    if (window.location?.origin === "https://db.chessdiff.com") {
-      params.set("dbReturn", window.location.href);
-    }
-    reviewHref = `https://chessdiff.com/analysis/#${params.toString()}`;
-  }
+  const reviewHref = canReview ? buildChessDiffReviewHref(player, game) : "";
 
   return `
     <section class="pgn-viewer" aria-label="${escapeAttribute(title)}">
@@ -1827,7 +1812,7 @@ function pgnViewerBlock(player, info) {
 
       <div class="pgn-viewer-actions">
         ${reviewHref
-          ? `<a class="pgn-download-link pgn-review-link" rel="noopener noreferrer nofollow" target="_blank" href="${escapeAttribute(reviewHref)}">用 ChessDiff 复盘本局</a>`
+          ? `<a class="pgn-download-link pgn-review-link" id="chessdiffReviewLink" rel="noopener noreferrer nofollow" target="_blank" href="${escapeAttribute(reviewHref)}">用 ChessDiff 复盘本局</a>`
           : ""}
         <a class="pgn-download-link" href="${escapeAttribute(viewer.pgnPath)}" download="${escapeAttribute(downloadName)}">${escapeHTML(downloadText)}</a>
       </div>
@@ -1905,26 +1890,100 @@ function packageCollectionLabel(item) {
   return label === "全部棋局" ? "全部棋局合集" : `${label} 棋局合集`;
 }
 
+function getCurrentViewerPly() {
+  const raw = activeLichessViewer?.curData?.()?.ply ?? state.viewer.targetPly ?? 0;
+  const ply = Number(raw);
+  return Number.isFinite(ply) && ply > 0 ? Math.floor(ply) : 0;
+}
+
+function buildViewerReturnUrl(game, ply = getCurrentViewerPly()) {
+  if (window.location?.origin !== "https://db.chessdiff.com") return "";
+  const url = new URL(window.location.href);
+  url.searchParams.set("view", "interactive");
+  if (game?.contentHash) url.searchParams.set("game", game.contentHash);
+  url.searchParams.delete("gameId");
+  if (state.viewer.packageId && state.viewer.packageId !== "all" && !String(state.viewer.fideID).startsWith("event-")) {
+    url.searchParams.set("pkg", state.viewer.packageId);
+  } else {
+    url.searchParams.delete("pkg");
+  }
+  if (ply > 0) url.searchParams.set("ply", String(ply));
+  else url.searchParams.delete("ply");
+  return url.toString();
+}
+
+function buildChessDiffReviewHref(player, game, ply = getCurrentViewerPly()) {
+  const orientation = state.viewer.orientation || preferredBoardOrientation(player, game);
+  const params = new URLSearchParams({
+    pgn: game.pgn,
+    source: "chessdb",
+    overview: "1",
+    orientation: orientation === "black" ? "black" : "white"
+  });
+  const dbReturn = buildViewerReturnUrl(game, ply);
+  if (dbReturn) params.set("dbReturn", dbReturn);
+  return `https://chessdiff.com/analysis/#${params.toString()}`;
+}
+
+function syncViewerRouteGame(game, ply = 0) {
+  if (!window.history?.replaceState || !game?.contentHash) return;
+  const url = new URL(window.location.href);
+  url.searchParams.set("game", game.contentHash);
+  url.searchParams.delete("gameId");
+  if (state.viewer.packageId && state.viewer.packageId !== "all" && !String(state.viewer.fideID).startsWith("event-")) {
+    url.searchParams.set("pkg", state.viewer.packageId);
+  } else {
+    url.searchParams.delete("pkg");
+  }
+  if (ply > 0) url.searchParams.set("ply", String(ply));
+  else url.searchParams.delete("ply");
+  window.history.replaceState(routeSnapshot(), "", url);
+}
+
+let activeViewerContext = null;
+
+function refreshChessDiffReviewLink() {
+  const link = document.querySelector("#chessdiffReviewLink");
+  if (!link || !activeViewerContext) return;
+  const { player, game } = activeViewerContext;
+  if (!game?.pgn) return;
+  link.href = buildChessDiffReviewHref(player, game, getCurrentViewerPly());
+}
+
+function scheduleRefreshChessDiffReviewLink() {
+  window.requestAnimationFrame(() => refreshChessDiffReviewLink());
+}
+
 function wirePGNViewerActions(player) {
   const viewer = state.viewer;
   const cached = getCachedPGNViewerPackage(viewer.pgnPath);
   if (!cached) return;
+  const currentGame = cached.games[clampInt(viewer.gameIndex, 0, cached.games.length - 1)];
+  activeViewerContext = currentGame ? { player, game: currentGame } : null;
 
   document.querySelector('#viewerFilterForm')?.addEventListener('submit', event=>{
     event.preventDefault();
     state.viewer.query=document.querySelector('#viewerFilter').value.trim();
     const terms=state.viewer.query.split(/\s+/).map(normalize).filter(Boolean);
     const index=cached.games.findIndex(game=>terms.every(term=>normalize(Object.values(game.headers).join(' ')).includes(term)));
-    if(index>=0)state.viewer.gameIndex=index;
+    if(index>=0) {
+      activeLichessViewer = null;
+      state.viewer.gameIndex=index;
+      state.viewer.targetGameId="";
+      state.viewer.targetPly=0;
+      syncViewerRouteGame(cached.games[index], 0);
+    }
     renderViewerTarget(player.fideID);
   });
   document.querySelector("#viewerGameSelect")?.addEventListener("change", event => {
     stopViewerAutoplay();
+    activeLichessViewer = null;
     const gameIndex = clampInt(Number(event.target.value), 0, cached.games.length - 1);
     state.viewer.gameIndex = gameIndex;
     state.viewer.targetGameId = "";
     state.viewer.targetPly = 0;
     state.viewer.orientation = preferredBoardOrientation(player, cached.games[gameIndex]);
+    syncViewerRouteGame(cached.games[gameIndex], 0);
     renderViewerTarget(player.fideID);
   });
 
@@ -1933,6 +1992,19 @@ function wirePGNViewerActions(player) {
     state.viewer.orientation = state.viewer.orientation === "black" ? "white" : "black";
     renderViewerTarget(player.fideID);
   });
+
+  const reviewLink = document.querySelector("#chessdiffReviewLink");
+  if (reviewLink) {
+    for (const evt of ["pointerdown", "click", "keydown"]) {
+      reviewLink.addEventListener(evt, refreshChessDiffReviewLink);
+    }
+  }
+  const viewerShell = document.querySelector(".lichess-viewer-shell");
+  if (viewerShell) {
+    viewerShell.addEventListener("click", scheduleRefreshChessDiffReviewLink, true);
+    viewerShell.addEventListener("pointerup", scheduleRefreshChessDiffReviewLink, true);
+    viewerShell.addEventListener("keyup", scheduleRefreshChessDiffReviewLink, true);
+  }
 }
 
 async function loadLichessViewer() {
@@ -1997,9 +2069,11 @@ function handleViewerKeyboard(event) {
     event.preventDefault();
     stopViewerAutoplay();
     activeLichessViewer.goTo("prev");
+    scheduleRefreshChessDiffReviewLink();
   } else if (event.key === "ArrowRight") {
     event.preventDefault();
     activeLichessViewer.goTo("next");
+    scheduleRefreshChessDiffReviewLink();
   } else if (event.key === " ") {
     event.preventDefault();
     toggleViewerAutoplay();
@@ -2169,6 +2243,7 @@ function selectPlayer(playerID, eventFocus = null) {
   state.selectedFideID = playerID;
   state.selectedEventID = null;
   state.eventFocus = eventFocus;
+  state.gameFocus = null;
   state.downloadStatus = "";
   const player = players.find(item => playerKey(item) === playerID);
   updateRoute(player?.fideID ? { fideID: player.fideID, eventFocus } : { playerID }, "push");
@@ -2240,10 +2315,12 @@ function initialGameFocus() {
   const params = new URLSearchParams(window.location.search);
   const rawGame = String(params.get("game") || params.get("gameId") || "").trim();
   const rawPly = params.get("ply");
+  const rawPkg = String(params.get("pkg") || "").trim();
   if (!rawGame && rawPly === null) return null;
   return {
     gameId: rawGame.replace(/^fp:/, "").toLowerCase(),
-    ply: rawPly !== null && !isNaN(parseInt(rawPly, 10)) ? parseInt(rawPly, 10) : 0,
+    ply: rawPly !== null && !isNaN(parseInt(rawPly, 10)) ? Math.max(0, parseInt(rawPly, 10)) : 0,
+    packageId: rawPkg,
     applied: false
   };
 }
@@ -2265,6 +2342,10 @@ function updateRoute({ fideID = null, playerID = null, eventID = null, eventFocu
     url.searchParams.delete("eventFocus");
     url.searchParams.delete("round");
   }
+  url.searchParams.delete("game");
+  url.searchParams.delete("gameId");
+  url.searchParams.delete("ply");
+  url.searchParams.delete("pkg");
   url.searchParams.delete("q");
   const snapshot = { ...routeSnapshot(), depth: Number(history.state?.depth || 0) + (mode === "push" ? 1 : 0) };
   window.history[mode === "push" ? "pushState" : "replaceState"](snapshot, "", url);
@@ -2282,6 +2363,7 @@ function selectEvent(eventID) {
   state.selectedEventID = routedEventID;
   state.selectedEventRound = null;
   state.eventFocus = null;
+  state.gameFocus = null;
   state.downloadStatus = "";
   updateRoute({ eventID: routedEventID }, "push");
   renderSearch();
@@ -2295,6 +2377,7 @@ function clearSelection() {
   state.selectedEventID = null;
   state.selectedEventRound = null;
   state.eventFocus = null;
+  state.gameFocus = null;
   state.downloadStatus = "";
   updateRoute({});
   renderSearch();
