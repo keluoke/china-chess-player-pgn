@@ -19,6 +19,21 @@ class CapacityTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 m.pages(now,"test")
 
+    def test_account_peak_and_unknown_recovery(self):
+        now = datetime(2026, 12, 27, 4, 5, tzinfo=m.UTC)
+        def row(hour, minute, requests):
+            return {"dimensions": {"datetimeFiveMinutes": f"2026-12-27T{hour:02}:{minute:02}:00Z"},
+                    "sum": {"requests": requests}}
+        account = {"pagesBins": [row(1, n, 3000) for n in range(0, 60, 5)],
+                   "workersBins": [row(1, 0, 272), row(3, 55, 120)],
+                   "pagesDay": [{"sum": {"requests": 65000}}],
+                   "workersDay": [{"sum": {"requests": 1000}}]}
+        with patch.object(m, "read", return_value={"data": {"viewer": {"accounts": [account]}}}):
+            quota = m.account_usage(now, "test")
+        self.assertEqual((quota["today"], quota["peakHour"], quota["latestHour"]),
+                         (66000, 36272, 120))
+        self.assertEqual(m.transitions(["unknown-account-quota"], ["critical-account-quota-peak"])["cleared"], [])
+
     def test_paginated_inventory(self):
         now=datetime.now(m.UTC)
         client=Mock()

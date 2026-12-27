@@ -101,6 +101,7 @@ def account_usage(now, token):
     reset = midnight + timedelta(days=1)
     eta = end + timedelta(minutes=minutes_left) if minutes_left is not None else None
     return {"through": stamp(end), "today": today, "latestHour": sum(windows[-12:]),
+            "limitWithinTwoHours": bool(eta and eta < reset and minutes_left <= 120),
             "peakHour": max(sum(windows[n:n+12]) for n in range(37)),
             "projectedLimitAt": stamp(eta) if eta and eta < reset else None}
 
@@ -202,7 +203,8 @@ def transitions(current, prior):
     # Don't report a recovery for metrics that could not be read.
     still_unknown = set()
     for code in prior:
-        group = "functions" if "-functions-" in code else "r2"
+        group = ("account-quota" if "-account-quota-" in code else
+                 "functions" if "-functions-" in code else "r2")
         if not code.startswith("unknown-") and "unknown-"+group in current:
             still_unknown.add(code)
     active = set(current) | still_unknown
@@ -266,6 +268,8 @@ def main():
                 quota_alerts.append("critical-" + name)
             elif value >= warning:
                 quota_alerts.append("warning-" + name)
+        if quota["limitWithinTwoHours"] and quota["today"] < 90000:
+            quota_alerts.append("warning-account-quota-forecast")
     state=transitions(failures+quota_alerts+evaluate(traffic,usage,previous),prior)
     report={"at":stamp(now),"groups":usage,**state}
     if not usage and inventory_base:
