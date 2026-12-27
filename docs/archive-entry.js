@@ -15,7 +15,7 @@ if (root && legacy) {
   entry.type = "module";
   entry.src = report
     ? "/master-series.js?v=20260916-quality"
-    : "/app.js?v=20261213-review";
+    : "/app.js?v=20261227-rendered-data";
   document.body.append(entry);
 } else if (!legacy) {
   import("./archive.js?v=3cp2").catch(console.error);

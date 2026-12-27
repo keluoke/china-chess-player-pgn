@@ -11,6 +11,7 @@ import time
 
 ORIGIN = "https://data.chessdb.aigclabs.cc"
 PREFIX = "data/site/v1/sha256"
+RENDERED_PREFIX = "data/site/rendered/v1/sha256"
 BUCKET = "chess-data"
 EVENTS = "data/index/event-details"
 PLAYERS = "data/index/by-player-buckets"
@@ -81,6 +82,7 @@ def pack(site, staging):
     tokens = {}
     maps = [{} for _ in range(SHARDS)]
     staging.mkdir(parents=True, exist_ok=False)
+    (staging/"rendered").mkdir()
     for path, expected in sorted(files.items()):
         data = (site/path).read_bytes()
         raw = sha(data)
@@ -97,6 +99,8 @@ def pack(site, staging):
         digest = sha(obj)
         (staging/digest).write_bytes(obj)
         maps[shard(path)][path] = [digest,raw,len(data)]
+        if path.startswith("data/index/") and not path.endswith("/manifest.json"):
+            (staging/"rendered"/raw).write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
     (site/MAPS).mkdir()
     for n, records in enumerate(maps):
         (site/MAPS/f"{n}.json").write_text(json.dumps(
@@ -108,12 +112,16 @@ def pack(site, staging):
     # Only remove files in the disposable Pages artifact, never the certified source tree.
     for path in files:
         (site/path).unlink()
-    print(f"Staged {len(files)} files, {sum(f.stat().st_size for f in staging.iterdir())} gzip bytes")
+    print(f"Staged {len(files)} files, {sum(f.stat().st_size for f in staging.rglob("*") if f.is_file())} gzip bytes")
 
 
-def certify(client, http, staging, digest):
+def certify(client, http, staging, digest, rendered=False):
     from botocore.exceptions import ClientError
-    key = f"{PREFIX}/{digest[:2]}/{digest}.bin"
+    key = (f"{RENDERED_PREFIX}/{digest[:2]}/{digest}.json" if rendered
+           else f"{PREFIX}/{digest[:2]}/{digest}.bin")
+    source = staging/"rendered"/digest if rendered else staging/digest
+    metadata = (dict(ContentType="application/json", ContentEncoding="gzip") if rendered
+                else dict(ContentType="application/octet-stream"))
     args = dict(Bucket=BUCKET,Key=key)
     uploaded = False
     try:
@@ -122,18 +130,21 @@ def certify(client, http, staging, digest):
         if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
             raise
         try:
-            client.put_object(**args,Body=(staging/digest).read_bytes(),IfNoneMatch="*",
-                              ContentType="application/octet-stream",
-                              CacheControl="public, max-age=31536000, immutable")
+            client.put_object(**args, Body=source.read_bytes(), IfNoneMatch="*",
+                              CacheControl=("public, max-age=86400, immutable" if rendered else
+                                            "public, max-age=31536000, immutable"), **metadata)
             uploaded = True
         except ClientError as conflict:
             if conflict.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                 raise
-    if sha(client.get_object(**args)["Body"].read()) != digest:
+    stored = client.get_object(**args)["Body"].read()
+    if sha(gzip.decompress(stored) if rendered else stored) != digest:
         raise ValueError("R2 readback failed: "+digest)
     for attempt in range(4):
         response = http.request("GET", f"{ORIGIN}/{key}", redirect=False, timeout=30)
         if response.status == 200 and sha(response.data) == digest:
+            if rendered and response.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                raise ValueError("Rendered media type mismatch")
             return uploaded
         time.sleep(2**attempt)
     raise ValueError("Public object readback failed: "+digest)
@@ -171,9 +182,39 @@ def publish(site, staging, report):
                           aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
                           config=Config(retries={"max_attempts":4},request_checksum_calculation="when_required"))
     http = urllib3.PoolManager(maxsize=8,retries=3)
+    rendered = {raw for path, (_, raw, _) in records.items()
+                if path.startswith("data/index/") and not path.endswith("/manifest.json")}
+    if {p.name for p in (staging/"rendered").iterdir()} != rendered:
+        raise ValueError("Rendered inventory mismatch")
+    rendered_uploads = 0
+    rendered_ready = False
+    rendered_size = sum((staging/"rendered"/digest).stat().st_size for digest in rendered)
+    if rendered_size <= 120 * 1024**2:
+        try:
+            known = {item["Key"]: item["Size"]
+                     for page in client.get_paginator("list_objects_v2").paginate(
+                         Bucket=BUCKET, Prefix=RENDERED_PREFIX + "/")
+                     for item in page.get("Contents", [])}
+            added = sum((staging/"rendered"/digest).stat().st_size for digest in rendered
+                        if f"{RENDERED_PREFIX}/{digest[:2]}/{digest}.json" not in known)
+            if sum(known.values()) + added > 2 * 1024**3:
+                raise ValueError("Rendered history exceeds its storage budget")
+            with ThreadPoolExecutor(8) as pool:
+                rendered_uploads = sum(pool.map(lambda digest: certify(client,http,staging,digest,rendered=True),
+                                                sorted(rendered)))
+            rendered_ready = bool(rendered)
+        except Exception as error:
+            print(f"::warning::Rendered CDN unavailable ({type(error).__name__}); retaining verified Pages routes")
+    if rendered_ready:
+        for n in range(SHARDS):
+            path = site/MAPS/f"{n}.json"
+            part = json.loads(path.read_bytes())
+            part["renderedVersion"] = 1
+            path.write_text(json.dumps(part, separators=(",",":")))
     with ThreadPoolExecutor(8) as pool:
         uploaded = sum(pool.map(lambda digest: certify(client,http,staging,digest),sorted(objects)))
     receipt = dict(snapshotId=sid, paths=len(records), verifiedObjects=len(objects), uploaded=uploaded,
+                   renderedObjects=len(rendered) if rendered_ready else 0, renderedUploads=rendered_uploads,
                    originalBytes=sum(row[2] for row in records.values()),
                    compressedBytes=sum((staging/d).stat().st_size for d in objects),
                    verification="R2 and public GET SHA-256")

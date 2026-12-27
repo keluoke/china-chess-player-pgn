@@ -316,7 +316,49 @@ function annotatePresentationGroup(player) {
   player.hiddenByPresentationGroup = !membership.primary;
 }
 
+const renderedSiteMaps = new Map();
+
+async function fetchRenderedSiteJSON(path) {
+  const url = new URL(path, location.href);
+  const snapshotId = url.searchParams.get("v");
+  const route = url.pathname.slice(1);
+  if (url.origin !== location.origin || !snapshotId || !globalThis.crypto?.subtle ||
+      !/^data\/index\/(event-details\/tnr[0-9]+|by-player-buckets\/[0-9a-f]{2})\.json$/.test(route)) return null;
+  const shard = [...route].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 32;
+  const key = snapshotId + ":" + shard;
+  try {
+    if (!renderedSiteMaps.has(key)) {
+      const pending = fetch(`/data/site-objects/${shard}.json?v=${encodeURIComponent(snapshotId)}`, {
+        cache: "no-cache", signal: AbortSignal.timeout(1000)
+      }).then(response => response.ok ? response.json() : null).catch(() => null);
+      renderedSiteMaps.set(key, pending);
+    }
+    const map = await renderedSiteMaps.get(key);
+    if (map?.snapshotId !== snapshotId || map.renderedVersion !== 1) {
+      renderedSiteMaps.delete(key);
+      return null;
+    }
+    const [, digest, size] = map.assets?.[route] ?? [];
+    if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isSafeInteger(size) || size < 1 || size > 16 * 1024 * 1024) return null;
+    const response = await fetch(
+      `https://data.chessdb.aigclabs.cc/data/site/rendered/v1/sha256/${digest.slice(0, 2)}/${digest}.json`,
+      { credentials: "omit", redirect: "error", signal: AbortSignal.timeout(1400) }
+    );
+    if (!response.ok || !response.headers.get("Content-Type")?.includes("application/json")) return null;
+    const bytes = await response.arrayBuffer();
+    if (bytes.byteLength !== size) return null;
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    if (Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("") !== digest) return null;
+    const result = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return result?.snapshotId === snapshotId ? result : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchJSON(path, required) {
+  const rendered = await fetchRenderedSiteJSON(path);
+  if (rendered) return rendered;
   // Public indexes are replaced in place on every snapshot. Revalidate them
   // so a returning browser cannot keep rendering a stale catalog after deploy.
   const response = await fetch(path, { cache: "no-cache" });

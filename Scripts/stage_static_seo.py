@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Build assets-only preview bundles from one verified ChessDB snapshot."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+from public_site_surface import ROOT, packed_location
+from validate_seo_pages import validate
+
+MAX_FILES = 20_000
+
+
+def stage(root, destination):
+    manifest = validate(root)
+    source = root / "docs/data/seo/output"
+    inventory = {key: [] for key in ("zh", "en", "events-zh", "events-en")}
+    destination.mkdir(exist_ok=False, parents=True)
+    for page in manifest["pages"]:
+        item = packed_location(page["file"])
+        if not item:
+            continue
+        shard = item[0]
+        route = page["route"]
+        if route != "/" + page["file"].removesuffix(".html"):
+            raise ValueError(f"Unexpected canonical path {route}")
+        payload = (source / page["file"]).read_bytes()
+        if hashlib.sha256(payload).hexdigest() != page["sha256"]:
+            raise ValueError(f"Incorrect body for {route}")
+        target = destination / shard / "assets" / "_seo-static-pilot" / page["file"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        inventory[shard].append(route)
+    for shard, routes in inventory.items():
+        if not routes or len(routes) + 2 > MAX_FILES or len(routes) != len(set(routes)):
+            raise ValueError(f"Invalid inventory size for {shard}")
+        assets = destination / shard / "assets"
+        # Preview paths remain outside the canonical site namespace.
+        (assets / "_headers").write_text(
+            f"/*\n  X-Robots-Tag: noindex, follow\n  X-ChessDB-Static-Snapshot: {manifest['snapshotId']}\n"
+        )
+        base = {"zh": "players", "en": "players/en", "events-zh": "events", "events-en": "events/en"}[shard]
+        prefix = f"/_seo-static-pilot/{base}"
+        (assets / "_redirects").write_text(
+            f"{prefix}/:slug.html {prefix}/:slug 308\n{prefix}/:slug/ {prefix}/:slug 308\n"
+        )
+    receipt = {"snapshotId": manifest["snapshotId"], "counts": {shard: len(routes) for shard, routes in inventory.items()}}
+    (destination / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args()
+    stage(args.root, args.destination)
