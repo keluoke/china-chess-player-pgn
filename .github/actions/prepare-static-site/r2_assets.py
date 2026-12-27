@@ -263,6 +263,10 @@ def verify_preview_once(site,origin,http):
                     or b'hreflang="en"' not in response.data or b'hreflang="zh' not in response.data
                     or b'<h1' not in response.data or "noindex" not in response.headers.get("X-Robots-Tag","")):
                 raise ValueError("HTML preview mismatch: "+path)
+            fallback = http.request("GET", origin+"/_seo-active"+path, redirect=False,timeout=30)
+            if (fallback.status != 200 or fallback.data != response.data
+                    or "noindex" not in fallback.headers.get("X-Robots-Tag", "")):
+                raise ValueError("SEO routing fallback mismatch: "+path)
     print("Verified preview sitemaps and bilingual HTML")
 
 

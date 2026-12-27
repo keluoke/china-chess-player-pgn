@@ -77,7 +77,11 @@ export async function onRequest(context) {
     const match = event || original.match(/^\/players\/(en\/)?fide-([0-9]{1,12})$/);
     if (!match) return new Response(null, { status: 404 });
     url.pathname = original;
-    return packedPage(context, url, match, event);
+    const response = await packedPage(context, url, match, event);
+    if (url.origin === ORIGIN) return response;
+    const headers = new Headers(response.headers);
+    headers.set('X-Robots-Tag', 'noindex, follow');
+    return new Response(response.body, { status: response.status, headers });
   }
   if (isSiteAsset(url.pathname)) return siteAsset(context,url.pathname);
   if (!['GET','HEAD'].includes(context.request.method) || !htmlPath(url.pathname)) return context.next();
