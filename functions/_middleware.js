@@ -69,6 +69,16 @@ async function packedPage(context, url, match, event) {
 
 export async function onRequest(context) {
   const url = new URL(context.request.url);
+  // The zone rewrites canonical requests to this prefix before selecting a Worker.
+  // When those routes are detached, serve the same certified page from this Pages deployment.
+  if (url.pathname.startsWith('/_seo-active/') && ['GET', 'HEAD'].includes(context.request.method)) {
+    const original = url.pathname.slice('/_seo-active'.length);
+    const event = original.match(/^\/events\/(en\/)?((?:archive-|ev-)[a-zA-Z0-9_-]+|[0-9]+)$/);
+    const match = event || original.match(/^\/players\/(en\/)?fide-([0-9]{1,12})$/);
+    if (!match) return new Response(null, { status: 404 });
+    url.pathname = original;
+    return packedPage(context, url, match, event);
+  }
   if (isSiteAsset(url.pathname)) return siteAsset(context,url.pathname);
   if (!['GET','HEAD'].includes(context.request.method) || !htmlPath(url.pathname)) return context.next();
   const old = url.hostname === LEGACY_HOST;

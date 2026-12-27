@@ -11,9 +11,10 @@ from validate_seo_pages import validate
 MAX_FILES = 20_000
 
 
-def stage(root, destination):
+def stage(root, destination, production=False):
     manifest = validate(root)
     source = root / "docs/data/seo/output"
+    namespace = "_seo-active" if production else "_seo-static-pilot"
     inventory = {key: [] for key in ("zh", "en", "events-zh", "events-en")}
     destination.mkdir(exist_ok=False, parents=True)
     for page in manifest["pages"]:
@@ -27,7 +28,7 @@ def stage(root, destination):
         payload = (source / page["file"]).read_bytes()
         if hashlib.sha256(payload).hexdigest() != page["sha256"]:
             raise ValueError(f"Incorrect body for {route}")
-        target = destination / shard / "assets" / "_seo-static-pilot" / page["file"]
+        target = destination / shard / "assets" / namespace / page["file"]
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
         inventory[shard].append(route)
@@ -37,10 +38,11 @@ def stage(root, destination):
         assets = destination / shard / "assets"
         # Preview paths remain outside the canonical site namespace.
         (assets / "_headers").write_text(
-            f"/*\n  X-Robots-Tag: noindex, follow\n  X-ChessDB-Static-Snapshot: {manifest['snapshotId']}\n"
+            "/*\n" + ("" if production else "  X-Robots-Tag: noindex, follow\n") +
+            f"  X-ChessDB-Static-Snapshot: {manifest['snapshotId']}\n  X-Content-Type-Options: nosniff\n"
         )
         base = {"zh": "players", "en": "players/en", "events-zh": "events", "events-en": "events/en"}[shard]
-        prefix = f"/_seo-static-pilot/{base}"
+        prefix = f"/{namespace}/{base}"
         (assets / "_redirects").write_text(
             f"{prefix}/:slug.html {prefix}/:slug 308\n{prefix}/:slug/ {prefix}/:slug 308\n"
         )
@@ -53,5 +55,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--production", action="store_true")
     args = parser.parse_args()
-    stage(args.root, args.destination)
+    stage(args.root, args.destination, args.production)

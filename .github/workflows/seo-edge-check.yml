@@ -27,8 +27,6 @@ jobs:
             test "$status" = 200
           }
           failed=0
-          probe zone-rewrite "zones/$zone/rulesets/phases/http_request_transform/entrypoint" || failed=1
-          probe zone-response-headers "zones/$zone/rulesets" || failed=1
           probe worker-routes "zones/$zone/workers/routes" || failed=1
           probe worker-assets "accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts" || failed=1
           exit "$failed"

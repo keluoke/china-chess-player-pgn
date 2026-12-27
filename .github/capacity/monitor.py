@@ -111,11 +111,11 @@ def service_health():
     channel = read("https://chessdiff.com/api/live/channel")
     if not isinstance(channel.get("events"), list) or "current" not in channel:
         raise ValueError("Invalid live channel")
-    profile = Request("https://db.chessdiff.com/players/en/fide-8603677",
+    detail = Request("https://db.chessdiff.com/data/index/event-details/tnr1458883.json",
                       headers={"User-Agent": "ChessDB-capacity/1", "Cache-Control": "no-cache"})
-    with urlopen(profile, timeout=15) as response:
-        if response.status != 200 or response.headers.get("X-SEO-Cache") not in ("HIT", "MISS"):
-            raise ValueError("Invalid dynamic profile")
+    with urlopen(detail, timeout=15) as response:
+        if response.status != 200 or not response.headers.get("X-ChessDB-Snapshot"):
+            raise ValueError("Invalid dynamic event detail")
 
 
 def live_keys(sid):

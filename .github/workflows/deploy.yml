@@ -1,8 +1,7 @@
 name: Deploy static site
 run-name: Deploy exact ${{ inputs.target_sha || github.sha }}
 
-# Cloudflare Pages is the ONLY publishing target: GitHub manages code,
-# Cloudflare serves the site. (GitHub Pages deployment removed 2026-07.)
+# Pages owns the certified snapshot. Assets Workers accelerate canonical detail HTML.
 # Triggered by:
 #   - direct human pushes to site code in docs/** (normal edits)
 #   - workflow_dispatch                           (manual / from rebuild-indexes)
@@ -213,6 +212,26 @@ jobs:
           SITE_PROBE_ORIGIN: ${{ steps.data-preview.outputs.deployment-url }}
         run: python3 .github/actions/prepare-static-site/r2_assets.py verify .cloudflare-pages-site "$RUNNER_TEMP/site-r2"
 
+      - name: Stage static SEO bundles
+        if: ${{ vars.CHESSDB_SEO_EDGE_ENABLED == 'true' }}
+        run: python3 Scripts/stage_static_seo.py "$RUNNER_TEMP/seo-workers" --production
+
+      - name: Use Node 24 for SEO Worker deployment
+        if: ${{ vars.CHESSDB_SEO_EDGE_ENABLED == 'true' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Put canonical SEO traffic on the certified Pages fallback
+        run: python3 Scripts/seo_worker_routes.py suspend
+
+      - name: Upload static SEO Workers with routes detached
+        if: ${{ vars.CHESSDB_SEO_EDGE_ENABLED == 'true' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 Scripts/seo_worker_routes.py deploy "$RUNNER_TEMP/seo-workers"
+
       - name: Deploy
         id: deploy
         if: ${{ env.CLOUDFLARE_API_TOKEN != '' }}
@@ -251,6 +270,10 @@ jobs:
             if [ "$attempt" -lt 3 ]; then sleep 30; fi
           done
           exit 1
+
+      - name: Attach static SEO routes after the canonical Pages checks pass
+        if: ${{ vars.CHESSDB_SEO_EDGE_ENABLED == 'true' }}
+        run: python3 Scripts/seo_worker_routes.py promote "$RUNNER_TEMP/seo-workers"
 
       - name: Notify search engines of verified content changes
         run: |
