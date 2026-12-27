@@ -36,7 +36,9 @@ class SiteObjects(unittest.TestCase):
     def test_roundtrip_and_deduplication(self):
         originals={p:(self.site/p).read_bytes() for p in assets.inventory(self.site)}
         assets.pack(self.site,self.staging)
-        self.assertEqual(len(list(self.staging.iterdir())),5)
+        self.assertEqual(len([p for p in self.staging.iterdir() if p.is_file()]),5)
+        self.assertTrue((self.staging/"rendered").is_dir())
+        self.assertEqual(len(list((self.staging/"rendered").iterdir())),2)
         for path,data in originals.items():
             self.assertFalse((self.site/path).exists())
             table=json.loads((self.site/assets.MAPS/f"{assets.shard(path)}.json").read_bytes())
@@ -46,6 +48,10 @@ class SiteObjects(unittest.TestCase):
             payload=gzip.decompress(compressed)
             restored=assets.restore(payload,table["tokens"].get(path,{}))
             self.assertEqual((restored,raw,size),(data,assets.sha(data),len(data)))
+            if path.startswith("data/index/") and not path.endswith("/manifest.json"):
+                rendered=self.staging/"rendered"/raw
+                self.assertTrue(rendered.is_file())
+                self.assertEqual(gzip.decompress(rendered.read_bytes()),data)
 
     def test_only_release_fields_reuse_the_object(self):
         def encode(version,time,title="same"):

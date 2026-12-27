@@ -72,6 +72,18 @@ def pages(now, token):
             "median":statistics.median([r["sum"]["requests"] for r in account["week"]]) if account["week"] else 0}
 
 
+def read_text(url):
+    request = Request(url, headers={"User-Agent": "ChessDB-capacity/1"})
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=25) as response:
+                return response.read().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+
 def account_usage(now, token):
     end = now - timedelta(minutes=5)
     end = end.replace(minute=end.minute // 5 * 5, second=0, microsecond=0)
@@ -84,18 +96,41 @@ def account_usage(now, token):
                                           ("Day", midnight, "")):
             if lower == end:
                 continue
+            limit = 100
+            if alias == "workers":
+                if suffix == "Bins":
+                    dimensions = "dimensions{datetimeFiveMinutes scriptName}"
+                    limit = 1000
+                else:
+                    dimensions = "dimensions{scriptName}"
             queries.append(
-                f'{alias}{suffix}:{dataset}(limit:100,filter:{{datetime_geq:"{stamp(lower)}",'
+                f'{alias}{suffix}:{dataset}(limit:{limit},filter:{{datetime_geq:"{stamp(lower)}",'
                 f'datetime_lt:"{stamp(end)}"}}){{{dimensions} sum{{requests}}}}')
     query = '{viewer{accounts(filter:{accountTag:"' + ACCOUNT + '"}){' + ' '.join(queries) + '}}}'
     response = read(API + "/graphql", token, query)
+    if response.get("errors"):
+        raise RuntimeError("Account analytics unavailable")
     account, = response["data"]["viewer"]["accounts"]
     bins = {}
-    for row in account["pagesBins"] + account["workersBins"]:
+    pages_overlap = False
+    for row in account["pagesBins"]:
         key = row["dimensions"]["datetimeFiveMinutes"]
         bins[key] = bins.get(key, 0) + row["sum"]["requests"]
+    for row in account["workersBins"]:
+        dims = row.get("dimensions") or {}
+        if dims.get("scriptName", "").startswith("pages-worker--"):
+            pages_overlap = True
+            continue
+        key = dims["datetimeFiveMinutes"]
+        bins[key] = bins.get(key, 0) + row["sum"]["requests"]
     windows = [bins.get(stamp(start + timedelta(minutes=5 * n)), 0) for n in range(48)]
-    today = sum(row["sum"]["requests"] for key in ("pagesDay", "workersDay") for row in account.get(key, []))
+    today = sum(row["sum"]["requests"] for row in account.get("pagesDay", []))
+    for row in account.get("workersDay", []):
+        dims = row.get("dimensions") or {}
+        if dims.get("scriptName", "").startswith("pages-worker--"):
+            pages_overlap = True
+            continue
+        today += row["sum"]["requests"]
     rate = sum(windows[-24:]) / 120
     minutes_left = max(0, (100000 - today) / rate) if rate else None
     reset = midnight + timedelta(days=1)
@@ -103,7 +138,45 @@ def account_usage(now, token):
     return {"through": stamp(end), "today": today, "latestHour": sum(windows[-12:]),
             "limitWithinTwoHours": bool(eta and eta < reset and minutes_left <= 120),
             "peakHour": max(sum(windows[n:n+12]) for n in range(37)),
-            "projectedLimitAt": stamp(eta) if eta and eta < reset else None}
+            "projectedLimitAt": stamp(eta) if eta and eta < reset else None,
+            "pagesOverlapExcluded": pages_overlap}
+
+
+SEO_SHARD_PATTERNS = {
+    "zh": re.compile(r"^https://db\.chessdiff\.com/players/fide-[0-9]+$"),
+    "en": re.compile(r"^https://db\.chessdiff\.com/players/en/fide-[0-9]+$"),
+    "events-zh": re.compile(r"^https://db\.chessdiff\.com/events/(?:(?:archive-|ev-)[A-Za-z0-9_-]+|[0-9]+)$"),
+    "events-en": re.compile(r"^https://db\.chessdiff\.com/events/en/(?:(?:archive-|ev-)[A-Za-z0-9_-]+|[0-9]+)$"),
+}
+SEO_SHARD_WARN = 16000
+SEO_SHARD_CRITICAL = 19000
+
+
+def seo_shards():
+    index_xml = read_text("https://db.chessdiff.com/sitemap.xml")
+    locs = re.findall(r"<loc>(https://db\.chessdiff\.com/sitemap-(?:players|events)-(?:zh|en)-\d+\.xml)</loc>", index_xml)
+    seen = {key: set() for key in SEO_SHARD_PATTERNS}
+    for loc in locs:
+        body = read_text(loc)
+        for url in re.findall(r"<loc>([^<]+)</loc>", body):
+            for shard, pattern in SEO_SHARD_PATTERNS.items():
+                if pattern.fullmatch(url):
+                    seen[shard].add(url)
+                    break
+    counts = {key: len(urls) for key, urls in seen.items()}
+    if not all(count > 0 for count in counts.values()):
+        raise ValueError("Incomplete SEO shard sitemaps")
+    return counts
+
+
+def evaluate_seo_shards(shards):
+    alerts = []
+    for shard, count in shards.items():
+        if count >= SEO_SHARD_CRITICAL:
+            alerts.append(f"critical-seo-shard-{shard}")
+        elif count >= SEO_SHARD_WARN:
+            alerts.append(f"warning-seo-shard-{shard}")
+    return alerts
 
 
 def service_health():
@@ -204,6 +277,7 @@ def transitions(current, prior):
     still_unknown = set()
     for code in prior:
         group = ("account-quota" if "-account-quota-" in code else
+                 "seo-shards" if "-seo-shard-" in code else
                  "functions" if "-functions-" in code else "r2")
         if not code.startswith("unknown-") and "unknown-"+group in current:
             still_unknown.add(code)
@@ -238,6 +312,7 @@ def main():
             failures.append("unknown-"+name)
     traffic=measure("functions",lambda:pages(now,os.environ["CLOUDFLARE_API_TOKEN"]))
     quota=measure("account-quota",lambda:account_usage(now,os.environ["CLOUDFLARE_API_TOKEN"]))
+    shards=measure("seo-shards",seo_shards)
     try:
         service_health()
     except (OSError, ValueError, AttributeError):
@@ -258,6 +333,11 @@ def main():
         print("R2 inventory read; comparison baseline:",bool(previous))
     if traffic:
         print("Production Pages analytics available through",traffic["through"])
+    if quota:
+        print("Account quota analytics available through", quota["through"], "pagesOverlapExcluded:", quota["pagesOverlapExcluded"])
+    if shards:
+        print("SEO shard counts checked (4 shards)")
+    shard_alerts = evaluate_seo_shards(shards) if shards else []
     quota_alerts = []
     if quota:
         for name, value, warning, critical in (
@@ -270,7 +350,7 @@ def main():
                 quota_alerts.append("warning-" + name)
         if quota["limitWithinTwoHours"] and quota["today"] < 90000:
             quota_alerts.append("warning-account-quota-forecast")
-    state=transitions(failures+quota_alerts+evaluate(traffic,usage,previous),prior)
+    state=transitions(failures+quota_alerts+shard_alerts+evaluate(traffic,usage,previous),prior)
     report={"at":stamp(now),"groups":usage,**state}
     if not usage and inventory_base:
         report["lastInventory"]=inventory_base

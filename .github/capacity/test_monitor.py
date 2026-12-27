@@ -21,18 +21,48 @@ class CapacityTests(unittest.TestCase):
 
     def test_account_peak_and_unknown_recovery(self):
         now = datetime(2026, 12, 27, 4, 5, tzinfo=m.UTC)
-        def row(hour, minute, requests):
-            return {"dimensions": {"datetimeFiveMinutes": f"2026-12-27T{hour:02}:{minute:02}:00Z"},
-                    "sum": {"requests": requests}}
+        def row(hour, minute, requests, script=None):
+            dims = {"datetimeFiveMinutes": f"2026-12-27T{hour:02}:{minute:02}:00Z"}
+            if script is not None:
+                dims["scriptName"] = script
+            return {"dimensions": dims, "sum": {"requests": requests}}
         account = {"pagesBins": [row(1, n, 3000) for n in range(0, 60, 5)],
-                   "workersBins": [row(1, 0, 272), row(3, 55, 120)],
+                   "workersBins": [row(1, 0, 272, "diverge-live-collector"),
+                                   row(1, 5, 3000, "pages-worker--123-production"),
+                                   row(3, 55, 120, "diverge-live-collector")],
                    "pagesDay": [{"sum": {"requests": 65000}}],
-                   "workersDay": [{"sum": {"requests": 1000}}]}
+                   "workersDay": [{"dimensions": {"scriptName": "diverge-live-collector"}, "sum": {"requests": 1000}},
+                                  {"dimensions": {"scriptName": "pages-worker--123-production"}, "sum": {"requests": 65000}}]}
         with patch.object(m, "read", return_value={"data": {"viewer": {"accounts": [account]}}}):
             quota = m.account_usage(now, "test")
-        self.assertEqual((quota["today"], quota["peakHour"], quota["latestHour"]),
-                         (66000, 36272, 120))
+        self.assertEqual((quota["today"], quota["peakHour"], quota["latestHour"], quota["pagesOverlapExcluded"]),
+                         (66000, 36272, 120, True))
+        with patch.object(m, "read", return_value={"errors": [{"message": "fail"}]}):
+            with self.assertRaises(RuntimeError):
+                m.account_usage(now, "test")
         self.assertEqual(m.transitions(["unknown-account-quota"], ["critical-account-quota-peak"])["cleared"], [])
+
+    def test_seo_shards_threshold_and_unknown_recovery(self):
+        index = (
+            "<sitemapindex>"
+            "<sitemap><loc>https://db.chessdiff.com/sitemap-players-zh-001.xml</loc></sitemap>"
+            "<sitemap><loc>https://db.chessdiff.com/sitemap-players-en-001.xml</loc></sitemap>"
+            "<sitemap><loc>https://db.chessdiff.com/sitemap-events-zh-001.xml</loc></sitemap>"
+            "<sitemap><loc>https://db.chessdiff.com/sitemap-events-en-001.xml</loc></sitemap>"
+            "</sitemapindex>"
+        )
+        mapping = {
+            "https://db.chessdiff.com/sitemap.xml": index,
+            "https://db.chessdiff.com/sitemap-players-zh-001.xml": "<urlset><loc>https://db.chessdiff.com/players/fide-1</loc><loc>https://db.chessdiff.com/players/page/1</loc></urlset>",
+            "https://db.chessdiff.com/sitemap-players-en-001.xml": "<urlset><loc>https://db.chessdiff.com/players/en/fide-1</loc></urlset>",
+            "https://db.chessdiff.com/sitemap-events-zh-001.xml": "<urlset><loc>https://db.chessdiff.com/events/123</loc><loc>https://db.chessdiff.com/events/en/123</loc></urlset>",
+            "https://db.chessdiff.com/sitemap-events-en-001.xml": "<urlset><loc>https://db.chessdiff.com/events/en/123</loc><loc>https://db.chessdiff.com/events/en/page/1</loc></urlset>",
+        }
+        with patch.object(m, "read_text", side_effect=lambda url: mapping[url]):
+            self.assertEqual(m.seo_shards(), {"zh": 1, "en": 1, "events-zh": 1, "events-en": 1})
+        self.assertEqual(m.evaluate_seo_shards({"zh": 16000, "en": 19000, "events-zh": 6500, "events-en": 6500}),
+                         ["warning-seo-shard-zh", "critical-seo-shard-en"])
+        self.assertEqual(m.transitions(["unknown-seo-shards"], ["warning-seo-shard-zh"])["cleared"], [])
 
     def test_paginated_inventory(self):
         now=datetime.now(m.UTC)

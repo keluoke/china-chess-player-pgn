@@ -9,6 +9,7 @@ from public_site_surface import ROOT, packed_location
 from validate_seo_pages import validate
 
 MAX_FILES = 20_000
+WARN_FILES = 16_000
 
 
 def stage(root, destination, production=False):
@@ -35,6 +36,8 @@ def stage(root, destination, production=False):
     for shard, routes in inventory.items():
         if not routes or len(routes) + 2 > MAX_FILES or len(routes) != len(set(routes)):
             raise ValueError(f"Invalid inventory size for {shard}")
+        if len(routes) >= WARN_FILES:
+            print(f"::warning::SEO shard {shard} reached {len(routes)}/{MAX_FILES}")
         assets = destination / shard / "assets"
         # Preview paths remain outside the canonical site namespace.
         (assets / "_headers").write_text(
@@ -46,7 +49,7 @@ def stage(root, destination, production=False):
         (assets / "_redirects").write_text(
             f"{prefix}/:slug.html {prefix}/:slug 308\n{prefix}/:slug/ {prefix}/:slug 308\n"
         )
-    receipt = {"snapshotId": manifest["snapshotId"], "counts": {shard: len(routes) for shard, routes in inventory.items()}}
+    receipt = {"snapshotId": manifest["snapshotId"], "maxFiles": MAX_FILES, "counts": {shard: len(routes) for shard, routes in inventory.items()}}
     (destination / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt))
 
