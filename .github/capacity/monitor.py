@@ -72,6 +72,51 @@ def pages(now, token):
             "median":statistics.median([r["sum"]["requests"] for r in account["week"]]) if account["week"] else 0}
 
 
+def account_usage(now, token):
+    end = now - timedelta(minutes=5)
+    end = end.replace(minute=end.minute // 5 * 5, second=0, microsecond=0)
+    midnight = end.replace(hour=0, minute=0)
+    start = end - timedelta(hours=4)
+    queries = []
+    for alias, dataset in (("pages", "pagesFunctionsInvocationsAdaptiveGroups"),
+                           ("workers", "workersInvocationsAdaptive")):
+        for suffix, lower, dimensions in (("Bins", start, "dimensions{datetimeFiveMinutes}"),
+                                          ("Day", midnight, "")):
+            if lower == end:
+                continue
+            queries.append(
+                f'{alias}{suffix}:{dataset}(limit:100,filter:{{datetime_geq:"{stamp(lower)}",'
+                f'datetime_lt:"{stamp(end)}"}}){{{dimensions} sum{{requests}}}}')
+    query = '{viewer{accounts(filter:{accountTag:"' + ACCOUNT + '"}){' + ' '.join(queries) + '}}}'
+    response = read(API + "/graphql", token, query)
+    account, = response["data"]["viewer"]["accounts"]
+    bins = {}
+    for row in account["pagesBins"] + account["workersBins"]:
+        key = row["dimensions"]["datetimeFiveMinutes"]
+        bins[key] = bins.get(key, 0) + row["sum"]["requests"]
+    windows = [bins.get(stamp(start + timedelta(minutes=5 * n)), 0) for n in range(48)]
+    today = sum(row["sum"]["requests"] for key in ("pagesDay", "workersDay") for row in account.get(key, []))
+    rate = sum(windows[-24:]) / 120
+    minutes_left = max(0, (100000 - today) / rate) if rate else None
+    reset = midnight + timedelta(days=1)
+    eta = end + timedelta(minutes=minutes_left) if minutes_left is not None else None
+    return {"through": stamp(end), "today": today, "latestHour": sum(windows[-12:]),
+            "peakHour": max(sum(windows[n:n+12]) for n in range(37)),
+            "projectedLimitAt": stamp(eta) if eta and eta < reset else None}
+
+
+def service_health():
+    # Both paths require dynamic execution. A static fallback must fail the probe.
+    channel = read("https://chessdiff.com/api/live/channel")
+    if not isinstance(channel.get("events"), list) or "current" not in channel:
+        raise ValueError("Invalid live channel")
+    profile = Request("https://db.chessdiff.com/players/en/fide-8603677",
+                      headers={"User-Agent": "ChessDB-capacity/1", "Cache-Control": "no-cache"})
+    with urlopen(profile, timeout=15) as response:
+        if response.status != 200 or response.headers.get("X-SEO-Cache") not in ("HIT", "MISS"):
+            raise ValueError("Invalid dynamic profile")
+
+
 def live_keys(sid):
     def get(name):
         obj=read(SITE+name)
@@ -190,6 +235,11 @@ def main():
             print(f"::error::{name} collection failed ({type(exc).__name__})")
             failures.append("unknown-"+name)
     traffic=measure("functions",lambda:pages(now,os.environ["CLOUDFLARE_API_TOKEN"]))
+    quota=measure("account-quota",lambda:account_usage(now,os.environ["CLOUDFLARE_API_TOKEN"]))
+    try:
+        service_health()
+    except (OSError, ValueError, AttributeError):
+        failures.append("critical-dynamic-service")
     usage=measure("r2",lambda:storage(now))
     baseline={}
     old=Path("baseline/r2-totals.json")
@@ -206,7 +256,17 @@ def main():
         print("R2 inventory read; comparison baseline:",bool(previous))
     if traffic:
         print("Production Pages analytics available through",traffic["through"])
-    state=transitions(failures+evaluate(traffic,usage,previous),prior)
+    quota_alerts = []
+    if quota:
+        for name, value, warning, critical in (
+            ("account-quota-day", quota["today"], 70000, 90000),
+            ("account-quota-peak", quota["peakHour"], 10000, 25000),
+        ):
+            if value >= critical:
+                quota_alerts.append("critical-" + name)
+            elif value >= warning:
+                quota_alerts.append("warning-" + name)
+    state=transitions(failures+quota_alerts+evaluate(traffic,usage,previous),prior)
     report={"at":stamp(now),"groups":usage,**state}
     if not usage and inventory_base:
         report["lastInventory"]=inventory_base
