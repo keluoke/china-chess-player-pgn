@@ -39,6 +39,27 @@ def suspend():
             raise RuntimeError("Unexpected Worker owns an SEO route")
     for row in routes:
         api("DELETE", "/" + row["id"])
+    if not routes:
+        return
+    from verify_seo_online import fetch
+    from public_site_surface import packed_location
+    manifest = json.loads(Path("docs/data/seo/manifest.json").read_bytes())
+    probes = []
+    for part in ROUTES:
+        page = next(p["route"] for p in manifest["pages"]
+                    if (packed_location(p["file"]) or (None,))[0] == part)
+        probes.append(page)
+    for delay in (5, 10, 20):
+        time.sleep(delay)
+        if all(fallback_active(fetch(ORIGIN + path, False)) for path in probes):
+            return
+    raise RuntimeError("Pages fallback is not yet visible; refusing to replace Worker assets")
+
+
+def fallback_active(probe):
+    meta, _, headers = probe
+    return (meta["http_code"] == 200 and "x-seo-cache:" in headers.lower()
+            and "x-chessdb-static-snapshot:" not in headers.lower())
 
 
 def deploy(bundle):
