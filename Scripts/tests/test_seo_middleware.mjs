@@ -64,6 +64,11 @@ for (const [lang, prefix] of [['zh', ''], ['en', 'en/']]) {
     next:async()=>new Response('missing',{status:404})
   });
   assert.equal(await (await serve(profile)).text(),html);
+  assert.equal(await (await serve('/_seo-active'+profile)).text(),html);
+  assert.equal(await (await serve('/_seo-active'+profile,'HEAD')).text(),'');
+  assert.equal((await serve('/_seo-active'+profile,'GET','mismatched')).status,503);
+  assert.equal((await serve('/_seo-active'+profile+'.html')).status,404);
+
   assert.equal((await serve(profile)).headers.get('X-Robots-Tag'),null);
   assert.equal(await (await serve(profile,'HEAD')).text(),'');
   assert.equal((await serve(profile+'?utm_source=test')).headers.get('X-Robots-Tag'),null);
