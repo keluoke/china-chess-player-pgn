@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from urllib.request import Request, urlopen
 
 ZONE = "2cb435e74199c92088a82561ce29d149"
@@ -62,16 +63,28 @@ def promote(bundle):
     try:
         for pattern, name in MANAGED.items():
             api("POST", payload={"pattern": pattern, "script": name})
+        samples = []
         for part in ROUTES:
             root = bundle / part / "assets" / "_seo-active"
             files = sorted(root.rglob("*.html"))
             for file in files[::max(1, len(files) // 3)][:3]:
                 route = "/" + file.relative_to(root).as_posix().removesuffix(".html")
-                result, body, headers = fetch(ORIGIN + route, False)
-                if (result["http_code"] != 200 or sha256(body).digest() != sha256(file.read_bytes()).digest()
-                        or f"x-chessdb-static-snapshot: {snapshot}".lower() not in headers.lower()
-                        or "x-robots-tag: noindex" in headers.lower()):
-                    raise ValueError(f"Static promotion check failed for {route}")
+                samples.append((route, sha256(file.read_bytes()).digest()))
+        for delay in (0, 5, 15, 30):
+            if delay:
+                time.sleep(delay)
+            try:
+                for route, expected in samples:
+                    result, body, headers = fetch(ORIGIN + route, False)
+                    if (result["http_code"] != 200 or sha256(body).digest() != expected
+                            or f"x-chessdb-static-snapshot: {snapshot}".lower() not in headers.lower()
+                            or "x-robots-tag: noindex" in headers.lower()):
+                        raise ValueError(f"Static promotion check failed for {route}")
+                break
+            except (ValueError, subprocess.SubprocessError):
+                if delay == 30:
+                    raise
+        print(f"Verified {len(samples)} canonical static pages from snapshot {snapshot}")
     except Exception:
         suspend()
         raise
