@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261228T200347Z-e0c07071",
-  "generatedAt": "2026-12-28T20:10:18+00:00",
+  "snapshotId": "20261228T210902Z-7418799d",
+  "generatedAt": "2026-12-28T21:16:40+00:00",
   "player": {
     "fideID": "8681104",
     "id": "fide-8681104",
@@ -18,17 +18,18 @@
     ]
   },
   "totals": {
-    "games": 14,
-    "archivedGames": 14,
-    "playableGames": 14,
+    "games": 20,
+    "archivedGames": 20,
+    "playableGames": 20,
     "excludedGames": 0,
-    "events": 3,
-    "pgnEvents": 3,
-    "participationEvents": 1,
-    "packages": 2,
-    "bytes": 35936,
+    "events": 4,
+    "pgnEvents": 4,
+    "participationEvents": 2,
+    "packages": 3,
+    "bytes": 46467,
     "stages": {
-      "U10": 14
+      "U10": 14,
+      "U12": 6
     }
   },
   "packages": [
@@ -36,13 +37,14 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-8681104/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/8d/8d2bdcc34b13a862632ca02dd1deb17a2249e6ec05924c848bd05587f3bd056e.pgn",
-      "objectPath": "data/pgn/objects/sha256/8d/8d2bdcc34b13a862632ca02dd1deb17a2249e6ec05924c848bd05587f3bd056e.pgn",
-      "gameCount": 14,
-      "pgnBytes": 17968,
-      "sha256": "8d2bdcc34b13a862632ca02dd1deb17a2249e6ec05924c848bd05587f3bd056e",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/83/83a02a6e8ba6509609bd5ae8c3c19d8bd76eaa9e4da9240563f1228226aeb2f0.pgn",
+      "objectPath": "data/pgn/objects/sha256/83/83a02a6e8ba6509609bd5ae8c3c19d8bd76eaa9e4da9240563f1228226aeb2f0.pgn",
+      "gameCount": 20,
+      "pgnBytes": 23187,
+      "sha256": "83a02a6e8ba6509609bd5ae8c3c19d8bd76eaa9e4da9240563f1228226aeb2f0",
       "stages": {
-        "U10": 14
+        "U10": 14,
+        "U12": 6
       },
       "sources": [
         "Lichess Broadcasts",
@@ -65,9 +67,40 @@
         "Lichess Broadcasts",
         "Static PGN"
       ]
+    },
+    {
+      "id": "U12",
+      "label": "U12 PGN",
+      "pgnPath": "data/pgn/by-player/fide-8681104/U12.pgn",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/17/17f1f9d18b42294deb86e5348306f17055a6746fdb4d12ebbbf9cff0cabd9ae8.pgn",
+      "objectPath": "data/pgn/objects/sha256/17/17f1f9d18b42294deb86e5348306f17055a6746fdb4d12ebbbf9cff0cabd9ae8.pgn",
+      "gameCount": 6,
+      "pgnBytes": 5312,
+      "sha256": "17f1f9d18b42294deb86e5348306f17055a6746fdb4d12ebbbf9cff0cabd9ae8",
+      "stages": {
+        "U12": 6
+      },
+      "sources": []
     }
   ],
   "events": [
+    {
+      "id": "chess-results:1571719",
+      "source": "",
+      "name": "Hong Kong International Open 2026 - Challengers",
+      "date": "2026-12-23",
+      "tournamentID": "1571719",
+      "canonicalEventID": null,
+      "stage": "U12",
+      "naturalStage": "U12",
+      "eventStage": "",
+      "gameCount": 6,
+      "results": {
+        "1-0": 2,
+        "0-1": 4
+      },
+      "nameTranslationPending": true
+    },
     {
       "id": "ev-bcb99bd5d4e78cb1",
       "source": "Lichess Broadcasts",
@@ -122,6 +155,168 @@
     }
   ],
   "games": [
+    {
+      "id": "a6afce24477f5897f4af9aff3e30104aada9a166aed2ccb8512a43b2dc0d1ca2",
+      "event": "Hong Kong International Open 2026 - Challengers",
+      "date": "2026-12-23",
+      "white": "Sophie, Judith Supatra",
+      "black": "Hu, Xiaoshan",
+      "result": "1-0",
+      "round": "5",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "black",
+      "rank": "153",
+      "tournamentID": "1571719",
+      "sourcePgnPath": "api/event-pgn?tnr=1571719&sha=afaa918df0303e88",
+      "sha256": "a6afce24477f5897f4af9aff3e30104aada9a166aed2ccb8512a43b2dc0d1ca2",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 127,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "0e5e4a651c410a16bb5590dc7189499267d737ef22a29b723ed305a295f467cb",
+      "event": "Hong Kong International Open 2026 - Challengers",
+      "date": "2026-12-23",
+      "white": "Nguyen, Clare Ashley",
+      "black": "Hu, Xiaoshan",
+      "result": "0-1",
+      "round": "3",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "black",
+      "rank": "153",
+      "tournamentID": "1571719",
+      "sourcePgnPath": "api/event-pgn?tnr=1571719&sha=afaa918df0303e88",
+      "sha256": "0e5e4a651c410a16bb5590dc7189499267d737ef22a29b723ed305a295f467cb",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 96,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "f277f9987828aa0b89846f8ed9aa631c12bc8e2f3ad65760b5de3aa4171964fe",
+      "event": "Hong Kong International Open 2026 - Challengers",
+      "date": "2026-12-23",
+      "white": "Li, Yicheng(Sh)",
+      "black": "Hu, Xiaoshan",
+      "result": "0-1",
+      "round": "1",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "black",
+      "rank": "153",
+      "tournamentID": "1571719",
+      "sourcePgnPath": "api/event-pgn?tnr=1571719&sha=afaa918df0303e88",
+      "sha256": "f277f9987828aa0b89846f8ed9aa631c12bc8e2f3ad65760b5de3aa4171964fe",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 78,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "cad49f919690c989a6ad510d5c00c54cc33fe6753f3560b4d20f3c294f54eb04",
+      "event": "Hong Kong International Open 2026 - Challengers",
+      "date": "2026-12-23",
+      "white": "Hu, Xiaoshan",
+      "black": "Yu, Shuugo",
+      "result": "0-1",
+      "round": "2",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "rank": "153",
+      "tournamentID": "1571719",
+      "sourcePgnPath": "api/event-pgn?tnr=1571719&sha=afaa918df0303e88",
+      "sha256": "cad49f919690c989a6ad510d5c00c54cc33fe6753f3560b4d20f3c294f54eb04",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 74,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "669501664667c4019baf68ca81b395856034ca3752e549145cd318e688f0bf8c",
+      "event": "Hong Kong International Open 2026 - Challengers",
+      "date": "2026-12-23",
+      "white": "Hu, Xiaoshan",
+      "black": "Xin, Zhuoer",
+      "result": "1-0",
+      "round": "4",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "rank": "153",
+      "tournamentID": "1571719",
+      "sourcePgnPath": "api/event-pgn?tnr=1571719&sha=afaa918df0303e88",
+      "sha256": "669501664667c4019baf68ca81b395856034ca3752e549145cd318e688f0bf8c",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 37,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "ccf99f107d383dc87da655ef871bd28f792e51a24ef9a84c5578e28f70cafc7c",
+      "event": "Hong Kong International Open 2026 - Challengers",
+      "date": "2026-12-23",
+      "white": "Hu, Xiaoshan",
+      "black": "Fu, Cheung Hin Jotham",
+      "result": "0-1",
+      "round": "6",
+      "stage": "U12",
+      "naturalStage": "U12",
+      "role": "white",
+      "rank": "153",
+      "tournamentID": "1571719",
+      "sourcePgnPath": "api/event-pgn?tnr=1571719&sha=afaa918df0303e88",
+      "sha256": "ccf99f107d383dc87da655ef871bd28f792e51a24ef9a84c5578e28f70cafc7c",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 76,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "5b7083d5742803c8d656a263761aa07d9e1f5a7f418978660d4b857d75fe5002",
       "event": "Hong Kong International Open Chess Championship 2025 | Challengers",
