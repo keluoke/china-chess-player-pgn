@@ -1,30 +1,30 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-28T21:18:15+00:00",
+  "generatedAt": "2026-12-28T23:24:04+00:00",
   "factInputs": {
     "playerGames": {
       "path": "data/generated/player-game-facts/manifest.json",
-      "sha256": "9d0386d39edbe6a805f1a293865ce46464b524abfdbfc307b0ece6a65793e0df",
-      "snapshotId": "20261228T210902Z-7418799d",
-      "rows": 80946
+      "sha256": "0bfd3c7176c77cc55103d701d0405182573ed9e7f6d0ced1edc689dfe1b6541f",
+      "snapshotId": "20261228T231434Z-ddd2ba81",
+      "rows": 81001
     }
   },
   "summary": {
-    "events": 1233,
-    "resultsComplete": 1174,
+    "events": 1234,
+    "resultsComplete": 1175,
     "resultsUnknown": 36,
-    "publishable": 1174,
+    "publishable": 1175,
     "eventComplete": 22,
     "pgnAvailability": {
       "not-published": 926,
       "no-pairings": 5,
-      "advertised-partial": 255,
+      "advertised-partial": 256,
       "advertised-full": 46,
       "unresolved-pairings": 1
     },
     "archiveStatus": {
       "none-expected": 922,
-      "matched-advertised-complete": 169,
+      "matched-advertised-complete": 170,
       "matched-partial": 64,
       "matched-full": 22,
       "locally-recoverable": 23,
@@ -35,7 +35,7 @@
     "pgnIngestStatus": {
       "not-published": 924,
       "not-applicable": 5,
-      "source-published-complete": 169,
+      "source-published-complete": 170,
       "source-published-coverage-unresolved": 65,
       "full-board-complete": 22,
       "source-published-missing": 46,
@@ -46,7 +46,7 @@
       "unknown": 5,
       "advertised": 44,
       "imported": 146,
-      "fetched": 61,
+      "fetched": 62,
       "fetch-failed": 15
     }
   },
@@ -111210,6 +111210,182 @@
       },
       "advertisedCoverage": 1.0,
       "allBoardCoverage": 0.8758,
+      "lichessScopeVerified": true,
+      "publishable": true,
+      "replayCoverage": {
+        "version": 1,
+        "code": "live",
+        "label": "公开直播范围可复盘完整（非全台）"
+      }
+    },
+    {
+      "tournamentID": "1571725",
+      "format": "individual-swiss",
+      "captureStatus": "complete",
+      "captureErrorCode": null,
+      "gates": {
+        "roster": {
+          "expected": 24,
+          "actual": 24,
+          "status": "complete"
+        },
+        "standings": {
+          "expected": 24,
+          "actual": 24,
+          "refViolations": 0,
+          "status": "complete"
+        },
+        "rounds": {
+          "expected": 8,
+          "actual": 8,
+          "status": "complete"
+        },
+        "pairings": {
+          "expected": 89,
+          "actual": 103,
+          "actualNonBye": 89,
+          "expectedBasis": "starting-roster-minus-explicit-bye-or-not-paired",
+          "refViolations": 0,
+          "unresolved": 0,
+          "unexplainedMissing": 0,
+          "unexpectedExtra": 0,
+          "duplicatePlayerRefs": 0,
+          "byRound": [
+            {
+              "round": "1",
+              "expected": 12,
+              "actual": 12,
+              "explicitNonPlaying": 0,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            },
+            {
+              "round": "2",
+              "expected": 11,
+              "actual": 11,
+              "explicitNonPlaying": 2,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            },
+            {
+              "round": "3",
+              "expected": 11,
+              "actual": 11,
+              "explicitNonPlaying": 2,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            },
+            {
+              "round": "4",
+              "expected": 11,
+              "actual": 11,
+              "explicitNonPlaying": 2,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            },
+            {
+              "round": "5",
+              "expected": 11,
+              "actual": 11,
+              "explicitNonPlaying": 2,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            },
+            {
+              "round": "6",
+              "expected": 11,
+              "actual": 11,
+              "explicitNonPlaying": 2,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            },
+            {
+              "round": "7",
+              "expected": 11,
+              "actual": 11,
+              "explicitNonPlaying": 2,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            },
+            {
+              "round": "8",
+              "expected": 11,
+              "actual": 11,
+              "explicitNonPlaying": 2,
+              "unexplainedMissing": 0,
+              "unexpectedExtra": 0,
+              "duplicatePlayerRefs": 0
+            }
+          ],
+          "minRoundRosterCoverage": 1.0,
+          "status": "complete"
+        },
+        "results": {
+          "expected": 89,
+          "valid": 89,
+          "status": "complete"
+        },
+        "pgnExpected": {
+          "expected": 55,
+          "playedGames": 88,
+          "playedUnknown": 0,
+          "forfeits": 1
+        },
+        "pgnMatched": {
+          "expected": 55,
+          "matched": 55,
+          "matchedExact": 55,
+          "matchedNameFallback": 0,
+          "keyNameMismatches": 0,
+          "unmatchedArchiveGames": 0
+        }
+      },
+      "resultsStatus": "results-complete",
+      "pgnAvailability": "advertised-partial",
+      "pgnCoverageScope": "selected-live-boards",
+      "archiveStatus": "matched-advertised-complete",
+      "pgnIngestStatus": "source-published-complete",
+      "pgnArchiveSources": [
+        "Chess-Results"
+      ],
+      "pgnSourceStatus": "fetched",
+      "pgnSourceErrorCode": null,
+      "pgnLastAttemptedAt": "2026-12-28T23:05:08+00:00",
+      "publicArchiveVerified": true,
+      "offlineRematchEvidenceVerified": false,
+      "playableComplete": false,
+      "playablePublishedComplete": true,
+      "eventComplete": false,
+      "counts": {
+        "players": 24,
+        "standings": 24,
+        "roundsExpected": 8,
+        "roundsCaptured": 8,
+        "pairings": 103,
+        "unresolvedPairings": 0,
+        "nonByePairings": 89,
+        "playedGames": 88,
+        "forfeits": 1,
+        "advertisedPGN": 55,
+        "lichessBroadcastGames": 0,
+        "lichessUnmatchedResidual": 0,
+        "lichessIncompleteResidual": 0,
+        "archivedGames": 55,
+        "playableArchivedGames": 55,
+        "excludedArchivedGames": 0,
+        "playableMatchedPairings": 55,
+        "matchedPairings": 55,
+        "localGameFingerprints": 55
+      },
+      "advertisedCoverage": 1.0,
+      "allBoardCoverage": 0.625,
       "lichessScopeVerified": true,
       "publishable": true,
       "replayCoverage": {
