@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261228T084120Z-3cde6b9b",
-  "generatedAt": "2026-12-28T08:49:18+00:00",
+  "snapshotId": "20261228T165905Z-8870211a",
+  "generatedAt": "2026-12-28T17:05:25+00:00",
   "player": {
     "fideID": "150110649",
     "id": "fide-150110649",
@@ -21,17 +21,17 @@
     ]
   },
   "totals": {
-    "games": 6,
-    "archivedGames": 6,
-    "playableGames": 1,
+    "games": 14,
+    "archivedGames": 14,
+    "playableGames": 9,
     "excludedGames": 5,
-    "events": 1,
-    "pgnEvents": 1,
-    "participationEvents": 7,
+    "events": 2,
+    "pgnEvents": 2,
+    "participationEvents": 8,
     "packages": 2,
-    "bytes": 3492,
+    "bytes": 22300,
     "stages": {
-      "U16": 6
+      "U16": 14
     }
   },
   "packages": [
@@ -39,13 +39,13 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-150110649/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/cd/cd1ebbd09038db5008c10a8bfc1538487d1f7e73acc6b44bb0b1bebca287aa09.pgn",
-      "objectPath": "data/pgn/objects/sha256/cd/cd1ebbd09038db5008c10a8bfc1538487d1f7e73acc6b44bb0b1bebca287aa09.pgn",
-      "gameCount": 1,
-      "pgnBytes": 1746,
-      "sha256": "cd1ebbd09038db5008c10a8bfc1538487d1f7e73acc6b44bb0b1bebca287aa09",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/67/6738b9758a32816fa43f3cc9a6edef2175f19fcd6f7c419bc3a0b1c17142f18b.pgn",
+      "objectPath": "data/pgn/objects/sha256/67/6738b9758a32816fa43f3cc9a6edef2175f19fcd6f7c419bc3a0b1c17142f18b.pgn",
+      "gameCount": 9,
+      "pgnBytes": 11150,
+      "sha256": "6738b9758a32816fa43f3cc9a6edef2175f19fcd6f7c419bc3a0b1c17142f18b",
       "stages": {
-        "U16": 1
+        "U16": 9
       },
       "sources": [
         "Lichess Broadcasts"
@@ -55,13 +55,13 @@
       "id": "U16",
       "label": "U16 PGN",
       "pgnPath": "data/pgn/by-player/fide-150110649/U16.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/1c/1c3a784ae35f9cb3f414bbceb199b3bd73b4dc8c16ef890b6c984dee929ba5dd.pgn",
-      "objectPath": "data/pgn/objects/sha256/1c/1c3a784ae35f9cb3f414bbceb199b3bd73b4dc8c16ef890b6c984dee929ba5dd.pgn",
-      "gameCount": 1,
-      "pgnBytes": 1746,
-      "sha256": "1c3a784ae35f9cb3f414bbceb199b3bd73b4dc8c16ef890b6c984dee929ba5dd",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/43/43a5ac162f52b5b18771720f1eaebf1b717367c21d64a4aee285d5826f22d53c.pgn",
+      "objectPath": "data/pgn/objects/sha256/43/43a5ac162f52b5b18771720f1eaebf1b717367c21d64a4aee285d5826f22d53c.pgn",
+      "gameCount": 9,
+      "pgnBytes": 11150,
+      "sha256": "43a5ac162f52b5b18771720f1eaebf1b717367c21d64a4aee285d5826f22d53c",
       "stages": {
-        "U16": 1
+        "U16": 9
       },
       "sources": [
         "Lichess Broadcasts"
@@ -69,6 +69,24 @@
     }
   ],
   "events": [
+    {
+      "id": "chess-results:1470614",
+      "source": "",
+      "name": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "tournamentID": "1470614",
+      "canonicalEventID": null,
+      "stage": "U16",
+      "naturalStage": "U16",
+      "eventStage": "",
+      "gameCount": 8,
+      "results": {
+        "1-0": 3,
+        "1/2-1/2": 4,
+        "0-1": 1
+      },
+      "nameTranslationPending": true
+    },
     {
       "id": "ev-6c135419c9823897",
       "source": "Lichess Broadcasts",
@@ -88,6 +106,222 @@
     }
   ],
   "games": [
+    {
+      "id": "a97d623608010289a11166c2a4688ffd4d1694369105ee21db732a01e3fce77a",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Zhao, Zong-Yuan",
+      "black": "Zhao, Chenyu",
+      "result": "1-0",
+      "round": "1",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "black",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "a97d623608010289a11166c2a4688ffd4d1694369105ee21db732a01e3fce77a",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 85,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "6dee8fe83aa582b7f186e181b71dd8f6885a0c925595460a9138f858bfeddb47",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Zhao, Chenyu",
+      "black": "Liu, Tian Yi",
+      "result": "1-0",
+      "round": "2",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "white",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "6dee8fe83aa582b7f186e181b71dd8f6885a0c925595460a9138f858bfeddb47",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 138,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "68f39de93b35e221b73cf1078d564bfa9598b5a8068062574b8b7bde55080c59",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Zhao, Chenyu",
+      "black": "Jaiswal, Sanskrit",
+      "result": "1/2-1/2",
+      "round": "6",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "white",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "68f39de93b35e221b73cf1078d564bfa9598b5a8068062574b8b7bde55080c59",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 144,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "68ff221fd8c4b43ceaf5258d3aad690b35999bb037f4d147adf9ac5863fb6647",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Zhao, Chenyu",
+      "black": "Chong, Jake",
+      "result": "1/2-1/2",
+      "round": "8",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "white",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "68ff221fd8c4b43ceaf5258d3aad690b35999bb037f4d147adf9ac5863fb6647",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 139,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "1756ca5facb61a97f1511fce7aa5503bd6a74062fd3b99dda36a8bd464d13292",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Zhao, Chenyu",
+      "black": "Buyankhishig, Batpelden",
+      "result": "0-1",
+      "round": "4",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "white",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "1756ca5facb61a97f1511fce7aa5503bd6a74062fd3b99dda36a8bd464d13292",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 142,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "6e17a5be49fc7e06654ad1e6db08e5fa92f4798d1dda9d22882757217cd768be",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Villamayor, Buenaventura",
+      "black": "Zhao, Chenyu",
+      "result": "1/2-1/2",
+      "round": "3",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "black",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "6e17a5be49fc7e06654ad1e6db08e5fa92f4798d1dda9d22882757217cd768be",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 170,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "7cdbb9ca361b830fd7517748bbd9e0fd48ea45276038be411b60e09dbbfe976e",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Cai, Ruichen",
+      "black": "Zhao, Chenyu",
+      "result": "1/2-1/2",
+      "round": "5",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "black",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "7cdbb9ca361b830fd7517748bbd9e0fd48ea45276038be411b60e09dbbfe976e",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 170,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "783091f92308cda36255414981ed839d6a70c934b59403665d74cb823b358134",
+      "event": "Hong Kong International Open Chess Championship 20",
+      "date": "2026-12-23",
+      "white": "Agar, Garig",
+      "black": "Zhao, Chenyu",
+      "result": "1-0",
+      "round": "7",
+      "stage": "U16",
+      "naturalStage": "U16",
+      "role": "black",
+      "rank": "78",
+      "tournamentID": "1470614",
+      "sourcePgnPath": "api/event-pgn?tnr=1470614&sha=8e21c79d32ad9a67",
+      "sha256": "783091f92308cda36255414981ed839d6a70c934b59403665d74cb823b358134",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 61,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "51a8fb892376a60ab73628569f2546aa7f4092c4a1d78c626a13bd5dc83bff93",
       "event": "20th Malaysian Chess Festival 2025 | Open",
