@@ -24,6 +24,8 @@ sys.path.insert(0, str(SCRIPT_DIR.parent))
 
 from crawl_player_events import load_china_fide_ids, search_player  # noqa: E402
 from event_targeting import DISCOVERY_POOL, target_overrides  # noqa: E402
+from evidence_store import EvidenceStore  # noqa: E402
+from request_telemetry import telemetry_scope  # noqa: E402
 from run_manager import atomic_json  # noqa: E402
 
 DISCOVERY_STATE = DISCOVERY_POOL.with_name("player-event-discovery-state.json")
@@ -78,17 +80,36 @@ def discover(
     discovered: set[str] = set()
     failures: list[dict[str, str]] = []
 
+    ev_root = (
+        None if pool_path.resolve() == DISCOVERY_POOL.resolve()
+        else pool_path.resolve().parent / "evidence-store"
+    )
+    ev_store = EvidenceStore(ev_root)
     for index, fide_id in enumerate(players):
         sink: list[str] = []
         try:
-            rows = search(fide_id, sink)
+            with telemetry_scope(purpose="discover-player", run_id=private_root.name):
+                rows = search(fide_id, sink)
             raw = (sink[0] if sink else "").encode("utf-8")
             raw_path = raw_root / f"fide{fide_id}.html.gz"
             with gzip.open(raw_path, "wb") as handle:
                 handle.write(raw)
             os.chmod(raw_path, 0o600)
-            chosen = rows[:latest_per_player]
             stamp = now_iso()
+            try:
+                ev_store.put(
+                    source_type="chess-results-player-search",
+                    target_id=fide_id,
+                    page_kind="search-result",
+                    body=raw,
+                    request_url="https://s3.chess-results.com/SpielerSuche.aspx?lan=1",
+                    fetched_at=stamp,
+                    run_id=private_root.name,
+                    retention_class="player-search",
+                )
+            except Exception:  # noqa: BLE001 - evidence store failure must not break discovery
+                pass
+            chosen = rows[:latest_per_player]
             player_state[fide_id] = {
                 "checkedAt": stamp,
                 "resultCount": len(rows),
@@ -157,12 +178,27 @@ def master_directory(root):
     import html
 
     url = "https://s3.chess-results.com/fed.aspx?lan=1&fed=CHN"
-    data, _, _ = fetch_bytes(Request(url, headers={"User-Agent": USER_AGENT}),
-                             timeout=45, retries=1, expected_types=("text/html", "application/xhtml+xml"))
+    with telemetry_scope(purpose="discover-directory", target_id="CHN", run_id=root.name):
+        data, final_url, _ = fetch_bytes(Request(url, headers={"User-Agent": USER_AGENT}),
+                                         timeout=45, retries=1, expected_types=("text/html", "application/xhtml+xml"))
     raw = root / "raw" / "chess-results"
     raw.mkdir(parents=True, exist_ok=True)
     with gzip.open(raw / "chn.html.gz", "wb") as stream:
         stream.write(data)
+    try:
+        EvidenceStore().put(
+            source_type="chess-results-directory",
+            target_id="CHN",
+            page_kind="fed-chn",
+            body=data,
+            request_url=url,
+            final_url=final_url,
+            fetched_at=now_iso(),
+            run_id=root.name,
+            retention_class="live-intermediate",
+        )
+    except Exception:  # noqa: BLE001 - evidence store failure must not break directory check
+        pass
     rows = re.findall(r"""<a\b[^>]*href=["'][^"']*?tnr(\d+)\.aspx[^"']*["'][^>]*>(.*?)</a>""",
                       decode_response(data), re.I | re.S)
     if not rows:

@@ -32,8 +32,16 @@ from html.parser import HTMLParser
 from typing import Any, Callable
 
 from apply_aliases_to_registry import sanitize_person_name
-from fetch_event_pgn import EVENT_PGN_ARCHIVE, source_explicitly_omits_pgn
+from evidence_store import EvidenceStore
+from fetch_event_pgn import (
+    EVENT_ATTEMPT_ROOT,
+    EVENT_PGN_ARCHIVE,
+    fide_event_id_for,
+    pgn_source_eligibility,
+    source_explicitly_omits_pgn,
+)
 from event_targeting import DISCOVERY_POOL
+from request_telemetry import record_http_request, telemetry_scope
 from source_http import SourceHTTPError, fetch_bytes
 from source_policy import (
     chess_results_release_policy,
@@ -309,12 +317,15 @@ class PageStore:
         reuse_cache: bool = True,
         max_age_seconds: int | None = None,
         failed_page: str | None = None,
+        evidence_store: EvidenceStore | None = None,
     ):
         self.root = root
+        self.reuse_cache = reuse_cache
         self.extra_roots = [path for path in extra_roots if path and path.is_dir()] if reuse_cache else []
         self.offline = offline
         self.max_age_seconds = max_age_seconds
         self.failed_page = failed_page
+        self.evidence_store = evidence_store
 
     def _meta_path(self, root: pathlib.Path, tournament_id: str) -> pathlib.Path:
         return root / f"tnr{tournament_id}" / "pages.json"
@@ -355,18 +366,103 @@ class PageStore:
             url = str(meta.get("url") or page_url(tournament_id, 0, None))
             if self.root and root != self.root:
                 self.save(tournament_id, kind, url, body, request_url=str(meta.get("requestURL") or ""), fetched_at=meta.get("fetchedAt"))
+            if self.evidence_store is not None:
+                record_http_request(
+                    provider="chess-results",
+                    url=expected_request_url or url,
+                    method="GET",
+                    purpose="event-detail-cache",
+                    target_id=tournament_id,
+                    cache_hit=True,
+                    byte_count=len(raw),
+                    outcome="cache-hit",
+                    db_path=self.evidence_store.root.parent / "telemetry" / "telemetry.sqlite",
+                )
             return body, url
+        # Fallback to independent content-addressed evidence store when run
+        # directories were rotated/pruned. Never read cache on --force-source.
+        if self.evidence_store is not None and (self.offline or self.reuse_cache):
+            try:
+                stored = self.evidence_store.get_latest(
+                    "chess-results-event",
+                    tournament_id,
+                    kind,
+                    expected_request_url=None if self.offline else expected_request_url,
+                    max_age_seconds=None if self.offline else self.max_age_seconds,
+                )
+            except Exception as exc:
+                if self.offline:
+                    raise EventCaptureError(
+                        "PAGE_CACHE_CORRUPT",
+                        f"证据仓校验失败：{exc}",
+                        failed_page=kind,
+                        structural=False,
+                    ) from exc
+                stored = None
+            if stored is not None:
+                body = stored["body"].decode("utf-8", errors="replace")
+                url = stored["url"] or page_url(tournament_id, 0, None)
+                if self.root:
+                    self.save(
+                        tournament_id,
+                        kind,
+                        url,
+                        body,
+                        request_url=stored["requestURL"],
+                        fetched_at=stored["fetchedAt"],
+                        persist_evidence=False,
+                    )
+                record_http_request(
+                    provider="chess-results",
+                    url=stored["requestURL"] or url,
+                    method="GET",
+                    purpose="event-evidence-store-cache",
+                    target_id=tournament_id,
+                    cache_hit=True,
+                    byte_count=stored["bytes"],
+                    outcome="cache-hit",
+                    db_path=self.evidence_store.root.parent / "telemetry" / "telemetry.sqlite",
+                )
+                return body, url
         return None
 
-    def save(self, tournament_id: str, kind: str, url: str, body: str, *, request_url: str = "", fetched_at: str | None = None) -> dict[str, Any]:
+    def save(
+        self,
+        tournament_id: str,
+        kind: str,
+        url: str,
+        body: str,
+        *,
+        request_url: str = "",
+        fetched_at: str | None = None,
+        persist_evidence: bool = True,
+    ) -> dict[str, Any]:
         content = body.encode("utf-8")
+        effective_fetched = fetched_at or now_iso()
+        effective_request = request_url or url
         entry = {
             "url": url,
-            "requestURL": request_url or url,
+            "requestURL": effective_request,
             "sha256": hashlib.sha256(content).hexdigest(),
             "bytes": len(content),
-            "fetchedAt": fetched_at or now_iso(),
+            "fetchedAt": effective_fetched,
         }
+        if persist_evidence and self.evidence_store is not None:
+            try:
+                self.evidence_store.put(
+                    source_type="chess-results-event",
+                    target_id=tournament_id,
+                    page_kind=kind,
+                    body=content,
+                    request_url=effective_request,
+                    final_url=url,
+                    fetched_at=effective_fetched,
+                    parser_version=PARSER_VERSION,
+                    run_id=self.root.parent.parent.name if self.root and len(self.root.parents) >= 2 else "",
+                    retention_class="final-event",
+                )
+            except Exception:  # noqa: BLE001 - evidence mirror must not abort capture
+                pass
         if self.root is None:
             return entry
         root = self.root / f"tnr{tournament_id}"
@@ -963,7 +1059,8 @@ class EventCollector:
         else:
             if self.pages_fetched:
                 time.sleep(self.options.delay)
-            body, url = fetch_page_body(self.tid, art, round_no, self.options.timeout, self.options.retries)
+            with telemetry_scope(purpose=f"event-detail:{kind}", target_id=self.tid):
+                body, url = fetch_page_body(self.tid, art, round_no, self.options.timeout, self.options.retries)
             # Persist raw evidence *before* parsing: parser failures must be
             # reproducible offline and interrupted runs resume page-by-page.
             entry = self.store.save(self.tid, kind, url, body, request_url=expected_url)
@@ -1624,6 +1721,12 @@ def main() -> int:
         parser_replay = bool(entry.get("parserVersion") and entry["parserVersion"] != PARSER_VERSION
                              and previous_root and not args.force_source and not args.pgn_only)
         offline = args.replay or parser_replay
+        default_state = (local_state_root() / "chess-results" / "capture-state.json").resolve()
+        ev_root = (
+            local_state_root() / "evidence-store"
+            if CAPTURE_STATE.resolve() == default_state
+            else CAPTURE_STATE.resolve().parent / "evidence-store"
+        )
         store = PageStore(
             None if args.dry_run else snapshot_output,
             extra_roots,
@@ -1631,6 +1734,7 @@ def main() -> int:
             reuse_cache=not args.force_source,
             max_age_seconds=cache_max_age(entry),
             failed_page=entry.get("failedPage"),
+            evidence_store=EvidenceStore(ev_root) if not args.dry_run else None,
         )
         collector_options = dataclasses.replace(options, offline=offline)
         collector = EventCollector(
@@ -1766,7 +1870,15 @@ def main() -> int:
     # layers; without it, collection stays entirely in the private run area.
     # Manual/community data is never mutated in either mode.
     complete_ids = [item["tournamentID"] for item in stats if item.get("status") == "complete"]
-    pgn_ids = [tid for tid in complete_ids if tid in pgn_targets and not source_explicitly_omits_pgn(tid)]
+    pgn_ids = [
+        tid for tid in complete_ids
+        if tid in pgn_targets and pgn_source_eligibility(
+            tid,
+            overwrite=args.overwrite,
+            pgn_only=args.pgn_only,
+            omits_pgn_fn=source_explicitly_omits_pgn,
+        )["eligible"]
+    ]
     if publish and not args.dry_run and not args.no_players and complete_ids:
         command = [
             sys.executable,
@@ -1802,8 +1914,18 @@ def main() -> int:
         if pgn_returncode == 4:
             for tid in pgn_ids:
                 archive = EVENT_PGN_ARCHIVE / f"tnr{tid}.pgn"
-                if archive.is_file() or source_explicitly_omits_pgn(tid):
+                if archive.is_file():
                     continue
+                if source_explicitly_omits_pgn(tid) and not fide_event_id_for(tid):
+                    continue
+                attempt_path = EVENT_ATTEMPT_ROOT / f"tnr{tid}.json"
+                if attempt_path.is_file():
+                    try:
+                        attempt = json.loads(attempt_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        attempt = {}
+                    if attempt.get("status") == "not-published":
+                        continue
                 record_target_result(
                     captured_events,
                     tid,

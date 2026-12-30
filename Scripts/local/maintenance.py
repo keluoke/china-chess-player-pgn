@@ -19,6 +19,25 @@ BASE = ROOT / "maintenance"
 POOL = ROOT / "chess-results"
 REPO = "keluoke/china-chess-player-pgn"
 MASTER = "chess-association-master"
+DEFAULT_PARSER_VERSION = "chess-results-v9"
+
+
+def _load_parser_version():
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from sync_chess_results_event import PARSER_VERSION
+        return PARSER_VERSION
+    except Exception:
+        return DEFAULT_PARSER_VERSION
+
+
+def _record_stage(stage, status, **kwargs):
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from request_telemetry import record_stage_event
+        record_stage_event(stage=stage, status=status, **kwargs)
+    except Exception:
+        pass
 
 
 def read(path, default=None):
@@ -85,6 +104,87 @@ def github(*args):
     return subprocess.check_output(["gh", *args], timeout=60, env=dict(os.environ, HTTPS_PROXY="http://127.0.0.1:15236"))
 
 
+def select_event_queue(
+    pool_candidates,
+    published,
+    capture_state,
+    suppressed,
+    last_fn,
+    now_ts,
+    now_dt,
+    quarantine_dir,
+    *,
+    deliveries=None,
+    current_parser_version=None,
+):
+    """Select due event targets while preventing complete unpublished team events from looping."""
+    parser_ver = current_parser_version or _load_parser_version()
+    in_flight_run_ids = {
+        d.get("runId")
+        for d in (deliveries or [])
+        if d.get("status") in {"pushed", "ingested-to-main", "indexes-rebuilt", "deployed"}
+        and d.get("runId")
+    }
+
+    def isolated(tid):
+        if tid in suppressed:
+            return True
+        state = capture_state.get(tid, {})
+        return (state.get("status") == "quarantined" and
+                (state.get("errorCode") != "EVENT_EMPTY" or now_ts - epoch(state.get("updatedAt")) < 604800))
+
+    queue = []
+    skipped = {"teamCapturedUnpublished": 0, "deliveredPendingSnapshot": 0}
+    for tid, item in pool_candidates.items():
+        if isolated(tid) or not tid.isdigit() or tid in published or item.get("status") != "pending":
+            continue
+        is_master = item.get("masterDirectory") or re.search(r"棋协大师赛|CCA Master Tournament", item.get("eventName", ""), re.I)
+        if not is_master and not item.get("fideIDs"):
+            continue
+        cap = capture_state.get(tid, {})
+        date = epoch(cap.get("dateEnd") or item.get("date")) or epoch(item.get("firstDiscoveredAt"))
+        age = (now_ts - date) / 86400
+        hours = interval(age)
+        # H10: locally complete historical team events cannot pass the public
+        # team gate yet (D7). Stop re-queuing them unless parserVersion changes,
+        # the event is still in the active/post-event window, or recheck is set.
+        if (
+            cap.get("status") == "complete"
+            and cap.get("format") == "team"
+            and cap.get("parserVersion") == parser_ver
+            and hours is None
+            and not item.get("recheckRequestedAt")
+        ):
+            skipped["teamCapturedUnpublished"] += 1
+            continue
+        cap_run_root = str(cap.get("runPrivateRoot") or "")
+        cap_run_id = Path(cap_run_root).name if cap_run_root else ""
+        if (
+            cap.get("status") == "complete"
+            and cap.get("parserVersion") == parser_ver
+            and hours is None
+            and cap_run_id in in_flight_run_ids
+            and not item.get("recheckRequestedAt")
+        ):
+            skipped["deliveredPendingSnapshot"] += 1
+            continue
+        started, result, detail = last_fn("event:" + tid)
+        if result == "ok" and hours is None:
+            continue
+        if result == "failed":
+            hours = 168 if detail == "EVENT_EMPTY" else 24
+        if started and now_ts - started < (hours or 24) * 3600:
+            continue
+        if is_master and age < 1 and not 8 <= now_dt.hour < 22:
+            continue
+        if (quarantine_dir / tid).exists() or age < 0:
+            continue
+        if not is_master and (age > 365 or not item.get("date")):
+            continue
+        queue.append((0 if is_master else 1, -date, tid))
+    return queue, skipped
+
+
 def tick(collector):
     now = datetime.now(ZONE)
     ts = int(now.timestamp())
@@ -115,8 +215,36 @@ def tick(collector):
                 result = "ok" if rc == 0 and current["result"] == "ok" else "failed"
                 detail = current.get("errorCode") or ""
                 if action[0] == "event-queue":
-                    target = read(ROOT/"runs"/run_id/"result.json", {}).get("targets", {}).get(action[2], {})
-                    detail = target.get("errorCode") or target.get("status") or detail
+                    target_id = action[2]
+                    target = read(ROOT/"runs"/run_id/"result.json", {}).get("targets", {}).get(target_id, {})
+                    cap_status = target.get("status") or ""
+                    detail = target.get("errorCode") or cap_status or detail
+                    fin_status = current.get("finalizationStatus") or (
+                        "failed" if current.get("errorCode") == "FINAL_STATE_WRITE_FAILED" else "ok"
+                    )
+                    outbox_delivery = read(ROOT/"outbox"/run_id/"delivery.json", {})
+                    _record_stage(
+                        "capture",
+                        cap_status or ("ok" if rc == 0 else "failed"),
+                        run_id=run_id,
+                        target_id=target_id,
+                        error_code=target.get("errorCode") or "",
+                    )
+                    if outbox_delivery:
+                        _record_stage(
+                            "delivery",
+                            outbox_delivery.get("status") or "unknown",
+                            run_id=run_id,
+                            target_id=target_id,
+                            error_code=outbox_delivery.get("lastError") or "",
+                        )
+                    _record_stage(
+                        "finalization",
+                        fin_status,
+                        run_id=run_id,
+                        target_id=target_id,
+                        error_code=current.get("errorCode") or "" if fin_status != "ok" else "",
+                    )
         except Exception as exc:
             result, detail = "failed", type(exc).__name__
         db.execute("UPDATE runs SET finished=?,result=?,run_id=?,detail=? WHERE rowid=?",
@@ -189,30 +317,17 @@ def tick(collector):
         return (state.get("status") == "quarantined" and
                 (state.get("errorCode") != "EVENT_EMPTY" or ts-epoch(state.get("updatedAt")) < 604800))
 
-    queue = []
-    for tid, item in pool().items():
-        if isolated(tid) or not tid.isdigit() or tid in published or item.get("status") != "pending":
-            continue
-        is_master = item.get("masterDirectory") or re.search(r"棋协大师赛|CCA Master Tournament", item.get("eventName",""), re.I)
-        if not is_master and not item.get("fideIDs"):
-            continue
-        date = epoch(item.get("date")) or epoch(item.get("firstDiscoveredAt"))
-        age = (ts-date)/86400
-        started, result, detail = last("event:"+tid)
-        hours = interval(age)
-        if result == "ok" and hours is None:
-            continue
-        if result == "failed":
-            hours = 168 if detail == "EVENT_EMPTY" else 24
-        if started and ts-started < (hours or 24)*3600:
-            continue
-        if is_master and age < 1 and not 8 <= now.hour < 22:
-            continue
-        if (BASE/"quarantine"/tid).exists() or age < 0:
-            continue
-        if not is_master and (age > 365 or not item.get("date")):
-            continue
-        queue.append((0 if is_master else 1, -date, tid))
+    queue, queue_skipped = select_event_queue(
+        pool(),
+        published,
+        capture,
+        suppressed,
+        last,
+        ts,
+        now,
+        BASE/"quarantine",
+        deliveries=deliveries,
+    )
     if queue and (min(queue)[0] == 0 or ts-last("ordinary")[0] >= 7200):
         priority, _, tid = min(queue)
         if priority:
@@ -239,7 +354,9 @@ def tick(collector):
     save(BASE/"review.json",check)
     latest = db.execute("SELECT task,result,detail,run_id,started FROM runs WHERE rowid IN (SELECT max(rowid) FROM runs GROUP BY task)").fetchall()
     status = dict(checkedAt=ts, snapshot=inputs["events"].get("snapshotId"), playerQueue=len(players),
-        eventsDue=len(queue), masterGroups=len(master), masterGaps=len(gaps), needsSource=sum(not e.get("tournamentID") for e in gaps),
+        eventsDue=len(queue), teamCapturedUnpublished=queue_skipped["teamCapturedUnpublished"],
+        deliveredPendingSnapshot=queue_skipped["deliveredPendingSnapshot"],
+        masterGroups=len(master), masterGaps=len(gaps), needsSource=sum(not e.get("tournamentID") for e in gaps),
         delivery=Counter(d["status"] for d in deliveries), tasks=latest)
     save(BASE/"status.json",status)
     save(BASE/"reports"/(str(now.date())+".json"),status)

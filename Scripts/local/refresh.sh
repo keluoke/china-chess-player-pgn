@@ -223,6 +223,25 @@ on_exit() {
     finish_attempt=$((finish_attempt + 1))
   done
   if [ "$finish_ok" != "true" ]; then
+    fallback_file="$RUN_DIR/diagnostics/final-state-fallback.json"
+    mkdir -p "$RUN_DIR/diagnostics"
+    ORIG_STATUS="$status" ORIG_RESULT="$result" ORIG_ERROR_CODE="$ERROR_CODE" \
+    DATA_COMMITTED_FLAG="$DATA_COMMITTED" DELIVERY_PENDING_FLAG="$DELIVERY_PENDING" \
+    py - "$fallback_file" <<'PY' 2>/dev/null || true
+import json, os, pathlib, sys, datetime as dt
+path = pathlib.Path(sys.argv[1])
+payload = {
+    "schemaVersion": 1,
+    "recordedAt": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
+    "originalReturnCode": int(os.environ.get("ORIG_STATUS", "0") or 0),
+    "originalResult": os.environ.get("ORIG_RESULT", ""),
+    "originalErrorCode": os.environ.get("ORIG_ERROR_CODE", "") or None,
+    "dataCommitted": os.environ.get("DATA_COMMITTED_FLAG") == "true",
+    "deliveryPending": os.environ.get("DELIVERY_PENDING_FLAG") == "true",
+    "finalizationStatus": "failed",
+}
+path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
     status=5
     ERROR_CODE="FINAL_STATE_WRITE_FAILED"
     if [ "$command" = "discover-events" ] && [ -s "$RUN_DIR/result.json" ]; then
@@ -575,7 +594,7 @@ commit_prepared_release() {
       return 0
     fi
     DATA_COMMITTED=false
-    PUSH_SUMMARY="已投递 GitHub；待云端校验与上线确认（$changed）"
+    PUSH_SUMMARY="已投递 GitHub；待云端校验与上线确认（${changed}）"
   else
     DATA_COMMITTED=false
     PUSH_SUMMARY="已提交 ${changed}；未推送（--no-push），发布包已保存到 outbox"

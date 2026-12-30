@@ -47,6 +47,7 @@ from sync_static_pgn import (  # noqa: E402
 )
 from source_policy import require_chess_results_publication  # noqa: E402
 from source_http import SourceHTTPError, fetch_bytes  # noqa: E402
+from request_telemetry import telemetry_scope  # noqa: E402
 from stable_json import write_json  # noqa: E402
 
 SOURCES_CSV = REPO_ROOT / "data" / "manual" / "chess-results-starting-rank-sources.csv"
@@ -284,6 +285,34 @@ def _read_json(path: pathlib.Path) -> dict[str, Any]:
 def fide_event_id_for(tournament_id: str) -> str:
     value = clean(_read_json(EVENT_DETAILS / f"tnr{tournament_id}.json").get("fideEventID") or "")
     return value if re.fullmatch(r"\d{4,12}", value) else ""
+
+
+def pgn_source_eligibility(
+    tournament_id: str,
+    *,
+    overwrite: bool = False,
+    pgn_only: bool = False,
+    omits_pgn_fn: Any = None,
+) -> dict[str, Any]:
+    """Classify PGN source eligibility without conflating CR omission and FIDE supplement."""
+    archive_path = EVENT_PGN_ARCHIVE / f"tnr{tournament_id}.pgn"
+    if not overwrite and archive_path.is_file():
+        return {"eligible": False, "reason": "archive-present", "via": "local-archive", "fideEventID": fide_event_id_for(tournament_id)}
+    checker = omits_pgn_fn or source_explicitly_omits_pgn
+    if checker(tournament_id):
+        fide_id = fide_event_id_for(tournament_id)
+        if not fide_id:
+            return {"eligible": False, "reason": "source-omits-no-fide-id", "via": "none", "fideEventID": ""}
+        if not overwrite and not pgn_only:
+            prev_attempt = _read_json(EVENT_ATTEMPT_ROOT / f"tnr{tournament_id}.json")
+            if (
+                prev_attempt.get("status") == "not-published"
+                and prev_attempt.get("errorCode") == "FIDE_EVENT_PGN_NOT_PUBLISHED"
+                and clean(prev_attempt.get("fideEventID") or "") == fide_id
+            ):
+                return {"eligible": False, "reason": "fide-not-published-cached", "via": "fide-event-id", "fideEventID": fide_id}
+        return {"eligible": True, "reason": "fide-supplement-eligible", "via": "fide-event-id", "fideEventID": fide_id}
+    return {"eligible": True, "reason": "chess-results-advertised-or-unverified", "via": "chess-results", "fideEventID": fide_event_id_for(tournament_id)}
 
 
 def _save_private_fide_page(private_root: pathlib.Path | None, event_id: str, body: bytes, url: str) -> None:
@@ -564,9 +593,9 @@ def process_event(
         pgn = archive_path.read_text(encoding="utf-8", errors="replace")
     elif full_archive and source_explicitly_omits_pgn(tournament_id):
         # A pairing page that was fully captured but exposes no per-game PGN
-        # links is primary evidence that this source does not publish PGN for
-        # the event.  Do not create an empty archive or hammer the generic
-        # search form; the caller records it as a source gap and moves on.
+        # links is primary evidence that Chess-Results does not publish PGN for
+        # the event.  Only fall through to the official FIDE event supplement
+        # when a unique FIDE-Event-ID is present.
         fide_event_id = fide_event_id_for(tournament_id)
         if not fide_event_id:
             result["status"] = "source_unavailable"
@@ -576,7 +605,9 @@ def process_event(
         try:
             print(f"tnr{tournament_id}: 使用 FIDE-Event-ID {fide_event_id} 检查官方 PGN…", file=sys.stderr, flush=True)
             result["archiveSource"] = "fide-event-id"
-            pgn = download_fide_event_pgn(fide_event_id, private_root)
+            result["fideEventID"] = fide_event_id
+            with telemetry_scope(purpose="pgn-fide-supplement", target_id=tournament_id):
+                pgn = download_fide_event_pgn(fide_event_id, private_root)
             pgn, coverage = validate_fide_supplement(_read_json(EVENT_DETAILS / f"tnr{tournament_id}.json"), pgn)
             result["archiveSource"] = "fide-event-id"
             result["supplementMatched"] = coverage["matched"]
@@ -605,7 +636,8 @@ def process_event(
     else:
         try:
             print(f"tnr{tournament_id}: 正在抓取完整 PGN 棋谱…", file=sys.stderr, flush=True)
-            pgn = download_chess_results_pgn("", tournament_id)
+            with telemetry_scope(purpose="pgn-chess-results", target_id=tournament_id):
+                pgn = download_chess_results_pgn("", tournament_id)
         except Exception as exc:
             result["status"] = "error"
             result["error"] = str(exc)
@@ -753,6 +785,7 @@ def main() -> int:
                     "status": "empty-response",
                     "errorCode": "SOURCE_PGN_EMPTY",
                     "via": res.get("archiveSource") or "chess-results",
+                    **({"fideEventID": res["fideEventID"]} if res.get("fideEventID") else {}),
                 }
             elif status == "error":
                 stats["eventsError"] += 1
@@ -761,6 +794,7 @@ def main() -> int:
                     "status": "fetch-failed",
                     "errorCode": source_error_code(res.get("error"), "SOURCE_PGN_FETCH_FAILED"),
                     "via": res.get("archiveSource") or "chess-results",
+                    **({"fideEventID": res["fideEventID"]} if res.get("fideEventID") else {}),
                 }
             elif status == "source_unavailable":
                 stats["eventsSourceUnavailable"] += 1
@@ -768,10 +802,16 @@ def main() -> int:
                     "status": "not-published",
                     "errorCode": res["error"] or "SOURCE_PGN_NOT_PUBLISHED",
                     "via": res.get("archiveSource") or "chess-results",
+                    **({"fideEventID": res["fideEventID"]} if res.get("fideEventID") else {}),
                 }
             else:
                 stats["eventsWithGames"] += 1
-                outcomes[tid] = {"status": "fetched", "games": res["games"], "via": res.get("archiveSource") or "chess-results"}
+                outcomes[tid] = {
+                    "status": "fetched",
+                    "games": res["games"],
+                    "via": res.get("archiveSource") or "chess-results",
+                    **({"fideEventID": res["fideEventID"]} if res.get("fideEventID") else {}),
+                }
                 stats["games"] += res["games"]
                 stats["gamesAssigned"] += res["assigned"]
                 stats["gamesUnassigned"] += res["unassigned"]

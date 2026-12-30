@@ -79,6 +79,27 @@ def now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
+def sanitize_diagnostic_text(value: str | None) -> str | None:
+    """Replace lone UTF-8 surrogates in diagnostic strings only.
+
+    Never apply this to business data (names, PGNs, hashes, or manifest paths).
+    """
+    if value is None:
+        return None
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        return value
+    out: list[str] = []
+    for ch in value:
+        code = ord(ch)
+        if 0xDC80 <= code <= 0xDCFF:
+            out.append(f"\\x{code - 0xDC00:02x}")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def atomic_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -194,7 +215,10 @@ def update(run_dir: pathlib.Path, **values: Any) -> dict[str, Any]:
     payload = read_json(run_dir / "run.json")
     if not payload:
         raise RunManagerError("RUN_STATE_MISSING", f"找不到运行状态：{run_dir}")
-    payload.update({key: value for key, value in values.items() if value is not None})
+    cleaned = {key: value for key, value in values.items() if value is not None}
+    if "message" in cleaned and isinstance(cleaned["message"], str):
+        cleaned["message"] = sanitize_diagnostic_text(cleaned["message"])
+    payload.update(cleaned)
     payload["updatedAt"] = now()
     atomic_json(run_dir / "run.json", payload)
     atomic_json(local_state_root() / "current.json", payload)
@@ -208,8 +232,9 @@ def finish(run_dir: pathlib.Path, code: int, result: str, error_code: str, messa
         stage="finished",
         result=result,
         returnCode=code,
-        errorCode=error_code or None,
-        message=message,
+        errorCode=sanitize_diagnostic_text(error_code) or None,
+        message=sanitize_diagnostic_text(message) or "",
+        finalizationStatus="ok",
         finishedAt=now(),
     )
     lock = local_state_root() / "active.lock"
@@ -248,11 +273,11 @@ def record_error(
 ) -> dict[str, Any]:
     payload = {
         "schemaVersion": 1,
-        "stage": stage or "unknown",
-        "code": code or "UNEXPECTED_FAILURE",
-        "message": message,
-        "hint": hint or None,
-        "evidence": evidence or None,
+        "stage": sanitize_diagnostic_text(stage) or "unknown",
+        "code": sanitize_diagnostic_text(code) or "UNEXPECTED_FAILURE",
+        "message": sanitize_diagnostic_text(message) or "",
+        "hint": sanitize_diagnostic_text(hint) or None,
+        "evidence": sanitize_diagnostic_text(evidence) or None,
         "recordedAt": now(),
     }
     atomic_json(run_dir / "error.json", payload)
