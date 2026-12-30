@@ -105,6 +105,9 @@ bash Scripts/local/refresh.sh registry
 bash Scripts/local/refresh.sh discover-events
 bash Scripts/local/refresh.sh discover-events -- 8600000 8600001
 
+# 受独立预算账本约束的只读来源能力探测（不修改公开数据/候选池；使用 fcntl 跨进程互斥）。
+bash Scripts/local/refresh.sh probe-sources -- --campaign round2 --max-requests 20 --dry-run
+
 # Chess-Results：全量抓取（raw 只写仓库外私有区）→ 本地清洗 → 与已发布副本
 # 比对合并（一致跳过，冲突以本地清洗数据为准）→ 赛事 PGN 先上传 R2 并回读
 # SHA-256 → manifest 发布；R2 失败则整批 fail-closed，逐页原子落盘，坏目标隔离绕行

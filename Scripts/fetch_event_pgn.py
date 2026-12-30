@@ -47,7 +47,7 @@ from sync_static_pgn import (  # noqa: E402
 )
 from source_policy import require_chess_results_publication  # noqa: E402
 from source_http import SourceHTTPError, fetch_bytes  # noqa: E402
-from request_telemetry import telemetry_scope  # noqa: E402
+from request_telemetry import record_stage_event, telemetry_scope  # noqa: E402
 from stable_json import write_json  # noqa: E402
 
 SOURCES_CSV = REPO_ROOT / "data" / "manual" / "chess-results-starting-rank-sources.csv"
@@ -287,14 +287,34 @@ def fide_event_id_for(tournament_id: str) -> str:
     return value if re.fullmatch(r"\d{4,12}", value) else ""
 
 
+def _parse_iso_dt(value: Any) -> dt.datetime | None:
+    text = clean(str(value or ""))
+    if not text:
+        return None
+    try:
+        if len(text) == 10:
+            return dt.datetime.fromisoformat(text).replace(tzinfo=dt.timezone.utc)
+        stamp = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp.replace(tzinfo=dt.timezone.utc) if stamp.tzinfo is None else stamp.astimezone(dt.timezone.utc)
+
+
 def pgn_source_eligibility(
     tournament_id: str,
     *,
     overwrite: bool = False,
     pgn_only: bool = False,
     omits_pgn_fn: Any = None,
+    now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Classify PGN source eligibility without conflating CR omission and FIDE supplement."""
+    """Classify PGN source eligibility without conflating CR omission and FIDE supplement.
+
+    R07: ``FIDE_EVENT_PGN_NOT_PUBLISHED`` uses time-bounded TTLs rather than an
+    indefinite cache: recent events (<=14d since end date) are rechecked after
+    48h, while historical events (>14d) are rechecked after 90d. Network or
+    strict-match failures always remain retry-eligible.
+    """
     archive_path = EVENT_PGN_ARCHIVE / f"tnr{tournament_id}.pgn"
     if not overwrite and archive_path.is_file():
         return {"eligible": False, "reason": "archive-present", "via": "local-archive", "fideEventID": fide_event_id_for(tournament_id)}
@@ -305,12 +325,36 @@ def pgn_source_eligibility(
             return {"eligible": False, "reason": "source-omits-no-fide-id", "via": "none", "fideEventID": ""}
         if not overwrite and not pgn_only:
             prev_attempt = _read_json(EVENT_ATTEMPT_ROOT / f"tnr{tournament_id}.json")
+            prev_status = prev_attempt.get("status")
+            prev_code = prev_attempt.get("errorCode")
+            if prev_status in {"failed", "error", "fetch-failed"}:
+                return {"eligible": True, "reason": "fide-retry-eligible", "via": "fide-event-id", "fideEventID": fide_id}
             if (
-                prev_attempt.get("status") == "not-published"
-                and prev_attempt.get("errorCode") == "FIDE_EVENT_PGN_NOT_PUBLISHED"
+                prev_status == "not-published"
+                and prev_code == "FIDE_EVENT_PGN_NOT_PUBLISHED"
                 and clean(prev_attempt.get("fideEventID") or "") == fide_id
             ):
-                return {"eligible": False, "reason": "fide-not-published-cached", "via": "fide-event-id", "fideEventID": fide_id}
+                ref_now = now or dt.datetime.now(dt.timezone.utc)
+                attempted_dt = _parse_iso_dt(prev_attempt.get("attemptedAt") or prev_attempt.get("updatedAt"))
+                detail = _read_json(EVENT_DETAILS / f"tnr{tournament_id}.json")
+                event_end_dt = _parse_iso_dt(detail.get("dateEnd") or detail.get("dateBegin"))
+                event_age_days = (ref_now - event_end_dt).total_seconds() / 86400.0 if event_end_dt else 0.0
+                ttl_hours = 90 * 24 if event_age_days > 14 else 48
+                if attempted_dt is not None and (ref_now - attempted_dt).total_seconds() >= ttl_hours * 3600:
+                    return {
+                        "eligible": True,
+                        "reason": "fide-not-published-recheck-due",
+                        "via": "fide-event-id",
+                        "fideEventID": fide_id,
+                        "ttlHours": ttl_hours,
+                    }
+                return {
+                    "eligible": False,
+                    "reason": "fide-not-published-cached",
+                    "via": "fide-event-id",
+                    "fideEventID": fide_id,
+                    "ttlHours": ttl_hours,
+                }
         return {"eligible": True, "reason": "fide-supplement-eligible", "via": "fide-event-id", "fideEventID": fide_id}
     return {"eligible": True, "reason": "chess-results-advertised-or-unverified", "via": "chess-results", "fideEventID": fide_event_id_for(tournament_id)}
 
@@ -826,6 +870,17 @@ def main() -> int:
     if not args.dry_run:
         for tid, outcome in outcomes.items():
             write_event_attempt(EVENT_ATTEMPT_ROOT, tid, attempted_at, outcome)
+            record_stage_event(
+                stage="pgn",
+                status=str(outcome.get("status") or "unknown"),
+                target_id=tid,
+                error_code=str(outcome.get("errorCode") or ""),
+                detail={
+                    k: outcome[k]
+                    for k in ("via", "fideEventID", "games")
+                    if k in outcome
+                } or None,
+            )
 
     if not args.dry_run and not args.defer_status_rebuild:
         previous = _read_json(COLLECTION_STATUS)

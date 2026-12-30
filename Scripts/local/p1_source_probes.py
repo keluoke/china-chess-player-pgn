@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import fcntl
 import gzip
 import hashlib
 import html
@@ -28,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -71,14 +73,38 @@ def p1_root(override: pathlib.Path | None = None) -> pathlib.Path:
 
 
 class WireBudget:
-    """Persistent, fail-closed counter enforcing D9 max wire requests."""
+    """Persistent, fail-closed, cross-process-locked counter enforcing wire caps."""
 
-    def __init__(self, root: pathlib.Path, max_requests: int = MAX_WIRE_REQUESTS):
+    def __init__(
+        self,
+        root: pathlib.Path,
+        max_requests: int = MAX_WIRE_REQUESTS,
+        *,
+        campaign: str = "round1",
+    ):
         self.root = root
-        self.path = root / "budget.json"
-        self.log_path = root / "probe-log.jsonl"
+        self.campaign = campaign or "round1"
+        if self.campaign == "round1":
+            self.path = root / "budget.json"
+            self.log_path = root / "probe-log.jsonl"
+        else:
+            safe_name = re.sub(r"[^a-z0-9_-]", "", self.campaign.lower()) or "custom"
+            self.path = root / f"budget-{safe_name}.json"
+            self.log_path = root / f"probe-log-{safe_name}.jsonl"
+        self.lock_path = root / f".{self.path.name}.lock"
         self.max_requests = int(max_requests)
-        self._load_or_init()
+        with self._locked():
+            self._load_or_init()
+
+    @contextlib.contextmanager
+    def _locked(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _load_or_init(self) -> dict[str, Any]:
         if self.path.exists():
@@ -89,7 +115,7 @@ class WireBudget:
             return data
         data = {
             "schemaVersion": 1,
-            "campaign": "chessdb-v0.3-p1-d9",
+            "campaign": f"chessdb-v0.3-p1-{self.campaign}",
             "maxRequests": self.max_requests,
             "used": 0,
             "createdAt": now_iso(),
@@ -110,31 +136,34 @@ class WireBudget:
 
     @property
     def used(self) -> int:
-        return int(self._load_or_init().get("used") or 0)
+        with self._locked():
+            return int(self._load_or_init().get("used") or 0)
 
     @property
     def remaining(self) -> int:
         return max(0, self.max_requests - self.used)
 
     def reserve_one(self, label: str, hypothesis: str, method: str, url: str) -> int:
-        data = self._load_or_init()
-        used = int(data.get("used") or 0)
-        if used >= self.max_requests:
-            raise BudgetExhaustedError(
-                f"D9 budget exhausted ({used}/{self.max_requests}) before {label} ({method} {classify_url_kind(url)})"
-            )
-        used += 1
-        data["used"] = used
-        self._save(data)
-        return used
+        with self._locked():
+            data = self._load_or_init()
+            used = int(data.get("used") or 0)
+            if used >= self.max_requests:
+                raise BudgetExhaustedError(
+                    f"Wire budget ({self.campaign}) exhausted ({used}/{self.max_requests}) before {label} ({method} {classify_url_kind(url)})"
+                )
+            used += 1
+            data["used"] = used
+            self._save(data)
+            return used
 
     def append_log(self, entry: dict[str, Any]) -> None:
-        with self.log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        try:
-            os.chmod(self.log_path, 0o600)
-        except OSError:
-            pass
+        with self._locked():
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            try:
+                os.chmod(self.log_path, 0o600)
+            except OSError:
+                pass
 
 
 class _NoAutoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -171,6 +200,8 @@ def wire_fetch(
     current_method = method.upper()
     current_data = data
     hops = 0
+    logical_id = uuid.uuid4().hex[:16]
+    run_id = os.environ.get("CHINA_CHESS_TELEMETRY_RUN_ID", "").strip() or f"p1-{budget.campaign}"
     total_started = time.monotonic()
 
     while True:
@@ -252,12 +283,14 @@ def wire_fetch(
             purpose=f"p1-probe:{hypothesis}:{label}",
             target_id=target_id,
             status_code=status_code,
-            redirect_hops=hops,
+            redirect_hops=0,
             byte_count=len(body),
             elapsed_ms=elapsed_ms,
             outcome=outcome,
             error_code=err_code,
-            run_id="p1-validation",
+            run_id=run_id,
+            logical_id=logical_id,
+            hop_index=hops,
         )
 
         if outcome == "redirect":
@@ -363,133 +396,10 @@ def extract_input_names(html_text: str) -> list[str]:
 
 
 def parse_crosstable_summary(html_text: str, base_url: str, m3_json: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Parse key facts from Chess-Results art=4 crosstable and diff against M3 JSON."""
-    from sync_chess_results_event import parse_html, clean, normalized_header
+    """Delegate crosstable verification to Scripts/crosstable_verify.py (R09)."""
+    from crosstable_verify import verify_crosstable
 
-    parser = parse_html(html_text, base_url)
-    target_table = None
-    for tbl in parser.tables:
-        if len(tbl) < 3:
-            continue
-        hdrs = [normalized_header(c.text) for c in tbl[0]]
-        if "name" in hdrs and any(re.fullmatch(r"\d+\.?(?:rd)?", h) for h in hdrs):
-            target_table = tbl
-            break
-    if target_table is None:
-        return {"found": False, "tableCount": len(parser.tables)}
-
-    hdrs = [normalized_header(c.text) for c in target_table[0]]
-    raw_hdrs = [c.text for c in target_table[0]]
-    round_cols = [(i, int(re.match(r"(\d+)", h).group(1))) for i, h in enumerate(hdrs) if re.fullmatch(r"\d+\.?(?:rd)?", h)]
-    idx_rk = next((i for i, h in enumerate(hdrs) if h in {"rk", "rank"}), None)
-    idx_sno = next((i for i, h in enumerate(hdrs) if h in {"sno", "no"}), None)
-    idx_name = next((i for i, h in enumerate(hdrs) if h == "name"), None)
-    idx_fide = next((i for i, h in enumerate(hdrs) if h == "fideid"), None)
-    idx_pts = next((i for i, h in enumerate(hdrs) if h == "pts"), None)
-    tb_indices = [i for i, h in enumerate(hdrs) if h.startswith("tb")]
-
-    # Build crosstable games keyed by (round, sorted pair of playerNo)
-    rows_parsed = 0
-    edge_observations: dict[tuple[int, str, str], list[tuple[str, str, str]]] = {}
-    special_cells: list[str] = []
-    fide_count = 0
-    for row in target_table[1:]:
-        if idx_name is None or idx_name >= len(row):
-            continue
-        name = clean(row[idx_name].text)
-        if not name:
-            continue
-        sno = clean(row[idx_sno].text) if idx_sno is not None and idx_sno < len(row) else ""
-        if not sno and idx_rk is not None and idx_rk < len(row):
-            sno = clean(row[idx_rk].text)
-        rows_parsed += 1
-        if idx_fide is not None and idx_fide < len(row) and re.fullmatch(r"\d{5,10}", clean(row[idx_fide].text)):
-            fide_count += 1
-        for col_i, rno in round_cols:
-            if col_i >= len(row):
-                continue
-            cell = clean(row[col_i].text)
-            if not cell:
-                continue
-            # Typical cell: "23w1", "5b½", "12w0", "4b1K", "-1", "0", "½"
-            m = re.fullmatch(r"(\d+)([wb])([01½=]|0\.5)([kKfF+\-*]*)", cell)
-            if m:
-                opp, color, res, flag = m.groups()
-                if flag:
-                    special_cells.append(cell)
-                norm_res = "0.5" if res in {"½", "="} else res
-                w_no, b_no = (sno, opp) if color == "w" else (opp, sno)
-                if sno and opp:
-                    edge_observations.setdefault((rno, w_no, b_no), []).append((sno, color, norm_res + flag))
-            else:
-                if len(special_cells) < 30:
-                    special_cells.append(cell)
-
-    sym_ok = 0
-    sym_conflict = 0
-    single_sided = 0
-    opp_map = {"1": "0", "0": "1", "0.5": "0.5"}
-    for key, obs in edge_observations.items():
-        if len(obs) == 2:
-            (_, _, r1), (_, _, r2) = obs
-            b1, b2 = r1.rstrip("kKfF+-*"), r2.rstrip("kKfF+-*")
-            if opp_map.get(b1) == b2:
-                sym_ok += 1
-            else:
-                sym_conflict += 1
-        else:
-            single_sided += 1
-
-    result: dict[str, Any] = {
-        "found": True,
-        "headers": raw_hdrs,
-        "hasStartingNo": idx_sno is not None,
-        "hasRank": idx_rk is not None,
-        "hasFideID": idx_fide is not None,
-        "hasPts": idx_pts is not None,
-        "tieBreakColumns": len(tb_indices),
-        "rowsParsed": rows_parsed,
-        "fideRows": fide_count,
-        "roundColumns": [r for _, r in round_cols],
-        "uniquePairEdges": len(edge_observations),
-        "symmetricAgree": sym_ok,
-        "symmetricConflict": sym_conflict,
-        "singleSided": single_sided,
-        "specialCellSamples": list(dict.fromkeys(special_cells))[:15],
-    }
-
-    if m3_json:
-        # Compare M3 non-bye pairings vs crosstable edges
-        m3_edges: dict[tuple[int, str, str], str] = {}
-        m3_byes = 0
-        m3_forfeits = 0
-        for rrow in m3_json.get("rounds") or []:
-            rno = int(rrow.get("round") or 0)
-            for pair in rrow.get("pairings") or []:
-                wn = str((pair.get("white") or {}).get("playerNo") or "")
-                bn = str((pair.get("black") or {}).get("playerNo") or "")
-                res = str(pair.get("result") or "").strip()
-                if not wn or not bn:
-                    m3_byes += 1
-                    continue
-                if "K" in res or "k" in res or "+" in res or "-" in res:
-                    m3_forfeits += 1
-                m3_edges[(rno, wn, bn)] = res
-        matched = sum(1 for k in m3_edges if k in edge_observations)
-        flipped = sum(1 for (r, w, b) in m3_edges if (r, w, b) not in edge_observations and (r, b, w) in edge_observations)
-        missing = len(m3_edges) - matched - flipped
-        result["m3Comparison"] = {
-            "m3Players": len(m3_json.get("players") or []),
-            "m3Standings": len(m3_json.get("standings") or []),
-            "m3NonByePairings": len(m3_edges),
-            "m3Byes": m3_byes,
-            "m3ForfeitLike": m3_forfeits,
-            "matchedExactColor": matched,
-            "flippedColor": flipped,
-            "missingInCrosstable": missing,
-            "extraInCrosstable": len(set(edge_observations) - set(m3_edges)),
-        }
-    return result
+    return verify_crosstable(html_text, base_url, m3_json=m3_json)
 
 
 def parse_starting_rank_diff(html_text: str, base_url: str, m3_json: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -542,9 +452,22 @@ def load_kimi_event(tid: str) -> dict[str, Any] | None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run D9-capped P1 source capability probes.")
+    parser = argparse.ArgumentParser(description="Run budgeted P1/Round-2 source capability probes.")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--step", choices=["all", "h01", "events", "h08", "h06", "h03-forms", "h03", "live-t2", "h03-h06-finalize"], default="all")
+    parser.add_argument("--campaign", default="round1", help="Budget campaign name (round1 is immutable 30/30).")
+    parser.add_argument("--max-requests", type=int, default=MAX_WIRE_REQUESTS)
+    parser.add_argument("--large-tid", default="", help="Round 2 H08 large historical individual event TNR.")
+    parser.add_argument("--team-tid", default="1489163", help="Round 2 H08 historical team event TNR.")
+    parser.add_argument("--live-tid", default=LIVE_EVENT_DEFAULT, help="Round 2 H07 ongoing event TNR.")
+    parser.add_argument("--keyword", default="棋协大师赛", help="Round 2 H03 TurnierSuche keyword.")
+    parser.add_argument(
+        "--step",
+        choices=[
+            "all", "h01", "events", "h08", "h06", "h03-forms", "h03", "live-t2", "h03-h06-finalize",
+            "r2-h08", "r2-h03", "r2-1571719", "r2-h07",
+        ],
+        default="all",
+    )
     args = parser.parse_args()
 
     # Refuse proxy env vars for source traffic
@@ -552,13 +475,14 @@ def main() -> int:
         os.environ.pop(var, None)
 
     root = p1_root()
-    budget = WireBudget(root, MAX_WIRE_REQUESTS)
+    campaign = args.campaign.strip() or "round1"
+    budget = WireBudget(root, args.max_requests, campaign=campaign)
     ev_store = EvidenceStore()
-    report_path = root / "results.json"
+    report_path = root / ("results.json" if campaign == "round1" else f"results-{re.sub(r'[^a-z0-9_-]', '', campaign.lower())}.json")
     results: dict[str, Any] = (
         json.loads(report_path.read_text(encoding="utf-8"))
         if report_path.exists()
-        else {"schemaVersion": 1, "campaign": "chessdb-v0.3-p1-d9", "probes": {}}
+        else {"schemaVersion": 1, "campaign": f"chessdb-v0.3-p1-{campaign}", "probes": {}}
     )
 
     def save_results() -> None:
@@ -1135,6 +1059,226 @@ def main() -> int:
                 "lastUpdateUnchanged": extract_last_update(r_st2["text"]) == t1["art1LastUpdate"],
                 "ts": now_iso(),
             }
+            save_results()
+
+        # ---- Round 2 H08: large >150p historical + team cb_alleDetails (up to 4 reqs) ----
+        if args.step == "r2-h08" and "R2_H08" not in results["probes"]:
+            r2_h08: dict[str, Any] = {}
+            if args.large_tid:
+                tid = args.large_tid
+                r_get = wire_fetch(
+                    budget, label=f"R2_H08_{tid}_get", hypothesis="H08",
+                    url=f"https://s3.chess-results.com/tnr{tid}.aspx?lan=1&art=0&zeilen=99999",
+                    evidence_store=ev_store, source_type="chess-results-event",
+                    target_id=tid, page_kind="r2-h08-pre-expand", retention_class="final-event",
+                )
+                pre_diff = parse_starting_rank_diff(r_get["text"], r_get["finalURL"], load_kimi_event(tid))
+                entry: dict[str, Any] = {
+                    "tid": tid,
+                    "getStatus": r_get["statusCode"],
+                    "getBytes": len(r_get["body"]),
+                    "pre": pre_diff,
+                }
+                if pre_diff["signals"]["hasCbAlleDetails"]:
+                    form = extract_form(r_get["text"], r_get["finalURL"])
+                    fields = dict(form["fields"])
+                    m_btn = re.search(r'<input\b[^>]*name=["\']cb_alleDetails["\'][^>]*value=["\']([^"\']*)["\']', r_get["text"], re.I)
+                    fields["cb_alleDetails"] = html.unescape(m_btn.group(1)) if m_btn else "Show tournament details"
+                    r_post = wire_fetch(
+                        budget, label=f"R2_H08_{tid}_post_expand", hypothesis="H08",
+                        url=form["action_url"], method="POST",
+                        data=urllib.parse.urlencode(fields).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": form["base_url"]},
+                        evidence_store=ev_store, source_type="chess-results-event",
+                        target_id=tid, page_kind="r2-h08-post-expand", retention_class="final-event",
+                    )
+                    entry["postStatus"] = r_post["statusCode"]
+                    entry["postBytes"] = len(r_post["body"])
+                    entry["post"] = parse_starting_rank_diff(r_post["text"], r_post["finalURL"], load_kimi_event(tid))
+                    entry["postSiblingCount"] = len(extract_tnr_links(r_post["text"], own_tid=tid))
+                r2_h08["largeEvent"] = entry
+            if args.team_tid:
+                tid = args.team_tid
+                r_get = wire_fetch(
+                    budget, label=f"R2_H08_team_{tid}_get", hypothesis="H08",
+                    url=f"https://s3.chess-results.com/tnr{tid}.aspx?lan=1&art=0&zeilen=99999",
+                    evidence_store=ev_store, source_type="chess-results-event",
+                    target_id=tid, page_kind="r2-h08-team-pre-expand", retention_class="final-event",
+                )
+                pre_sig = extract_pgn_signals(r_get["text"])
+                entry = {
+                    "tid": tid,
+                    "getStatus": r_get["statusCode"],
+                    "getBytes": len(r_get["body"]),
+                    "preSignals": pre_sig,
+                    "preSiblings": len(extract_tnr_links(r_get["text"], own_tid=tid)),
+                }
+                if pre_sig["hasCbAlleDetails"]:
+                    form = extract_form(r_get["text"], r_get["finalURL"])
+                    fields = dict(form["fields"])
+                    m_btn = re.search(r'<input\b[^>]*name=["\']cb_alleDetails["\'][^>]*value=["\']([^"\']*)["\']', r_get["text"], re.I)
+                    fields["cb_alleDetails"] = html.unescape(m_btn.group(1)) if m_btn else "Show tournament details"
+                    r_post = wire_fetch(
+                        budget, label=f"R2_H08_team_{tid}_post_expand", hypothesis="H08",
+                        url=form["action_url"], method="POST",
+                        data=urllib.parse.urlencode(fields).encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": form["base_url"]},
+                        evidence_store=ev_store, source_type="chess-results-event",
+                        target_id=tid, page_kind="r2-h08-team-post-expand", retention_class="final-event",
+                    )
+                    entry["postStatus"] = r_post["statusCode"]
+                    entry["postBytes"] = len(r_post["body"])
+                    entry["postSignals"] = extract_pgn_signals(r_post["text"])
+                    entry["postSiblings"] = len(extract_tnr_links(r_post["text"], own_tid=tid))
+                    entry["postLastUpdate"] = extract_last_update(r_post["text"])
+                r2_h08["teamEvent"] = entry
+            results["probes"]["R2_H08"] = r2_h08
+            save_results()
+
+        # ---- Round 2 H03: TurnierSuche keyword + PGN filter (up to 2 reqs) ----
+        if args.step == "r2-h03" and "R2_H03" not in results["probes"]:
+            cached_ts = ev_store.get_latest("chess-results-directory", "TurnierSuche", "form")
+            if cached_ts:
+                ts_text, ts_url = decode_response(cached_ts["body"]), cached_ts["url"]
+            else:
+                r_form = wire_fetch(
+                    budget, label="R2_H03_turniersuche_form", hypothesis="H03",
+                    url="https://s3.chess-results.com/TurnierSuche.aspx?lan=1",
+                    evidence_store=ev_store, source_type="chess-results-directory",
+                    target_id="TurnierSuche", page_kind="form", retention_class="player-search",
+                )
+                ts_text, ts_url = r_form["text"], r_form["finalURL"]
+            ts_form = extract_form(ts_text, ts_url)
+            selects = extract_select_options(ts_text)
+            inputs = extract_input_names(ts_text)
+            today = dt.date.today()
+            start_180 = (today - dt.timedelta(days=180)).isoformat()
+            f_kw = dict(ts_form["fields"])
+            for k in list(f_kw):
+                if k.startswith("ctl00$P1$txt_"):
+                    f_kw[k] = ""
+            f_kw["ctl00$P1$txt_bez"] = args.keyword
+            f_kw["ctl00$P1$txt_von_tag"] = start_180
+            f_kw["ctl00$P1$txt_bis_tag"] = today.isoformat()
+            f_kw["ctl00$P1$combo_sort"] = "1"
+            f_kw["ctl00$P1$combo_anzahl_zeilen"] = "5"
+            f_kw["ctl00$P1$cb_suchen"] = "Search"
+            r_kw = wire_fetch(
+                budget, label="R2_H03_keyword", hypothesis="H03",
+                url=ts_form["action_url"], method="POST",
+                data=urllib.parse.urlencode(f_kw).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": ts_form["base_url"]},
+                evidence_store=ev_store, source_type="chess-results-directory",
+                target_id="TurnierSuche", page_kind="r2-keyword", retention_class="player-search",
+            )
+            kw_links = extract_tnr_links(r_kw["text"])
+            r2_h03: dict[str, Any] = {
+                "keyword": args.keyword,
+                "keywordStatus": r_kw["statusCode"],
+                "keywordBytes": len(r_kw["body"]),
+                "keywordTnrCount": len(kw_links),
+                "keywordSample": kw_links[:12],
+                "availableSelects": list(selects.keys()),
+                "hasPgnCheckbox": any("part" in n.lower() or "pgn" in n.lower() for n in inputs),
+            }
+            # Second POST: CHN 90d with games/PGN checkbox if present in form
+            pgn_chk = next((n for n in inputs if "partien" in n.lower() or "pgn" in n.lower()), "")
+            if pgn_chk:
+                f_pgn = dict(ts_form["fields"])
+                for k in list(f_pgn):
+                    if k.startswith("ctl00$P1$txt_"):
+                        f_pgn[k] = ""
+                f_pgn["ctl00$P1$combo_land"] = "CHN"
+                f_pgn["ctl00$P1$txt_von_tag"] = (today - dt.timedelta(days=90)).isoformat()
+                f_pgn["ctl00$P1$txt_bis_tag"] = today.isoformat()
+                f_pgn["ctl00$P1$combo_sort"] = "1"
+                f_pgn["ctl00$P1$combo_anzahl_zeilen"] = "5"
+                f_pgn[pgn_chk] = "on"
+                f_pgn["ctl00$P1$cb_suchen"] = "Search"
+                r_pgn = wire_fetch(
+                    budget, label="R2_H03_chn_pgn_filter", hypothesis="H03",
+                    url=ts_form["action_url"], method="POST",
+                    data=urllib.parse.urlencode(f_pgn).encode("utf-8"),
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": ts_form["base_url"]},
+                    evidence_store=ev_store, source_type="chess-results-directory",
+                    target_id="TurnierSuche", page_kind="r2-chn-pgn-filter", retention_class="player-search",
+                )
+                pgn_links = extract_tnr_links(r_pgn["text"])
+                r2_h03["pgnFilterField"] = pgn_chk
+                r2_h03["pgnFilterStatus"] = r_pgn["statusCode"]
+                r2_h03["pgnFilterTnrCount"] = len(pgn_links)
+                r2_h03["pgnFilterSample"] = pgn_links[:12]
+            results["probes"]["R2_H03"] = r2_h03
+            save_results()
+
+        # ---- Round 2: tnr1571719 Round 9 & completion verification (2 reqs) ----
+        if args.step == "r2-1571719" and "R2_1571719" not in results["probes"]:
+            tid = "1571719"
+            r_r9 = wire_fetch(
+                budget, label="R2_1571719_art2_rd9", hypothesis="R04",
+                url=f"https://s3.chess-results.com/tnr{tid}.aspx?lan=1&art=2&rd=9&zeilen=99999",
+                evidence_store=ev_store, source_type="chess-results-event",
+                target_id=tid, page_kind="r2-art2-rd9", retention_class="live-intermediate",
+            )
+            r_st = wire_fetch(
+                budget, label="R2_1571719_art1", hypothesis="R04",
+                url=f"https://s3.chess-results.com/tnr{tid}.aspx?lan=1&art=1&zeilen=99999",
+                evidence_store=ev_store, source_type="chess-results-event",
+                target_id=tid, page_kind="r2-art1", retention_class="live-intermediate",
+            )
+            from sync_chess_results_event import extract_event_dates, parse_html, pairing_data_row_count
+            p_r9 = parse_html(r_r9["text"], r_r9["finalURL"])
+            p_st = parse_html(r_st["text"], r_st["finalURL"])
+            d_begin, d_end = extract_event_dates(p_st)
+            results["probes"]["R2_1571719"] = {
+                "tid": tid,
+                "rd9Status": r_r9["statusCode"],
+                "rd9PairingRows": pairing_data_row_count(p_r9),
+                "rd9LastUpdate": extract_last_update(r_r9["text"]),
+                "art1Status": r_st["statusCode"],
+                "art1DateBegin": d_begin or None,
+                "art1DateEnd": d_end or None,
+                "art1LastUpdate": extract_last_update(r_st["text"]),
+                "art1RoundLinks": sorted({int(x) for x in re.findall(r"[?&]rd=(\d+)", r_st["text"])}),
+                "art1Signals": extract_pgn_signals(r_st["text"]),
+                "ts": now_iso(),
+            }
+            save_results()
+
+        # ---- Round 2 H07: cross-round check on ongoing event (1 req) ----
+        if args.step == "r2-h07":
+            tid = args.live_tid
+            prev = ev_store.get_latest("chess-results-event", tid, "live-t2-art1") or ev_store.get_latest("chess-results-event", tid, "live-t1-art1")
+            r_cur = wire_fetch(
+                budget, label=f"R2_H07_{tid}_art1", hypothesis="H07",
+                url=f"https://s3.chess-results.com/tnr{tid}.aspx?lan=1&art=1&zeilen=99999",
+                evidence_store=ev_store, source_type="chess-results-event",
+                target_id=tid, page_kind="r2-h07-art1", retention_class="live-intermediate",
+            )
+            def _norm_html(txt: str) -> str:
+                txt = re.sub(r'name="__VIEWSTATE"\s+[^>]*value="[^"]*"', 'name="__VIEWSTATE" value=""', txt, flags=re.I)
+                txt = re.sub(r'name="__EVENTVALIDATION"\s+[^>]*value="[^"]*"', 'name="__EVENTVALIDATION" value=""', txt, flags=re.I)
+                txt = re.sub(r'Last update\s+[0-9.:/ -]+', 'Last update ', txt, flags=re.I)
+                txt = re.sub(r'Servertime\s+[0-9.:/ -]+', 'Servertime ', txt, flags=re.I)
+                return txt
+            prev_text = decode_response(prev["body"]) if prev else ""
+            cur_rounds = sorted({int(x) for x in re.findall(r"[?&]rd=(\d+)", r_cur["text"])})
+            prev_rounds = sorted({int(x) for x in re.findall(r"[?&]rd=(\d+)", prev_text)}) if prev_text else []
+            results["probes"].setdefault("R2_H07", []).append({
+                "tid": tid,
+                "ts": now_iso(),
+                "status": r_cur["statusCode"],
+                "rawSha256": r_cur["sha256"],
+                "prevRawSha256": prev["sha256"] if prev else None,
+                "rawChanged": (r_cur["sha256"] != prev["sha256"]) if prev else None,
+                "normSha256": hashlib.sha256(_norm_html(r_cur["text"]).encode("utf-8")).hexdigest(),
+                "prevNormSha256": hashlib.sha256(_norm_html(prev_text).encode("utf-8")).hexdigest() if prev_text else None,
+                "normChanged": (_norm_html(r_cur["text"]) != _norm_html(prev_text)) if prev_text else None,
+                "lastUpdate": extract_last_update(r_cur["text"]),
+                "prevLastUpdate": extract_last_update(prev_text) if prev_text else None,
+                "rounds": cur_rounds,
+                "prevRounds": prev_rounds,
+            })
             save_results()
 
     except BudgetExhaustedError as exc:

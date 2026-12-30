@@ -72,15 +72,25 @@ def _connect(db_path: pathlib.Path | None = None) -> sqlite3.Connection:
             elapsed_ms INTEGER NOT NULL DEFAULT 0,
             outcome TEXT NOT NULL,
             error_code TEXT,
-            run_id TEXT
+            run_id TEXT,
+            logical_id TEXT,
+            hop_index INTEGER NOT NULL DEFAULT 0
         )
         """
     )
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(http_requests)").fetchall()}
+    if "logical_id" not in existing_cols:
+        conn.execute("ALTER TABLE http_requests ADD COLUMN logical_id TEXT")
+    if "hop_index" not in existing_cols:
+        conn.execute("ALTER TABLE http_requests ADD COLUMN hop_index INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_http_requests_ts ON http_requests(ts)"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_http_requests_purpose ON http_requests(purpose, provider)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_http_requests_logical ON http_requests(logical_id)"
     )
     conn.execute(
         """
@@ -201,6 +211,8 @@ def record_http_request(
     outcome: str = "ok",
     error_code: str = "",
     run_id: str = "",
+    logical_id: str = "",
+    hop_index: int = 0,
     db_path: pathlib.Path | None = None,
 ) -> None:
     """Append one request telemetry row; never raise into collection flow."""
@@ -211,6 +223,7 @@ def record_http_request(
     effective_target = (target_id or scope["target_id"])[:64] or None
     effective_run = (run_id or scope["run_id"])[:80] or None
     effective_kind = (url_kind or classify_url_kind(url))[:80]
+    effective_logical = (logical_id or "")[:64] or None
     try:
         with contextlib.closing(_connect(db_path)) as conn:
             conn.execute(
@@ -218,8 +231,9 @@ def record_http_request(
                 INSERT INTO http_requests (
                     ts, provider, purpose, target_id, method, url_kind,
                     status_code, redirect_hops, retry_index, cache_hit,
-                    bytes, elapsed_ms, outcome, error_code, run_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bytes, elapsed_ms, outcome, error_code, run_id,
+                    logical_id, hop_index
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now_iso(),
@@ -237,6 +251,8 @@ def record_http_request(
                     (outcome or "ok")[:32],
                     (error_code or "")[:64] or None,
                     effective_run,
+                    effective_logical,
+                    max(0, int(hop_index)),
                 ),
             )
             conn.commit()
@@ -320,7 +336,10 @@ def summarize(db_path: pathlib.Path | None = None, *, since: str = "") -> dict[s
             f"""
             SELECT
                 SUM(CASE WHEN cache_hit = 0 THEN 1 ELSE 0 END),
-                SUM(CASE WHEN cache_hit = 0 THEN redirect_hops ELSE 0 END),
+                COUNT(DISTINCT CASE WHEN cache_hit = 0 THEN COALESCE(logical_id, 'row-' || id) END),
+                SUM(CASE WHEN cache_hit = 0 AND outcome = 'redirect' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN cache_hit = 0 AND logical_id IS NULL AND outcome != 'redirect' THEN redirect_hops ELSE 0 END),
+                SUM(CASE WHEN cache_hit = 0 AND retry_index > 0 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END),
                 SUM(bytes)
             FROM http_requests
@@ -338,15 +357,27 @@ def summarize(db_path: pathlib.Path | None = None, *, since: str = "") -> dict[s
             """,
             params,
         ).fetchall()
+    wire_rows = int(totals_row[0] or 0)
+    logical_reqs = int(totals_row[1] or 0)
+    redirect_rows = int(totals_row[2] or 0)
+    legacy_unexpanded_hops = int(totals_row[3] or 0)
+    retry_rows = int(totals_row[4] or 0)
+    cache_hits = int(totals_row[5] or 0)
+    total_bytes = int(totals_row[6] or 0)
     return {
         "dbPath": str(path),
         "exists": True,
         "since": since or None,
         "totals": {
-            "wireAttempts": int(totals_row[0] or 0),
-            "redirectHops": int(totals_row[1] or 0),
-            "cacheHits": int(totals_row[2] or 0),
-            "bytes": int(totals_row[3] or 0),
+            "wireRequests": wire_rows,
+            "wireAttempts": wire_rows,
+            "logicalRequests": logical_reqs,
+            "redirectHops": redirect_rows + legacy_unexpanded_hops,
+            "redirectHopRows": redirect_rows,
+            "legacyUnexpandedRedirectHops": legacy_unexpanded_hops,
+            "retryRows": retry_rows,
+            "cacheHits": cache_hits,
+            "bytes": total_bytes,
         },
         "httpRequests": [
             {

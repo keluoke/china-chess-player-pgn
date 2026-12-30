@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from typing import Callable, Iterable
 
@@ -30,32 +31,43 @@ from source_policy import local_state_root, require_local_collector
 from request_telemetry import record_http_request
 
 _STDLIB_URLOPEN = urllib.request.urlopen
+_MAX_REDIRECT_HOPS = 5
 
 
-class _CountingRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, hops: list[int]):
-        super().__init__()
-        self._hops = hops
-
+class _NoAutoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self._hops[0] += 1
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None
 
 
-def _open_url(
+def _open_url_single_hop(
     request: urllib.request.Request,
     *,
     timeout: float,
     context: ssl.SSLContext,
-    redirect_hops: list[int],
 ):
     if urllib.request.urlopen is not _STDLIB_URLOPEN:
         return urllib.request.urlopen(request, timeout=timeout, context=context)
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=context),
-        _CountingRedirectHandler(redirect_hops),
+        _NoAutoRedirectHandler(),
     )
     return opener.open(request, timeout=timeout)
+
+
+def _clone_redirect_request(
+    req: urllib.request.Request,
+    location: str,
+    status_code: int,
+) -> urllib.request.Request:
+    target = urllib.parse.urljoin(req.full_url, location)
+    method = req.get_method().upper()
+    headers = {k: v for k, v in req.header_items()}
+    data = req.data
+    if status_code in {301, 302, 303} and method != "HEAD":
+        method = "GET"
+        data = None
+        headers = {k: v for k, v in headers.items() if k.lower() not in {"content-length", "content-type"}}
+    return urllib.request.Request(target, data=data, headers=headers, method=method)
 
 
 @dataclass(frozen=True)
@@ -293,93 +305,159 @@ def fetch_bytes(
     url = request.full_url
     provider = provider_for_url(url)
     require_local_collector(provider)
+    logical_id = uuid.uuid4().hex[:16]
     last_error: Exception | None = None
     for attempt in range(retries + 1):
-        hops = [0]
-        started = time.monotonic()
-        status_code: int | None = None
-        byte_count = 0
+        current_req = request
+        current_provider = provider
+        hop_index = 0
         try:
-            _reserve_request(provider)
-            with _open_url(request, timeout=timeout, context=tls_context(), redirect_hops=hops) as response:
-                status_code = getattr(response, "status", None) or getattr(response, "code", None)
-                body = response.read()
-                byte_count = len(body)
-                final_url = response.geturl()
-                headers = response.headers
-            if not body:
-                raise SourceHTTPError("SOURCE_EMPTY_RESPONSE", f"{provider} 返回空响应：{url}")
-            ctype = _content_type(headers)
-            if expected_types and not any(ctype.startswith(value) for value in expected_types):
-                raise SourceHTTPError(
-                    "SOURCE_UNEXPECTED_CONTENT_TYPE",
-                    f"{provider} 返回 {ctype or 'unknown'}，预期 {expected_types}。",
+            while True:
+                hop_started = time.monotonic()
+                status_code: int | None = None
+                byte_count = 0
+                try:
+                    _reserve_request(current_provider)
+                    with _open_url_single_hop(current_req, timeout=timeout, context=tls_context()) as response:
+                        status_code = getattr(response, "status", None) or getattr(response, "code", None)
+                        body = response.read()
+                        byte_count = len(body)
+                        final_url = response.geturl()
+                        headers = response.headers
+                except urllib.error.HTTPError as error:
+                    status_code = error.code
+                    location = error.headers.get("Location", "") if error.headers else ""
+                    if (
+                        urllib.request.urlopen is _STDLIB_URLOPEN
+                        and status_code in {301, 302, 303, 307, 308}
+                        and location
+                    ):
+                        _record_result(current_provider, True)
+                        _emit_telemetry(
+                            provider=current_provider,
+                            url=current_req.full_url,
+                            method=current_req.get_method(),
+                            status_code=status_code,
+                            redirect_hops=0,
+                            retry_index=attempt,
+                            byte_count=0,
+                            elapsed_ms=int((time.monotonic() - hop_started) * 1000),
+                            outcome="redirect",
+                            logical_id=logical_id,
+                            hop_index=hop_index,
+                        )
+                        if hop_index >= _MAX_REDIRECT_HOPS:
+                            raise SourceHTTPError("SOURCE_TOO_MANY_REDIRECTS", f"{current_provider} 重定向超过 {_MAX_REDIRECT_HOPS} 跳：{url}")
+                        next_req = _clone_redirect_request(current_req, location, status_code)
+                        next_provider = provider_for_url(next_req.full_url)
+                        require_local_collector(next_provider)
+                        current_req = next_req
+                        current_provider = next_provider
+                        hop_index += 1
+                        continue
+                    err_code = f"HTTP_{status_code}"
+                    if status_code in {403, 429}:
+                        err_code = "SOURCE_BLOCKED_OR_RATE_LIMITED"
+                    _emit_telemetry(
+                        provider=current_provider,
+                        url=current_req.full_url,
+                        method=current_req.get_method(),
+                        status_code=status_code,
+                        redirect_hops=0,
+                        retry_index=attempt,
+                        byte_count=byte_count,
+                        elapsed_ms=int((time.monotonic() - hop_started) * 1000),
+                        outcome="error",
+                        error_code=err_code,
+                        logical_id=logical_id,
+                        hop_index=hop_index,
+                    )
+                    raise
+                except http.client.IncompleteRead as error:
+                    _emit_telemetry(
+                        provider=current_provider,
+                        url=current_req.full_url,
+                        method=current_req.get_method(),
+                        status_code=status_code,
+                        redirect_hops=0,
+                        retry_index=attempt,
+                        byte_count=byte_count,
+                        elapsed_ms=int((time.monotonic() - hop_started) * 1000),
+                        outcome="error",
+                        error_code="INCOMPLETE_READ",
+                        logical_id=logical_id,
+                        hop_index=hop_index,
+                    )
+                    raise
+                except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError) as error:
+                    _emit_telemetry(
+                        provider=current_provider,
+                        url=current_req.full_url,
+                        method=current_req.get_method(),
+                        status_code=status_code,
+                        redirect_hops=0,
+                        retry_index=attempt,
+                        byte_count=byte_count,
+                        elapsed_ms=int((time.monotonic() - hop_started) * 1000),
+                        outcome="error",
+                        error_code=type(error).__name__,
+                        logical_id=logical_id,
+                        hop_index=hop_index,
+                    )
+                    raise
+
+                # Validate final non-redirect response
+                try:
+                    if not body:
+                        raise SourceHTTPError("SOURCE_EMPTY_RESPONSE", f"{current_provider} 返回空响应：{current_req.full_url}")
+                    ctype = _content_type(headers)
+                    if expected_types and not any(ctype.startswith(value) for value in expected_types):
+                        raise SourceHTTPError(
+                            "SOURCE_UNEXPECTED_CONTENT_TYPE",
+                            f"{current_provider} 返回 {ctype or 'unknown'}，预期 {expected_types}。",
+                        )
+                    if _looks_blocked(body):
+                        raise SourceHTTPError("SOURCE_BLOCKED_OR_RATE_LIMITED", f"{current_provider} 返回拦截或限流页面。")
+                    if validator:
+                        validator(body, headers)
+                except SourceHTTPError as error:
+                    _emit_telemetry(
+                        provider=current_provider,
+                        url=current_req.full_url,
+                        method=current_req.get_method(),
+                        status_code=status_code,
+                        redirect_hops=0,
+                        retry_index=attempt,
+                        byte_count=byte_count,
+                        elapsed_ms=int((time.monotonic() - hop_started) * 1000),
+                        outcome="error",
+                        error_code=error.code,
+                        logical_id=logical_id,
+                        hop_index=hop_index,
+                    )
+                    raise
+
+                _record_result(current_provider, True)
+                _emit_telemetry(
+                    provider=current_provider,
+                    url=current_req.full_url,
+                    method=current_req.get_method(),
+                    status_code=status_code,
+                    redirect_hops=0,
+                    retry_index=attempt,
+                    byte_count=byte_count,
+                    elapsed_ms=int((time.monotonic() - hop_started) * 1000),
+                    outcome="ok",
+                    logical_id=logical_id,
+                    hop_index=hop_index,
                 )
-            if _looks_blocked(body):
-                raise SourceHTTPError("SOURCE_BLOCKED_OR_RATE_LIMITED", f"{provider} 返回拦截或限流页面。")
-            if validator:
-                validator(body, headers)
-            _record_result(provider, True)
-            _emit_telemetry(
-                provider=provider,
-                url=url,
-                method=request.get_method(),
-                status_code=status_code,
-                redirect_hops=hops[0],
-                retry_index=attempt,
-                byte_count=byte_count,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-                outcome="ok",
-            )
-            return body, final_url, headers
+                return body, final_url, headers
         except SourceHTTPError as error:
             last_error = error
-            _emit_telemetry(
-                provider=provider,
-                url=url,
-                method=request.get_method(),
-                status_code=status_code,
-                redirect_hops=hops[0],
-                retry_index=attempt,
-                byte_count=byte_count,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-                outcome="error",
-                error_code=error.code,
-            )
             if error.code in {"VISIT_BUDGET_EXHAUSTED", "SOURCE_CIRCUIT_OPEN"}:
                 raise
-        except http.client.IncompleteRead as error:
-            # Never validate or cache a body that ended before Content-Length.
-            # Treat it like other transient delivery failures under the same
-            # retry/backoff budget and circuit breaker.
+        except (http.client.IncompleteRead, urllib.error.URLError, TimeoutError, OSError, ssl.SSLError) as error:
             last_error = error
-            _emit_telemetry(
-                provider=provider,
-                url=url,
-                method=request.get_method(),
-                status_code=status_code,
-                redirect_hops=hops[0],
-                retry_index=attempt,
-                byte_count=byte_count,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-                outcome="error",
-                error_code="INCOMPLETE_READ",
-            )
-        except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError) as error:
-            last_error = error
-            err_status = getattr(error, "code", None) if isinstance(error, urllib.error.HTTPError) else status_code
-            _emit_telemetry(
-                provider=provider,
-                url=url,
-                method=request.get_method(),
-                status_code=err_status,
-                redirect_hops=hops[0],
-                retry_index=attempt,
-                byte_count=byte_count,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-                outcome="error",
-                error_code=f"HTTP_{err_status}" if isinstance(error, urllib.error.HTTPError) else type(error).__name__,
-            )
         if attempt < retries:
             time.sleep(min(12.0, (2**attempt) + random.uniform(0.2, 0.9)))
     _record_result(provider, False, force_circuit=_should_force_circuit(last_error))

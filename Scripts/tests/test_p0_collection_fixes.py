@@ -296,6 +296,114 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(summary["totals"]["cacheHits"], 1)
             self.assertEqual(summary["stageEvents"][0]["stage"], "capture")
 
+    def test_r05_per_hop_wire_accounting_no_double_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = pathlib.Path(tmp) / "telemetry.sqlite"
+            rt.record_http_request(
+                provider="chess-results",
+                url="https://chess-results.com/tnr1.aspx?art=0",
+                status_code=302,
+                redirect_hops=0,
+                outcome="redirect",
+                run_id="run-r05",
+                logical_id="log-1",
+                hop_index=0,
+                db_path=db,
+            )
+            rt.record_http_request(
+                provider="chess-results",
+                url="https://s3.chess-results.com/tnr1.aspx?art=0",
+                status_code=200,
+                redirect_hops=0,
+                byte_count=2048,
+                outcome="ok",
+                run_id="run-r05",
+                logical_id="log-1",
+                hop_index=1,
+                db_path=db,
+            )
+            summary = rt.summarize(db)
+            self.assertEqual(summary["totals"]["wireRequests"], 2)
+            self.assertEqual(summary["totals"]["wireAttempts"], 2)
+            self.assertEqual(summary["totals"]["logicalRequests"], 1)
+            self.assertEqual(summary["totals"]["redirectHopRows"], 1)
+            self.assertEqual(summary["totals"]["legacyUnexpandedRedirectHops"], 0)
+
+    def test_r07_fide_not_published_ttl_and_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            details = root / "details"
+            archives = root / "archives"
+            attempts = root / "attempts"
+            details.mkdir()
+            archives.mkdir()
+            attempts.mkdir()
+            for tid, end_date, fide_id in [
+                ("3001", "2026-12-28", "499001"),  # recent (<=14d) -> 48h TTL
+                ("3002", "2026-11-01", "499002"),  # historical (>14d) -> 90d TTL
+                ("3003", "2026-11-01", "499003"),  # failed -> always retryable
+            ]:
+                (details / f"tnr{tid}.json").write_text(json.dumps({
+                    "tournamentID": tid,
+                    "dateEnd": end_date,
+                    "fideEventID": fide_id,
+                    "rounds": [{"round": 1, "pairings": [{"white": {"playerNo": "1"}, "black": {"playerNo": "2"}, "hasPGN": False}]}],
+                }), encoding="utf-8")
+            (attempts / "tnr3001.json").write_text(json.dumps({
+                "status": "not-published",
+                "errorCode": "FIDE_EVENT_PGN_NOT_PUBLISHED",
+                "fideEventID": "499001",
+                "attemptedAt": "2026-12-27T00:00:00+00:00",
+            }), encoding="utf-8")
+            (attempts / "tnr3002.json").write_text(json.dumps({
+                "status": "not-published",
+                "errorCode": "FIDE_EVENT_PGN_NOT_PUBLISHED",
+                "fideEventID": "499002",
+                "attemptedAt": "2026-12-01T00:00:00+00:00",
+            }), encoding="utf-8")
+            (attempts / "tnr3003.json").write_text(json.dumps({
+                "status": "fetch-failed",
+                "errorCode": "SOURCE_NETWORK_FAILURE",
+                "fideEventID": "499003",
+                "attemptedAt": "2026-12-30T00:00:00+00:00",
+            }), encoding="utf-8")
+            now = dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc)
+            with (
+                mock.patch.object(fep, "EVENT_DETAILS", details),
+                mock.patch.object(fep, "EVENT_PGN_ARCHIVE", archives),
+                mock.patch.object(fep, "EVENT_ATTEMPT_ROOT", attempts),
+            ):
+                r1 = fep.pgn_source_eligibility("3001", now=now)
+                self.assertTrue(r1["eligible"])
+                self.assertEqual(r1["reason"], "fide-not-published-recheck-due")
+                r2 = fep.pgn_source_eligibility("3002", now=now)
+                self.assertFalse(r2["eligible"])
+                self.assertEqual(r2["reason"], "fide-not-published-cached")
+                r3 = fep.pgn_source_eligibility("3003", now=now)
+                self.assertTrue(r3["eligible"])
+                self.assertEqual(r3["reason"], "fide-retry-eligible")
+
+    def test_r08_evidence_promote_and_write_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ev = evidence_store.EvidenceStore(root / "ev")
+            ev.put(
+                source_type="chess-results-event",
+                target_id="4001",
+                page_kind="art1",
+                body="<html>live</html>",
+                retention_class="live-intermediate",
+            )
+            promoted = ev.promote_retention("chess-results-event", "4001", "final-event")
+            self.assertEqual(promoted, 1)
+            rec = ev.get_latest("chess-results-event", "4001", "art1")
+            self.assertEqual(rec["retentionClass"], "final-event")
+            ps = sce.PageStore(None, [], evidence_store=ev, retention_class="live-intermediate")
+            with mock.patch.object(ev, "put", side_effect=OSError("disk full")):
+                ps.save("4002", "art1", "https://s3.chess-results.com/tnr4002.aspx", "<html>x</html>")
+            summary = rt.summarize(root / "telemetry" / "telemetry.sqlite")
+            self.assertTrue(any(s["stage"] == "capture" and s["status"] == "evidence-warning" for s in summary["stageEvents"]))
+
 
 if __name__ == "__main__":
     unittest.main()

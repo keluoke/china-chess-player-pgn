@@ -386,6 +386,35 @@ def online_error_code(receipts: dict[str, Any]) -> str | None:
     return None
 
 
+def _emit_receipt_stage(
+    stage: str,
+    status: str,
+    *,
+    run_id: str,
+    input_commit: str = "",
+    snapshot_id: str = "",
+    error_code: str = "",
+    detail: dict[str, Any] | None = None,
+) -> None:
+    try:
+        scripts_dir = str(pathlib.Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from request_telemetry import record_stage_event
+        record_stage_event(
+            stage=stage,
+            status=status,
+            run_id=run_id,
+            input_commit=input_commit,
+            snapshot_id=snapshot_id,
+            error_code=error_code,
+            detail=detail,
+            db_path=run_manager.local_state_root() / "telemetry" / "telemetry.sqlite",
+        )
+    except Exception:
+        return
+
+
 def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
     run_id = str(delivery.get("runId"))
     remote_sha = delivery.get("remoteSHA") or delivery.get("commit")
@@ -481,13 +510,48 @@ def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
             }
 
     new_status = advance(delivery, stage_results)
+    err_code = online_error_code(receipts)
+    prev_status = str(delivery.get("status") or "pending")
     updated = run_manager.outbox_update(
         run_id,
-        new_status if new_status != delivery.get("status") else None,
+        new_status if new_status != prev_status else None,
         None,
         None,
-        online_error_code(receipts),
+        err_code,
     )
+    proof = (receipts.get("online") or {}).get("releaseInputProof") or {}
+    input_commit = str(proof.get("ingestCommit") or proof.get("inputCommit") or remote_sha or "")
+    snapshot_id = str((receipts.get("online") or {}).get("snapshotId") or "")
+    if not snapshot_id and receipts.get("deploy", {}).get("targetSHA"):
+        snapshot_id = str(receipts["deploy"]["targetSHA"])[:12]
+    stage_map = {
+        "ingested-to-main": "ingest",
+        "indexes-rebuilt": "rebuild",
+        "deployed": "deploy",
+        "online-verified": "online_verified",
+    }
+    if new_status != prev_status and prev_status in STAGE_ORDER and new_status in STAGE_ORDER:
+        for step_name in STAGE_ORDER[STAGE_ORDER.index(prev_status) + 1 : STAGE_ORDER.index(new_status) + 1]:
+            stage_name = stage_map.get(step_name)
+            if stage_name:
+                _emit_receipt_stage(
+                    stage_name,
+                    "ok",
+                    run_id=run_id,
+                    input_commit=input_commit,
+                    snapshot_id=snapshot_id,
+                )
+    elif err_code or (receipts.get("ingest") or {}).get("conclusion") not in {None, "success"}:
+        fail_stage = "online_verified" if err_code else "ingest"
+        fail_code = err_code or str((receipts.get("ingest") or {}).get("conclusion") or "failed")
+        _emit_receipt_stage(
+            fail_stage,
+            "failed",
+            run_id=run_id,
+            input_commit=input_commit,
+            snapshot_id=snapshot_id,
+            error_code=fail_code,
+        )
     updated["receipts"] = receipts
     entry_delivery = run_manager.read_json(entry / "delivery.json")
     entry_delivery["receipts"] = receipts

@@ -348,6 +348,36 @@ class EvidenceStore:
             conn.commit()
             return cur.rowcount
 
+    def promote_retention(
+        self,
+        source_type: str,
+        target_id: str,
+        retention_class: str = "final-event",
+    ) -> int:
+        """Promote non-pinned records (e.g. live-intermediate -> final-event)."""
+        if not self.index_path.exists():
+            return 0
+        effective = retention_class if retention_class in RETENTION_DAYS else "final-event"
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, fetched_at FROM records
+                WHERE source_type = ? AND target_id = ? AND pinned_conflict = 0
+                  AND retention_class != ?
+                """,
+                (source_type, str(target_id), effective),
+            ).fetchall()
+            if not rows:
+                return 0
+            for rec_id, fetched_at in rows:
+                new_exp = compute_expiry(effective, fetched_at)
+                conn.execute(
+                    "UPDATE records SET retention_class = ?, expires_at = ? WHERE id = ?",
+                    (effective, new_exp, rec_id),
+                )
+            conn.commit()
+            return len(rows)
+
     def cleanup_expired(
         self,
         *,

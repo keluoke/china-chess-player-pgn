@@ -116,6 +116,7 @@ def select_event_queue(
     *,
     deliveries=None,
     current_parser_version=None,
+    published_meta=None,
 ):
     """Select due event targets while preventing complete unpublished team events from looping."""
     parser_ver = current_parser_version or _load_parser_version()
@@ -134,9 +135,9 @@ def select_event_queue(
                 (state.get("errorCode") != "EVENT_EMPTY" or now_ts - epoch(state.get("updatedAt")) < 604800))
 
     queue = []
-    skipped = {"teamCapturedUnpublished": 0, "deliveredPendingSnapshot": 0}
+    skipped = {"teamCapturedUnpublished": 0, "deliveredPendingSnapshot": 0, "publishedStable": 0}
     for tid, item in pool_candidates.items():
-        if isolated(tid) or not tid.isdigit() or tid in published or item.get("status") != "pending":
+        if isolated(tid) or not tid.isdigit() or item.get("status") != "pending":
             continue
         is_master = item.get("masterDirectory") or re.search(r"棋协大师赛|CCA Master Tournament", item.get("eventName", ""), re.I)
         if not is_master and not item.get("fideIDs"):
@@ -145,15 +146,45 @@ def select_event_queue(
         date = epoch(cap.get("dateEnd") or item.get("date")) or epoch(item.get("firstDiscoveredAt"))
         age = (now_ts - date) / 86400
         hours = interval(age)
+        started, result, detail = last_fn("event:" + tid)
+        parser_upgraded = bool(
+            cap.get("status") == "complete"
+            and cap.get("parserVersion")
+            and cap.get("parserVersion") != parser_ver
+        )
+        recheck_req_ts = epoch(item.get("recheckRequestedAt"))
+        cap_updated_ts = epoch(cap.get("updatedAt"))
+        recheck_requested = bool(
+            item.get("recheckRequestedAt")
+            and (
+                (recheck_req_ts and recheck_req_ts > cap_updated_ts and recheck_req_ts > (started or 0))
+                or (not recheck_req_ts and not cap_updated_ts)
+            )
+        )
+        # R04: Do not blindly skip already-published events while they are still
+        # in the active/post-event window (age < 7d), have a round gap against
+        # public metadata, upgraded parserVersion, or requested recheck.
+        pub_row = (published_meta or {}).get(tid) or {}
+        pub_rounds = pub_row.get("rounds")
+        item_rounds = item.get("rounds")
+        round_gap = False
+        if tid in published:
+            try:
+                round_gap = bool(pub_rounds and item_rounds and int(pub_rounds) < int(item_rounds))
+            except (TypeError, ValueError):
+                round_gap = False
+            if not (hours is not None or recheck_requested or parser_upgraded or round_gap):
+                skipped["publishedStable"] += 1
+                continue
         # H10: locally complete historical team events cannot pass the public
         # team gate yet (D7). Stop re-queuing them unless parserVersion changes,
         # the event is still in the active/post-event window, or recheck is set.
         if (
             cap.get("status") == "complete"
             and cap.get("format") == "team"
-            and cap.get("parserVersion") == parser_ver
+            and not parser_upgraded
             and hours is None
-            and not item.get("recheckRequestedAt")
+            and not recheck_requested
         ):
             skipped["teamCapturedUnpublished"] += 1
             continue
@@ -161,19 +192,23 @@ def select_event_queue(
         cap_run_id = Path(cap_run_root).name if cap_run_root else ""
         if (
             cap.get("status") == "complete"
-            and cap.get("parserVersion") == parser_ver
+            and not parser_upgraded
             and hours is None
             and cap_run_id in in_flight_run_ids
-            and not item.get("recheckRequestedAt")
+            and not recheck_requested
         ):
             skipped["deliveredPendingSnapshot"] += 1
             continue
-        started, result, detail = last_fn("event:" + tid)
-        if result == "ok" and hours is None:
+        # R03/R04: A previous "ok" run must NOT block a parserVersion upgrade,
+        # an explicit recheckRequestedAt request, or a detected round gap.
+        if result == "ok" and hours is None and not parser_upgraded and not recheck_requested and not round_gap:
             continue
         if result == "failed":
             hours = 168 if detail == "EVENT_EMPTY" else 24
-        if started and now_ts - started < (hours or 24) * 3600:
+        bypass_cooldown = (recheck_requested and (not started or started < recheck_req_ts)) or (
+            parser_upgraded and result == "ok"
+        )
+        if not bypass_cooldown and started and now_ts - started < (hours or 24) * 3600:
             continue
         if is_master and age < 1 and not 8 <= now_dt.hour < 22:
             continue
@@ -317,6 +352,11 @@ def tick(collector):
         return (state.get("status") == "quarantined" and
                 (state.get("errorCode") != "EVENT_EMPTY" or ts-epoch(state.get("updatedAt")) < 604800))
 
+    published_meta = {
+        str(e.get("tournamentID")): e
+        for e in events
+        if e.get("detailStatus") == "published" and e.get("tournamentID")
+    }
     queue, queue_skipped = select_event_queue(
         pool(),
         published,
@@ -327,12 +367,16 @@ def tick(collector):
         now,
         BASE/"quarantine",
         deliveries=deliveries,
+        published_meta=published_meta,
     )
     if queue and (min(queue)[0] == 0 or ts-last("ordinary")[0] >= 7200):
         priority, _, tid = min(queue)
         if priority:
             perform("ordinary", lambda: None)
-        perform("event:"+tid, ["event-queue","--",tid])
+        event_cmd = ["event-queue", "--", tid]
+        if tid in published:
+            event_cmd.append("--overwrite")
+        perform("event:"+tid, event_cmd)
     if (now.hour,now.minute) >= (1,30) and last("history")[0] < window(now,[1]):
         perform("history", lambda: None)
         for e in [e for e in gaps if e.get("tournamentID")][:5]:
@@ -343,6 +387,14 @@ def tick(collector):
             when, result, detail = last(key)
             if result != "ok" and ts-when >= (7 if detail=="EVENT_EMPTY" else 1)*86400:
                 perform(key, ["event-queue","--",tid,"--force-source","--overwrite"])
+    evidence_cleanup = None
+    if (now.hour, now.minute) >= (1, 30) and last("evidence-cleanup")[0] < window(now, [1]):
+        def _cleanup_evidence():
+            nonlocal evidence_cleanup
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from evidence_store import EvidenceStore
+            evidence_cleanup = EvidenceStore().cleanup_expired(dry_run=False)
+        perform("evidence-cleanup", _cleanup_evidence)
     deliveries = [read(p) for p in (ROOT/"outbox").glob("*/delivery.json")]
     capture = read(POOL/"capture-state.json", {}).get("events", {})
     check = read(BASE/"review.json")
@@ -356,8 +408,11 @@ def tick(collector):
     status = dict(checkedAt=ts, snapshot=inputs["events"].get("snapshotId"), playerQueue=len(players),
         eventsDue=len(queue), teamCapturedUnpublished=queue_skipped["teamCapturedUnpublished"],
         deliveredPendingSnapshot=queue_skipped["deliveredPendingSnapshot"],
+        publishedStable=queue_skipped["publishedStable"],
         masterGroups=len(master), masterGaps=len(gaps), needsSource=sum(not e.get("tournamentID") for e in gaps),
         delivery=Counter(d["status"] for d in deliveries), tasks=latest)
+    if evidence_cleanup is not None:
+        status["evidenceCleanup"] = evidence_cleanup
     save(BASE/"status.json",status)
     save(BASE/"reports"/(str(now.date())+".json"),status)
     db.close()

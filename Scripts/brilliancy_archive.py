@@ -24,15 +24,26 @@ def load_date_corrections(root: Path) -> dict:
     rows = obj.get("items") if isinstance(obj, dict) else None
     if not isinstance(rows, dict) or obj.get("schemaVersion") != 1:
         raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
+    allowed_keys = (
+        {"from", "to", "archiveSha256"},
+        {"from", "to", "archiveSha256", "previousBroadcast"},
+        {"from", "to", "archiveSha256", "previousBroadcast", "eventDate"},
+    )
     for item_id, row in rows.items():
         if (not re.fullmatch(r"br-[0-9a-f]{64}", item_id)
                 or not isinstance(row, dict)
-                or set(row) not in ({"from", "to", "archiveSha256"}, {"from", "to", "archiveSha256", "previousBroadcast"})
+                or set(row) not in allowed_keys
                 or not all(isinstance(row[k], str) for k in ("from", "to", "archiveSha256"))
                 or not re.fullmatch(r"[0-9a-f]{64}", row["archiveSha256"])
                 or row["from"] == row["to"]
                 or any(not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", row[k]) for k in ("from", "to"))):
             raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
+        if "eventDate" in row:
+            ev_date = row["eventDate"]
+            if (not isinstance(ev_date, str)
+                    or not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", ev_date)
+                    or ev_date > row["to"]):
+                raise ValueError("BRILLIANCY_ARCHIVE_DATE_CORRECTIONS_INVALID")
         if "previousBroadcast" in row:
             previous = row["previousBroadcast"]
             if (not isinstance(previous, dict)
@@ -46,7 +57,18 @@ def load_date_corrections(root: Path) -> dict:
     return rows
 
 
-def verify_previous_broadcast(root: Path | None, item: dict, proof: dict, previous_date: str) -> bool:
+def _norm_player_name(value: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").casefold()).strip()
+
+
+def verify_previous_broadcast(
+    root: Path | None,
+    item: dict,
+    proof: dict,
+    previous_date: str,
+    *,
+    target_headers: dict[str, str] | None = None,
+) -> bool:
     if root is None:
         return False
     asset = root.resolve() / proof["asset"]
@@ -62,6 +84,10 @@ def verify_previous_broadcast(root: Path | None, item: dict, proof: dict, previo
     game = chess.pgn.read_game(io.StringIO(raw))
     if game is None or game.errors:
         return False
+    if target_headers is not None:
+        for side in ("White", "Black"):
+            if _norm_player_name(game.headers.get(side)) != _norm_player_name(target_headers.get(side)):
+                return False
     canonical = game.accept(chess.pgn.StringExporter(headers=True, variations=False, comments=False))
     return (game.headers.get("Date") == previous_date
             and game.headers.get("BroadcastURL", "").startswith("https://lichess.org/broadcast/")
@@ -82,8 +108,13 @@ def apply_reviewed_date(item: dict, matches: dict[str, str], correction: dict, *
     headers = pgn_helper.pgn_headers(raw)
     previous = correction.get("previousBroadcast")
     if previous is not None:
-        date_proof = (headers.get("EventDate") == correction["to"]
-                      and verify_previous_broadcast(root, item, previous, correction["from"]))
+        expected_event_date = correction.get("eventDate") or correction["to"]
+        if expected_event_date > correction["to"]:
+            raise ValueError(f"BRILLIANCY_ARCHIVE_DATE_PROOF_MISMATCH: {item['id']}")
+        date_proof = (
+            headers.get("EventDate") == expected_event_date
+            and verify_previous_broadcast(root, item, previous, correction["from"], target_headers=headers)
+        )
     else:
         date_proof = headers.get("EventDate") == correction["from"]
     if not date_proof or headers.get("Date") != correction["to"]:

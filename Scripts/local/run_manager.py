@@ -225,6 +225,33 @@ def update(run_dir: pathlib.Path, **values: Any) -> dict[str, Any]:
     return payload
 
 
+def _emit_stage(
+    stage: str,
+    status: str,
+    *,
+    run_id: str = "",
+    error_code: str = "",
+    input_commit: str = "",
+    snapshot_id: str = "",
+) -> None:
+    try:
+        scripts_dir = str(pathlib.Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from request_telemetry import record_stage_event
+        record_stage_event(
+            stage=stage,
+            status=status,
+            run_id=run_id,
+            error_code=error_code,
+            input_commit=input_commit,
+            snapshot_id=snapshot_id,
+            db_path=local_state_root() / "telemetry" / "telemetry.sqlite",
+        )
+    except Exception:
+        return
+
+
 def finish(run_dir: pathlib.Path, code: int, result: str, error_code: str, message: str) -> dict[str, Any]:
     payload = update(
         run_dir,
@@ -236,6 +263,12 @@ def finish(run_dir: pathlib.Path, code: int, result: str, error_code: str, messa
         message=sanitize_diagnostic_text(message) or "",
         finalizationStatus="ok",
         finishedAt=now(),
+    )
+    _emit_stage(
+        "finalization",
+        "ok",
+        run_id=str(payload.get("runId") or ""),
+        error_code=str(payload.get("errorCode") or ""),
     )
     lock = local_state_root() / "active.lock"
     owner = read_json(lock / "owner.json")
@@ -1054,6 +1087,7 @@ def outbox_save(repo: pathlib.Path, run_dir: pathlib.Path, commit: str) -> dict[
     if not manifest:
         raise RunManagerError("RELEASE_MANIFEST_MISSING", f"本次运行没有 release manifest：{run_dir}")
     entry = _outbox_write_bundle(repo, commit, manifest, run_dir / "result.json")
+    _emit_stage("bundle", "saved", run_id=str(manifest.get("runId") or ""), input_commit=commit)
     return {"outbox": str(entry), "runId": manifest.get("runId"), "commit": commit}
 
 
@@ -1111,6 +1145,14 @@ def outbox_update(run_id: str, status: str | None, remote_sha: str | None,
     delivery["attempts"] = int(delivery.get("attempts") or 0) + (1 if (error or status == "pushed") else 0)
     delivery["updatedAt"] = timestamp
     atomic_json(entry / "delivery.json", delivery)
+    if status or error:
+        _emit_stage(
+            "delivery",
+            str(delivery.get("status") or "unknown"),
+            run_id=run_id,
+            input_commit=str(delivery.get("remoteSHA") or delivery.get("commit") or ""),
+            error_code=str(error or ""),
+        )
     return delivery
 
 

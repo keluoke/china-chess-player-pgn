@@ -19,6 +19,7 @@
 #   registry     Download/validate FIDE and release the registry projection.
 #   event-queue  Collect top 3 targets fully, clean, merge and release.
 #   discover-events  Find recent tournament IDs via bounded FIDE-ID searches.
+#   probe-sources    Run budgeted, read-only source capability probes (no publish).
 #   recover-events  Adopt orphaned validated event outputs; never re-scrapes.
 #   storage-migrate  Upload/verify the current static PGN tree in R2 and release its receipt.
 #   candidates   Collect starting-rank name candidates privately for review.
@@ -98,7 +99,7 @@ reject_extra_flags() {
 # run acquisition (and therefore before any provider request or state write).
 RUNTIME_PROFILE="core"
 case "$command" in
-  all|event-queue|discover-events|recover-events|candidates)
+  all|event-queue|discover-events|probe-sources|recover-events|candidates)
     RUNTIME_PROFILE="event"
     ;;
 esac
@@ -142,6 +143,8 @@ if [ "$command" = "event-queue" ]; then
 fi
 RUN_DIR="$(py "$RUN_MANAGER" acquire "${acquire_args[@]}")" || exit $?
 RUN_LOG="$RUN_DIR/run.log"
+export CHINA_CHESS_TELEMETRY_RUN_ID="$(basename "$RUN_DIR")"
+export CHINA_CHESS_TELEMETRY_PURPOSE="$command"
 touch "$RUN_LOG"
 exec >> "$RUN_LOG" 2>&1
 
@@ -985,6 +988,12 @@ case "$command" in
       fail "EVENT_DISCOVERY_FAILED" "赛事发现未完成；未触发赛事详情抓取或发布。"
     fi
     PUSH_SUMMARY="赛事发现完成；候选 TNR 已进入本机待抓池，尚未抓取或发布"
+    ;;
+
+  probe-sources)
+    state "probing-sources" "执行受预算约束的只读来源能力探测；不修改公开数据"
+    py_extra Scripts/local/p1_source_probes.py || fail "SOURCE_PROBE_FAILED" "来源能力探测未完成或触及预算/拦截保护。"
+    PUSH_SUMMARY="来源能力探测完成；账本与证据已保存至仓库外私有区"
     ;;
 
   recover-events)

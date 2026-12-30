@@ -41,7 +41,7 @@ from fetch_event_pgn import (
     source_explicitly_omits_pgn,
 )
 from event_targeting import DISCOVERY_POOL
-from request_telemetry import record_http_request, telemetry_scope
+from request_telemetry import record_http_request, record_stage_event, telemetry_scope
 from source_http import SourceHTTPError, fetch_bytes
 from source_policy import (
     chess_results_release_policy,
@@ -318,6 +318,7 @@ class PageStore:
         max_age_seconds: int | None = None,
         failed_page: str | None = None,
         evidence_store: EvidenceStore | None = None,
+        retention_class: str = "live-intermediate",
     ):
         self.root = root
         self.reuse_cache = reuse_cache
@@ -326,6 +327,7 @@ class PageStore:
         self.max_age_seconds = max_age_seconds
         self.failed_page = failed_page
         self.evidence_store = evidence_store
+        self.retention_class = retention_class
 
     def _meta_path(self, root: pathlib.Path, tournament_id: str) -> pathlib.Path:
         return root / f"tnr{tournament_id}" / "pages.json"
@@ -459,10 +461,21 @@ class PageStore:
                     fetched_at=effective_fetched,
                     parser_version=PARSER_VERSION,
                     run_id=self.root.parent.parent.name if self.root and len(self.root.parents) >= 2 else "",
-                    retention_class="final-event",
+                    retention_class=self.retention_class,
                 )
-            except Exception:  # noqa: BLE001 - evidence mirror must not abort capture
-                pass
+            except Exception as exc:  # noqa: BLE001 - evidence mirror must not abort capture
+                print(
+                    f"WARNING: 证据仓写入失败 tnr{tournament_id}/{kind}: {type(exc).__name__}: {str(exc)[:180]}",
+                    file=sys.stderr,
+                )
+                record_stage_event(
+                    stage="capture",
+                    status="evidence-warning",
+                    target_id=tournament_id,
+                    error_code="EVIDENCE_STORE_WRITE_FAILED",
+                    detail={"pageKind": kind, "error": str(exc)[:180]},
+                    db_path=self.evidence_store.root.parent / "telemetry" / "telemetry.sqlite",
+                )
         if self.root is None:
             return entry
         root = self.root / f"tnr{tournament_id}"
@@ -1727,14 +1740,25 @@ def main() -> int:
             if CAPTURE_STATE.resolve() == default_state
             else CAPTURE_STATE.resolve().parent / "evidence-store"
         )
+        ev_store = EvidenceStore(ev_root) if not args.dry_run else None
+        max_age = cache_max_age(entry)
+        initial_retention = "live-intermediate" if max_age is not None or not entry.get("dateEnd") else "final-event"
+        if initial_retention == "final-event":
+            try:
+                end_dt = dt.date.fromisoformat(str(entry.get("dateEnd") or "")[:10])
+            except ValueError:
+                end_dt = None
+            if end_dt is None or (dt.date.today() - end_dt).days < 14:
+                initial_retention = "live-intermediate"
         store = PageStore(
             None if args.dry_run else snapshot_output,
             extra_roots,
             offline=offline,
             reuse_cache=not args.force_source,
-            max_age_seconds=cache_max_age(entry),
+            max_age_seconds=max_age,
             failed_page=entry.get("failedPage"),
-            evidence_store=EvidenceStore(ev_root) if not args.dry_run else None,
+            evidence_store=ev_store,
+            retention_class=initial_retention,
         )
         collector_options = dataclasses.replace(options, offline=offline)
         collector = EventCollector(
@@ -1795,6 +1819,19 @@ def main() -> int:
                 error_code=error.code, failed_page=error.failed_page or "",
                 structural=error.structural, private_root=private_root, collector=collector,
             )
+            if ev_store is not None and error.structural:
+                try:
+                    ev_store.pin_conflict("chess-results-event", tid)
+                except Exception as pin_exc:  # noqa: BLE001
+                    print(f"WARNING: 证据仓冲突固定失败 tnr{tid}: {pin_exc}", file=sys.stderr)
+            if not args.dry_run:
+                record_stage_event(
+                    stage="capture",
+                    status=str(entry.get("status") or "failed"),
+                    target_id=tid,
+                    error_code=error.code,
+                    db_path=ev_root.parent / "telemetry" / "telemetry.sqlite",
+                )
             checkpoint()
             record_result(tid, status=entry.get("status"), errorCode=error.code,
                           failedPage=error.failed_page, title=collector.title,
@@ -1807,6 +1844,14 @@ def main() -> int:
                 captured_events, tid, status="failed", error_code=error.code,
                 structural=False, private_root=private_root, collector=collector,
             )
+            if not args.dry_run:
+                record_stage_event(
+                    stage="capture",
+                    status=str(entry.get("status") or "failed"),
+                    target_id=tid,
+                    error_code=error.code,
+                    db_path=ev_root.parent / "telemetry" / "telemetry.sqlite",
+                )
             checkpoint()
             record_result(tid, status=entry.get("status"), errorCode=error.code, title=collector.title)
             failures.append({"tournamentID": tid, "errorCode": error.code})
@@ -1821,6 +1866,14 @@ def main() -> int:
                 captured_events, tid, status="failed", error_code="UNEXPECTED_FAILURE",
                 structural=False, private_root=private_root, collector=collector,
             )
+            if not args.dry_run:
+                record_stage_event(
+                    stage="capture",
+                    status=str(entry.get("status") or "failed"),
+                    target_id=tid,
+                    error_code="UNEXPECTED_FAILURE",
+                    db_path=ev_root.parent / "telemetry" / "telemetry.sqlite",
+                )
             checkpoint()
             record_result(tid, status=entry.get("status"), errorCode="UNEXPECTED_FAILURE",
                           message=str(error)[:200], title=collector.title)
@@ -1864,6 +1917,27 @@ def main() -> int:
                 )
             # Checkpoint each target immediately: a later failure never erases
             # earlier completed captures.
+            if ev_store is not None:
+                try:
+                    if status == "complete":
+                        end_raw = str(payload.get("dateEnd") or "")[:10]
+                        try:
+                            end_date_val = dt.date.fromisoformat(end_raw) if end_raw else None
+                        except ValueError:
+                            end_date_val = None
+                        if end_date_val is not None and (dt.date.today() - end_date_val).days >= 14:
+                            ev_store.promote_retention("chess-results-event", tid, "final-event")
+                    else:
+                        ev_store.pin_conflict("chess-results-event", tid)
+                except Exception as ev_exc:  # noqa: BLE001
+                    print(f"WARNING: 证据仓留存分类更新失败 tnr{tid}: {ev_exc}", file=sys.stderr)
+            record_stage_event(
+                stage="capture",
+                status=status,
+                target_id=tid,
+                error_code=str(payload.get("captureErrorCode") or ""),
+                db_path=ev_root.parent / "telemetry" / "telemetry.sqlite",
+            )
             checkpoint()
 
     # Publication (--publish) fetches game PGN and optionally rebuilds derived
@@ -1933,6 +2007,11 @@ def main() -> int:
                     error_code="PGN_COLLECTION_INCOMPLETE",
                 )
                 failures.append({"tournamentID": tid, "errorCode": "PGN_COLLECTION_INCOMPLETE"})
+            if ev_store is not None:
+                try:
+                    ev_store.pin_conflict("chess-results-event", tid)
+                except Exception as pin_exc:  # noqa: BLE001
+                    print(f"WARNING: 证据仓冲突固定失败 tnr{tid}: {pin_exc}", file=sys.stderr)
             checkpoint()
     if publish and not args.dry_run and not args.no_rebuild and complete_ids:
         # Collector, CI/cloud rebuild and manual ``reindex`` all call the same

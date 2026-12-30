@@ -89,6 +89,31 @@ class WireBudgetTests(unittest.TestCase):
             lines = (pathlib.Path(tmp) / "probe-log.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 2)
 
+    def test_cross_process_budget_lock_and_campaign_isolation(self):
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            b1 = p1.WireBudget(root, max_requests=3, campaign="round1")
+            b1.reserve_one("r1", "H01", "GET", "https://s3.chess-results.com/fed.aspx")
+            b2 = p1.WireBudget(root, max_requests=5, campaign="round2")
+            self.assertEqual(b2.used, 0)
+            self.assertNotEqual(b1.path, b2.path)
+
+            def _try_reserve(i: int) -> bool:
+                try:
+                    w = p1.WireBudget(root, max_requests=5, campaign="round2")
+                    w.reserve_one(f"t{i}", "H01", "GET", "https://s3.chess-results.com/fed.aspx")
+                    return True
+                except p1.BudgetExhaustedError:
+                    return False
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                outcomes = list(pool.map(_try_reserve, range(20)))
+            self.assertEqual(sum(outcomes), 5)
+            self.assertEqual(b2.used, 5)
+            self.assertEqual(b1.used, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

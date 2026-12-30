@@ -93,5 +93,93 @@ class BrilliancyArchiveTests(unittest.TestCase):
         self.assertEqual(item['game']['id'], digest)
         self.assertEqual(item['game']['movesUci'], ['e2e4', 'e7e5'])
 
+    def test_reviewed_date_multiday_event_date_and_strict_rejections(self):
+        from brilliancy_archive import load_date_corrections
+        raw = ('[Event "Multi-day"]\n[EventDate "2026.08.22"]\n[Date "2026.08.29"]\n'
+               '[White "Zuo, Junyu"]\n[Black "Lee, Jiwoo"]\n[Result "1-0"]\n\n1. e4 e5 1-0')
+        previous = (
+            '[Event "Multi-day"]\n[Date "2026.08.21"]\n'
+            '[White "Zuo, Junyu"]\n[Black "Lee, Jiwoo"]\n'
+            '[BroadcastURL "https://lichess.org/broadcast/example"]\n[Result "1-0"]\n\n1. e4 e5 1-0'
+        )
+        canonical = chess.pgn.read_game(io.StringIO(raw)).accept(
+            chess.pgn.StringExporter(headers=True, variations=False, comments=False))
+        digest = stable_game_hash(raw)
+        asset = 'docs/data/bulk/youth/pgn/U12/multiday.pgn'
+        item_id = 'br-' + ('a' * 64)
+        base_item = {
+            'id': item_id,
+            'event': {'date': '2026.08.21'},
+            'game': {
+                'fingerprint': game_fingerprint(canonical),
+                'id': 'prev',
+                'initialFen': chess.Board().fen(),
+                'movesUci': ['e2e4', 'e7e5'],
+                'result': '1-0',
+            },
+        }
+        proof = {
+            'from': '2026.08.21',
+            'to': '2026.08.29',
+            'eventDate': '2026.08.22',
+            'archiveSha256': digest,
+            'previousBroadcast': {
+                'asset': asset,
+                'gameIndex': 0,
+                'archiveSha256': stable_game_hash(previous),
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / asset
+            path.parent.mkdir(parents=True)
+            path.write_text(previous, encoding='utf-8')
+
+            # Wrong eventDate (does not match header) rejected without mutating item
+            item_bad_ev = {**base_item, 'event': dict(base_item['event']), 'game': dict(base_item['game'])}
+            with self.assertRaisesRegex(ValueError, 'PROOF_MISMATCH'):
+                apply_reviewed_date(item_bad_ev, {digest: raw}, {**proof, 'eventDate': '2026.08.23'}, root=root)
+            self.assertEqual(item_bad_ev['event']['date'], '2026.08.21')
+
+            # eventDate > to rejected in loader and apply
+            bad_cfg = root / 'data/manual/brilliancies/archive-date-corrections.json'
+            bad_cfg.parent.mkdir(parents=True)
+            import json
+            bad_cfg.write_text(json.dumps({
+                'schemaVersion': 1,
+                'items': {item_id: {**proof, 'eventDate': '2026.08.30'}},
+            }), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'CORRECTIONS_INVALID'):
+                load_date_corrections(root)
+
+            # Wrong player name between previous broadcast and official archive rejected
+            wrong_player_prev = previous.replace('Lee, Jiwoo', 'Other, Player')
+            path.write_text(wrong_player_prev, encoding='utf-8')
+            wrong_player_proof = {
+                **proof,
+                'previousBroadcast': {**proof['previousBroadcast'], 'archiveSha256': stable_game_hash(wrong_player_prev)},
+            }
+            item_bad_p = {**base_item, 'event': dict(base_item['event']), 'game': dict(base_item['game'])}
+            with self.assertRaisesRegex(ValueError, 'PROOF_MISMATCH'):
+                apply_reviewed_date(item_bad_p, {digest: raw}, wrong_player_proof, root=root)
+
+            # Wrong game date rejected
+            path.write_text(previous, encoding='utf-8')
+            item_bad_dt = {**base_item, 'event': dict(base_item['event']), 'game': dict(base_item['game'])}
+            with self.assertRaisesRegex(ValueError, 'PROOF_MISMATCH'):
+                apply_reviewed_date(item_bad_dt, {digest: raw}, {**proof, 'to': '2026.08.28'}, root=root)
+
+            # Multi-candidate conflicting dates without correction still raises NOT_UNIQUE
+            alt = raw.replace('2026.08.29', '2026.08.28')
+            with self.assertRaisesRegex(ValueError, 'NOT_UNIQUE'):
+                choose_game(base_item, {digest: raw, stable_game_hash(alt): alt})
+
+            # Valid multi-day correction passes and preserves game moves/result
+            item_ok = {**base_item, 'event': dict(base_item['event']), 'game': dict(base_item['game'])}
+            apply_reviewed_date(item_ok, {digest: raw}, proof, root=root)
+            self.assertEqual(item_ok['event']['date'], '2026.08.29')
+            self.assertEqual(item_ok['game']['id'], digest)
+            self.assertEqual(item_ok['game']['movesUci'], ['e2e4', 'e7e5'])
+
 
 if __name__=='__main__':unittest.main()
