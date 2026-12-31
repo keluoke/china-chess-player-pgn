@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "runId": "20261231-092643-d2c34949",
+  "runId": "20261231-102258-d86d3a5e",
   "command": "event-queue",
-  "createdAt": "2026-12-31T01:27:44+00:00",
-  "baseCommit": "603fe89a9da10869190eac1e47eacbad55f29964",
+  "createdAt": "2026-12-31T02:24:07+00:00",
+  "baseCommit": "268313ab4534ef1a334ee9ab5ffd795dbf2cc4fe",
   "source": {
     "source": "Chess-Results",
     "releasePolicy": "full-data",
@@ -11,15 +11,38 @@
   },
   "files": [
     {
-      "path": "data/generated/chess-results-event-details/tnr1518827.json",
+      "path": "data/generated/chess-results-event-details/tnr1573407.json",
       "operation": "upsert",
-      "sha256": "56ba0916ba7c4efc90f9c2e61da9b208934dc1ae968b01a9a9980e74a36a731e",
-      "bytes": 501814,
-      "baseBlobOid": "4cc4ccfa557f75e473f3e343424c4a653cc59820",
-      "baseSha256": "c7bbd9b21e9678167783a022804d1a35c92440810081f37df3195762075b9aba",
-      "deliveryBaseBlobOid": "4cc4ccfa557f75e473f3e343424c4a653cc59820",
-      "deliveryBaseSha256": "c7bbd9b21e9678167783a022804d1a35c92440810081f37df3195762075b9aba"
+      "sha256": "c1aef62e21fd70e01e176ca212e2652db8aed8188c8037e694a40c607c4ced55",
+      "bytes": 440479,
+      "baseBlobOid": "9ec5b0f2d5415bd4a6d256c22e5fe1ff34f30380",
+      "baseSha256": "d01dc371a6acd5f2d52edc96b6c1f49aa5df69f8bb467de1ead6925f95082a14",
+      "deliveryBaseBlobOid": "9ec5b0f2d5415bd4a6d256c22e5fe1ff34f30380",
+      "deliveryBaseSha256": "d01dc371a6acd5f2d52edc96b6c1f49aa5df69f8bb467de1ead6925f95082a14"
+    },
+    {
+      "path": "data/generated/pgn-source-attempts/tnr1573407.json",
+      "operation": "upsert",
+      "sha256": "ded7a26d22e678c7db24604d91fe570456a1f30072b95770cef35c1bd5fb5b96",
+      "bytes": 229,
+      "baseBlobOid": "2f161dfae7e9c2dde23d8d67876dff467837a2bb",
+      "baseSha256": "e63382d94e332d9e39d583918c48fa00ecfda29fc33a4acf09a92df2ab30bc38",
+      "deliveryBaseBlobOid": "2f161dfae7e9c2dde23d8d67876dff467837a2bb",
+      "deliveryBaseSha256": "e63382d94e332d9e39d583918c48fa00ecfda29fc33a4acf09a92df2ab30bc38"
     }
   ],
-  "deliveryBaseCommit": "71a9c12d2ab753c847ac4350333e840cb1abc2a3"
+  "deliveryBaseCommit": "233b47a17d3128e4bac46dd1667ebb93163cf0a4",
+  "r2Transport": {
+    "version": 1,
+    "chunkSize": 262144,
+    "files": {
+      "data/generated/chess-results-event-details/tnr1573407.json": [
+        "5253bea1bf8378858bffc2ce75d86c455811e32223be0543ce9a137861c2e1d3",
+        "9209c45c868dcb90073d18de09a792197fc2e1cdd55b29de2dca842377e2f326"
+      ],
+      "data/generated/pgn-source-attempts/tnr1573407.json": [
+        "ded7a26d22e678c7db24604d91fe570456a1f30072b95770cef35c1bd5fb5b96"
+      ]
+    }
+  }
 }
