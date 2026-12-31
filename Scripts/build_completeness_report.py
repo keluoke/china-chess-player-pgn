@@ -748,6 +748,58 @@ def event_report(
     for prints in by_player_games.values():
         local_fingerprints.update(prints)
 
+    # --- R35: Cross-round standings coverage lag check (works even without roundEvidence) ---
+    re_ev = payload.get("roundEvidence") if isinstance(payload.get("roundEvidence"), dict) else {}
+    max_captured_round = max((round_number(r.get("round")) for r in rounds), default=0)
+    st_through_raw = re_ev.get("standingsThroughRound")
+    try:
+        st_through = int(st_through_raw) if st_through_raw is not None else None
+    except (TypeError, ValueError):
+        st_through = None
+    score_mismatches = 0
+    if standings and rounds and not is_team:
+        def _pt(val: Any) -> float | None:
+            t = str(val or "").strip().replace("½", ".5").replace(",", ".").replace(" ", "")
+            if not t:
+                return None
+            if t.startswith("."):
+                t = "0" + t
+            try:
+                return float(t)
+            except ValueError:
+                return None
+        st_pts = {clean(s.get("playerNo")): _pt(s.get("score")) for s in standings if clean(s.get("playerNo"))}
+        calc_pts: dict[str, float] = {pno: 0.0 for pno in st_pts}
+        for rrow in rounds:
+            for pr in rrow.get("pairings") or []:
+                w_no = clean((pr.get("white") or {}).get("playerNo"))
+                b_no = clean((pr.get("black") or {}).get("playerNo"))
+                raw_r = str(pr.get("result") or "").strip()
+                norm_r = re.sub(r"\s+", "", raw_r).replace("½", "1/2").lower()
+                if bool(w_no) ^ bool(b_no):
+                    sv = _pt(raw_r)
+                    tno = w_no or b_no
+                    if sv is not None and tno in calc_pts:
+                        calc_pts[tno] += sv
+                elif norm_r in {"1-0", "+-", "+:-"} and w_no in calc_pts:
+                    calc_pts[w_no] += 1.0
+                elif norm_r in {"0-1", "-+", "-:+"} and b_no in calc_pts:
+                    calc_pts[b_no] += 1.0
+                elif norm_r in {"1/2-1/2", "0.5-0.5"}:
+                    if w_no in calc_pts:
+                        calc_pts[w_no] += 0.5
+                    if b_no in calc_pts:
+                        calc_pts[b_no] += 0.5
+        score_mismatches = sum(
+            1 for pno, sc in st_pts.items()
+            if sc is not None and calc_pts.get(pno, 0.0) > sc + 1e-6
+        )
+    standings_lagging = bool(
+        re_ev.get("standingsLagging")
+        or (st_through is not None and max_captured_round > st_through)
+        or score_mismatches > 0
+    )
+
     gates = {
         "roster": {"expected": len(players) or None, "actual": len(players),
                    "status": "complete" if players else "unknown"},
@@ -755,8 +807,12 @@ def event_report(
             "expected": (len(players) if not is_team else None) or None,
             "actual": len(standings),
             "refViolations": standing_ref_violations,
+            "standingsThroughRound": st_through,
+            "standingsLagging": standings_lagging,
+            "scoreMismatches": score_mismatches,
             "status": (
                 "unknown" if is_team or not players else
+                "lagging" if (standings and standings_lagging) else
                 "complete" if standings and standing_ref_violations == 0 and standing_nos == roster_nos
                 else "partial"
             ),
@@ -809,6 +865,9 @@ def event_report(
                   gates["pairings"]["status"], gates["results"]["status"]]
     if capture_status != "complete" or "partial" in hard_gates:
         results_status = "partial"
+    elif gates["standings"]["status"] == "lagging":
+        # R35: Valid rounds remain publishable, but lagging standings must NOT be labeled complete!
+        results_status = "standings-lagging"
     elif "unknown" in hard_gates:
         results_status = "unknown"
     else:
@@ -892,7 +951,7 @@ def event_report(
     else:
         pgn_ingest_status = "source-published-missing"
 
-    publishable = results_status == "results-complete"
+    publishable = results_status in {"results-complete", "standings-lagging"}
 
     # 判定 playableComplete：所有 played expected 都能被 FIDE by-player 索引覆盖
     playable_pairings_count = 0

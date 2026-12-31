@@ -1062,6 +1062,135 @@ def discovered_pairing_rounds(pages: list[TableParser]) -> list[int]:
     return sorted(found)
 
 
+def _parse_score_num(value: Any) -> float | None:
+    text = str(value or "").strip().replace("½", ".5").replace(",", ".").replace(" ", "")
+    if not text:
+        return None
+    if text.startswith("."):
+        text = "0" + text
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _compute_standings_coverage(
+    players: dict[str, dict[str, str]],
+    standings: list[dict[str, Any]],
+    round_rows: list[dict[str, Any]],
+    standings_through: int | None,
+    source_declared_rounds: int | None,
+    standings_page: TableParser | None,
+) -> dict[str, Any]:
+    """Cross-round standings & result coverage check without fabricating scores (R35)."""
+    max_round = max((int(r.get("round") or 0) for r in round_rows), default=0)
+    st_map: dict[str, float] = {}
+    for row in standings:
+        pno = clean(row.get("playerNo"))
+        sc = _parse_score_num(row.get("score"))
+        if pno and sc is not None:
+            st_map[pno] = sc
+
+    min_decided: dict[str, float] = {str(pno): 0.0 for pno in players}
+    paired_rounds: list[int] = []
+    decided_result_rounds: list[int] = []
+    fully_verified_rounds: list[int] = []
+    unresolved_single_player_rounds: list[int] = []
+
+    for rrow in sorted(round_rows, key=lambda x: int(x.get("round") or 0)):
+        rno = int(rrow.get("round") or 0)
+        plist = rrow.get("pairings") or []
+        if plist:
+            paired_rounds.append(rno)
+        has_decided = False
+        all_resolved = bool(plist)
+        has_unresolved_single = False
+        for pr in plist:
+            w = pr.get("white") or {}
+            b = pr.get("black") or {}
+            wno = clean(w.get("playerNo"))
+            bno = clean(b.get("playerNo"))
+            wname = normalized_pairing_name(w.get("name", ""))
+            bname = normalized_pairing_name(b.get("name", ""))
+            raw_res = str(pr.get("result") or "").strip()
+            norm_res = _norm_decided_result(raw_res)
+            is_single = (bool(wno) ^ bool(bno)) or wname in NON_PLAYER_PAIRING_NAMES or bname in NON_PLAYER_PAIRING_NAMES
+            if is_single:
+                sval = _parse_score_num(raw_res)
+                if sval is None:
+                    # Empty bye/unpaired score (e.g. 1517391 R5 board 7 bye): unknown, never fabricated.
+                    has_unresolved_single = True
+                    all_resolved = False
+                else:
+                    target_no = wno or bno
+                    if target_no in min_decided:
+                        min_decided[target_no] += sval
+                continue
+            if norm_res in {"1-0", "+-"}:
+                has_decided = True
+                if wno in min_decided:
+                    min_decided[wno] += 1.0
+            elif norm_res in {"0-1", "-+"}:
+                has_decided = True
+                if bno in min_decided:
+                    min_decided[bno] += 1.0
+            elif norm_res in {"1/2-1/2", "0.5-0.5"}:
+                has_decided = True
+                if wno in min_decided:
+                    min_decided[wno] += 0.5
+                if bno in min_decided:
+                    min_decided[bno] += 0.5
+            else:
+                all_resolved = False
+        if has_decided:
+            decided_result_rounds.append(rno)
+        if has_unresolved_single:
+            unresolved_single_player_rounds.append(rno)
+        if all_resolved and has_decided:
+            fully_verified_rounds.append(rno)
+
+    mismatches: list[dict[str, Any]] = []
+    for pno in sorted(min_decided):
+        if pno in st_map and min_decided[pno] > st_map[pno] + 1e-6:
+            mismatches.append({
+                "playerNo": pno,
+                "standingScore": st_map[pno],
+                "minKnownScore": round(min_decided[pno], 2),
+                "maxRound": max_round,
+            })
+
+    heading_lag = bool(standings_through and max_round > standings_through)
+    standings_lagging = bool(heading_lag or mismatches)
+    has_final_heading = bool(
+        standings_page is not None
+        and any(re.search(r"\bfinal\s+ranking\b", h, re.I) for h in standings_page.h2s)
+    )
+    target_final_round = max(max_round, int(source_declared_rounds or 0))
+    official_finished = bool(
+        has_final_heading
+        and standings_through
+        and standings_through >= target_final_round
+        and not standings_lagging
+    )
+    if not standings:
+        coverage = "unknown"
+    elif standings_lagging:
+        coverage = "partial-lagging"
+    else:
+        coverage = "complete"
+    return {
+        "pairedRounds": paired_rounds,
+        "decidedResultRounds": decided_result_rounds,
+        "fullyVerifiedRounds": fully_verified_rounds,
+        "unresolvedSinglePlayerRounds": unresolved_single_player_rounds,
+        "standingsThroughRound": standings_through,
+        "standingsLagging": standings_lagging,
+        "standingsCoverage": coverage,
+        "standingsScoreMismatches": mismatches,
+        "officialFinished": official_finished,
+    }
+
+
 def _round_page_matches_request(parser: TableParser, tid: str, round_no: int, url: str) -> tuple[bool, str]:
     """Validate that a fetched round page belongs to ``tid`` and matches ``round_no`` (R27)."""
     url_l = (url or "").lower()
@@ -1474,33 +1603,48 @@ class EventCollector:
                     dated_round_pages.append(round_page)
                 round_rows.append({"round": round_no, "sourceURL": round_url, "pairings": pairings})
 
-            # R27: Probe extra linked/declared round(s) beyond standings heading
+            # R27/R35: Probe extra linked/declared round(s) beyond standings heading
             # without fabricating results or discarding verified R1..R_n.
+            # For ongoing events, ONLY probe explicitly linked rounds (discovered_rds) —
+            # never speculatively hit unlinked future rounds (e.g. 1475608 R6..R9).
+            today_iso = dt.date.today().isoformat()
+            is_ongoing_event = bool(date_end and date_end > today_iso)
+            probe_errors: list[str] = []
             extra_targets: list[int] = []
             if status == "complete" and not self.options.max_rounds and event_format != "team":
-                max_cand = max(
-                    [r for r in discovered_rds if r > rounds]
-                    + ([source_declared_rounds] if source_declared_rounds and source_declared_rounds > rounds else []),
-                    default=rounds,
-                )
-                for extra_no in range(rounds + 1, min(max_cand, 30) + 1):
-                    if extra_no in discovered_rds or (source_declared_rounds and extra_no <= source_declared_rounds):
-                        extra_targets.append(extra_no)
+                if is_ongoing_event:
+                    extra_targets = sorted(r for r in discovered_rds if r > rounds and r <= 30)
+                else:
+                    max_cand = max(
+                        [r for r in discovered_rds if r > rounds]
+                        + ([source_declared_rounds] if source_declared_rounds and source_declared_rounds > rounds else []),
+                        default=rounds,
+                    )
+                    for extra_no in range(rounds + 1, min(max_cand, 30) + 1):
+                        if extra_no in discovered_rds or (source_declared_rounds and extra_no <= source_declared_rounds):
+                            extra_targets.append(extra_no)
             for extra_no in extra_targets:
                 ekind = f"round-{extra_no}"
                 # Never hit network in offline mode for speculative extra rounds.
                 if self.options.offline and self.store.load(self.tid, ekind, None) is None:
-                    round_conflicts.append(f"round-{extra_no}:unprobed-offline")
+                    msg = f"round-{extra_no}:unprobed-offline"
+                    probe_errors.append(msg)
+                    round_conflicts.append(msg)
                     continue
                 try:
                     ep, eurl, _ = self.page(ekind, 2, extra_no)
                 except SourceHTTPError as eexc:
-                    round_conflicts.append(f"round-{extra_no}:fetch-error:{eexc.code}")
+                    msg = f"round-{extra_no}:fetch-error:{eexc.code}"
+                    probe_errors.append(msg)
+                    round_conflicts.append(msg)
                     continue
                 req_ok, req_reason = _round_page_matches_request(ep, self.tid, extra_no, eurl)
                 if not req_ok:
-                    empty_or_unplayed_rounds.append(extra_no)
-                    round_conflicts.append(f"round-{extra_no}:{req_reason}")
+                    # R35: Wrong tournament / home redirect / wrong round MUST go to
+                    # probeErrors + conflicts, NEVER into emptyOrUnplayedRounds!
+                    msg = f"round-{extra_no}:{req_reason}"
+                    probe_errors.append(msg)
+                    round_conflicts.append(msg)
                     continue
                 ep_pairings = parse_pairings_for_round(ep, players, extra_no)
                 if not ep_pairings:
@@ -1511,8 +1655,9 @@ class EventCollector:
                 has_decided = any(_is_decided_result(p.get("result")) for p in ep_pairings)
                 if not has_decided:
                     empty_or_unplayed_rounds.append(extra_no)
-                    round_conflicts.append(f"round-{extra_no}:paired-only-no-decided-results")
+                    round_conflicts.append(f"round-{extra_no}:paired-only-no-public-results")
                     continue
+                # R35: Reuse full roster & missing-ref checks on extra rounds.
                 unk = sorted({
                     side.get("playerNo")
                     for pairing in ep_pairings
@@ -1520,7 +1665,23 @@ class EventCollector:
                     if side.get("playerNo")
                 } - set(players))
                 if unk:
-                    round_conflicts.append(f"round-{extra_no}:refs-outside-roster:{len(unk)}")
+                    msg = f"round-{extra_no}:refs-outside-roster:{len(unk)}"
+                    probe_errors.append(msg)
+                    round_conflicts.append(msg)
+                    continue
+                miss = sorted({
+                    clean(side.get("name"))
+                    for pairing in ep_pairings
+                    for side in (pairing.get("white") or {}, pairing.get("black") or {})
+                    if (
+                        not side.get("playerNo")
+                        and normalized_pairing_name(side.get("name", "")) not in NON_PLAYER_PAIRING_NAMES
+                    )
+                })
+                if miss:
+                    msg = f"round-{extra_no}:refs-missing:{len(miss)}"
+                    probe_errors.append(msg)
+                    round_conflicts.append(msg)
                     continue
                 self.pages_parsed += 1
                 round_rows.append({"round": extra_no, "sourceURL": eurl, "pairings": ep_pairings})
@@ -1530,17 +1691,22 @@ class EventCollector:
         if status == "partial" and not round_rows:
             event_format = event_format if event_format == "team" else "standings-only"
 
-        verified_result_rounds = sorted(
-            int(r["round"])
-            for r in round_rows
-            if any(_is_decided_result(p.get("result")) for p in (r.get("pairings") or []))
+        cov = _compute_standings_coverage(
+            players, standings, round_rows, standings_through, source_declared_rounds, standings_page
         )
+        verified_result_rounds = list(cov["decidedResultRounds"])
         interior_missing = [
             i for i in range(1, max(verified_result_rounds or [0]) + 1)
             if i not in {int(r["round"]) for r in round_rows}
         ]
         if interior_missing:
             round_conflicts.append(f"interior-missing:{interior_missing}")
+        if cov["standingsLagging"]:
+            round_conflicts.append(
+                f"standings-lagging:through={cov['standingsThroughRound']},mismatched={len(cov['standingsScoreMismatches'])}"
+            )
+        if cov["unresolvedSinglePlayerRounds"]:
+            round_conflicts.append(f"unresolved-single-player-score:{cov['unresolvedSinglePlayerRounds']}")
         ev_digest = hashlib.sha256(
             json.dumps(
                 sorted((s.get("kind"), s.get("sha256")) for s in self.snapshots),
@@ -1551,9 +1717,18 @@ class EventCollector:
             "sourceDeclaredRounds": source_declared_rounds,
             "poolPlannedRounds": self.queue_rounds or None,
             "discoveredPairingRounds": discovered_rds,
-            "standingsThroughRound": standings_through,
+            "pairedRounds": cov["pairedRounds"],
+            "decidedResultRounds": cov["decidedResultRounds"],
+            "fullyVerifiedRounds": cov["fullyVerifiedRounds"],
             "verifiedResultRounds": verified_result_rounds,
+            "standingsThroughRound": cov["standingsThroughRound"],
+            "standingsLagging": cov["standingsLagging"],
+            "standingsCoverage": cov["standingsCoverage"],
+            "standingsScoreMismatches": cov["standingsScoreMismatches"],
+            "unresolvedSinglePlayerRounds": cov["unresolvedSinglePlayerRounds"],
+            "officialFinished": cov["officialFinished"],
             "emptyOrUnplayedRounds": sorted(set(empty_or_unplayed_rounds)),
+            "probeErrors": probe_errors if "probe_errors" in locals() else [],
             "conflicts": round_conflicts,
             "evidenceMeta": {
                 "pageKinds": sorted({str(s.get("kind") or "") for s in self.snapshots if s.get("kind")}),
@@ -1644,6 +1819,10 @@ def _merge_comparable(payload: dict[str, Any]) -> dict[str, Any]:
                 {**rnd, "sourceURL": _normalize_comparable_url(rnd.get("sourceURL"))} if isinstance(rnd, dict) else rnd
                 for rnd in v
             ]
+        elif k == "roundEvidence" and isinstance(v, dict):
+            # R36: Exclude ONLY volatile observation metadata (observedAt, evidenceSha256, pageKinds);
+            # ALL business round/standings/conflict fields remain strictly compared!
+            comp[k] = {rk: rv for rk, rv in v.items() if rk != "evidenceMeta"}
         else:
             comp[k] = v
     return comp

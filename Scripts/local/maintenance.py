@@ -270,14 +270,53 @@ def select_event_queue(
         pub_row = (published_meta or {}).get(tid) or {}
         pub_rounds = pub_row.get("rounds")
         item_rounds = item.get("rounds")
+        re_ev = cap.get("roundEvidence") if isinstance(cap.get("roundEvidence"), dict) else {}
         round_gap = False
+        paired_no_public_backoff = False
+        # R37: Separate event-detail completeness from pending PGN supplement retry!
+        pgn_retry_pending = bool(
+            cap.get("errorCode") == "PGN_COLLECTION_INCOMPLETE"
+            and tid in published
+            and (not next_retry_ts or next_retry_ts <= now_ts)
+            and (not started or now_ts - started >= 3600)
+        )
+        if pgn_retry_pending:
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                from fetch_event_pgn import pgn_source_eligibility
+                if not pgn_source_eligibility(tid)["eligible"]:
+                    pgn_retry_pending = False
+            except Exception:
+                pass
         if tid in published:
             try:
                 round_gap = bool(pub_rounds and item_rounds and int(pub_rounds) < int(item_rounds))
             except (TypeError, ValueError):
                 round_gap = False
-            if not (hours is not None or recheck_requested or parser_upgraded or round_gap):
-                skipped["publishedStable"] += 1
+            # R35: Back off 7 days on verified paired-no-public-results (e.g. 1501582 R7)
+            # unless source signal / recheckRequestedAt changes.
+            if round_gap and not recheck_requested:
+                empty_rds = re_ev.get("emptyOrUnplayedRounds") or []
+                ev_sha = ((re_ev.get("evidenceMeta") or {}).get("evidenceSha256"))
+                try:
+                    missing_range = range(int(pub_rounds) + 1, int(item_rounds) + 1)
+                    if (
+                        ev_sha
+                        and empty_rds
+                        and all(r in empty_rds for r in missing_range)
+                        and not re_ev.get("probeErrors")
+                        and last_source_check_ts
+                        and (now_ts - last_source_check_ts) < 7 * 86400
+                    ):
+                        paired_no_public_backoff = True
+                        round_gap = False
+                except (TypeError, ValueError):
+                    pass
+            if not (hours is not None or recheck_requested or parser_upgraded or round_gap or pgn_retry_pending):
+                if paired_no_public_backoff:
+                    skipped["pairedNoPublicBackoff"] = skipped.get("pairedNoPublicBackoff", 0) + 1
+                else:
+                    skipped["publishedStable"] += 1
                 continue
         if (
             cap.get("status") == "complete"
@@ -308,8 +347,10 @@ def select_event_queue(
         effective_last = last_source_check_ts if (is_active_ongoing and last_source_check_ts) else started
         if is_active_ongoing and not last_source_check_ts and result == "ok":
             effective_last = 0
-        bypass_cooldown = (recheck_requested and (not started or started < recheck_req_ts)) or (
-            parser_upgraded and result == "ok"
+        bypass_cooldown = (
+            (recheck_requested and (not started or started < recheck_req_ts))
+            or (parser_upgraded and result == "ok")
+            or pgn_retry_pending
         )
         if not bypass_cooldown and effective_last and now_ts - effective_last < (hours or 24) * 3600:
             continue
@@ -342,6 +383,8 @@ def select_event_queue(
             continue
         if recheck_requested:
             reason = "recheck-requested"
+        elif pgn_retry_pending:
+            reason = "pgn-retry"
         elif round_gap:
             reason = "round-gap"
         elif pure_parser_upgrade:
@@ -383,15 +426,32 @@ def tick(collector):
                 action()
                 result = "ok"
             else:
-                # R31: Detect active collector lock BEFORE launching and defer cleanly
-                # instead of falsely recording RuntimeError/failed.
+                # R38: Respect run_manager's real active.lock/ directory + owner.json PID protocol.
+                # NEVER open a directory as a file (avoids IsADirectoryError!).
                 active_lock = ROOT / "active.lock"
-                if active_lock.exists():
+                if active_lock.is_dir():
+                    owner = read(active_lock / "owner.json", {})
+                    owner_pid = int(owner.get("pid") or 0) if str(owner.get("pid") or "").isdigit() else 0
+                    alive = False
+                    if owner_pid > 0:
+                        try:
+                            os.kill(owner_pid, 0)
+                            alive = True
+                        except ProcessLookupError:
+                            alive = False
+                        except PermissionError:
+                            alive = True
+                    if alive:
+                        db.execute("UPDATE runs SET finished=?,result='deferred',run_id='',detail='COLLECTOR_BUSY' WHERE rowid=?",
+                                   (int(time.time()), row))
+                        db.commit()
+                        return "deferred"
+                elif active_lock.is_file():
                     try:
                         with active_lock.open("r+") as _lk:
                             fcntl.flock(_lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                             fcntl.flock(_lk.fileno(), fcntl.LOCK_UN)
-                    except BlockingIOError:
+                    except (BlockingIOError, IsADirectoryError):
                         db.execute("UPDATE runs SET finished=?,result='deferred',run_id='',detail='COLLECTOR_BUSY' WHERE rowid=?",
                                    (int(time.time()), row))
                         db.commit()
@@ -505,7 +565,20 @@ def tick(collector):
             win_state["lastMissedPlayerWindow"] = {"window": pw.get("window"), "completedOffsets": pw.get("completedOffsets")}
         pw = {"window": cur_player_win, "completedOffsets": [], "batch": players[:25]}
         win_state["players"] = pw
-        save(win_state_path, win_state)
+    # R38: Reconcile completed offsets from authoritative maintenance.sqlite runs
+    # so missing/reset window-state.json (first install, upgrade, restart) NEVER double-runs a window!
+    ok_runs_in_win = db.execute(
+        "SELECT run_id FROM runs WHERE task='players' AND started>=? AND result='ok' ORDER BY started ASC",
+        (int(cur_player_win),),
+    ).fetchall()
+    if ok_runs_in_win:
+        done_offsets = list(pw.get("completedOffsets") or [])
+        for idx, off in enumerate((0, 10, 20)):
+            if idx < len(ok_runs_in_win) and off not in done_offsets:
+                done_offsets.append(off)
+        pw["completedOffsets"] = sorted(done_offsets)
+        win_state["players"] = pw
+    save(win_state_path, win_state)
     lock_busy_deferred = 0
     if players and len(pw.get("completedOffsets") or []) < 3:
         batch_pool = pw.get("batch") or players[:25]
@@ -597,6 +670,8 @@ def tick(collector):
             event_cmd = ["event-queue", "--", tid, "--replay"]
         elif reason in {"parser-upgrade-partial", "parser-upgrade-backfill"}:
             event_cmd = ["event-queue", "--", tid, "--parser-backfill"]
+        elif reason == "pgn-retry":
+            event_cmd = ["event-queue", "--", tid, "--pgn-only"]
         else:
             event_cmd = ["event-queue", "--", tid]
             # R31: Ongoing-started due targets get --check-updates even before first publish.

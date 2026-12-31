@@ -96,7 +96,7 @@ class R27RoundEvidenceTests(unittest.TestCase):
         }
         rep = audit_round_gaps.audit_round_gaps(pub, pool, cap)
         by_id = {g["tournamentID"]: g["classification"] for g in rep["gaps"]}
-        self.assertEqual(by_id["1001"], "verified-unplayed-or-shortened")
+        self.assertEqual(by_id["1001"], "paired-no-public-results")
         self.assertEqual(by_id["1002"], "ongoing-in-progress")
 
 

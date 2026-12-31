@@ -138,8 +138,29 @@ def discover(
                     "nextAction": "capture-event",
                     "status": status,
                 })
-                if fide_id not in current["fideIDs"]:
-                    current["fideIDs"].append(fide_id)
+                # R39: Separate query clue, raw row FideID, and verified matched ID.
+                # NEVER auto-bind queried fide_id into fideIDs when row identity is unresolved/zero/empty!
+                queried_list = current.setdefault("queriedFideIDs", [])
+                if fide_id not in queried_list:
+                    queried_list.append(fide_id)
+                raw_fid = re.sub(r"\D", "", str(row.get("fide_id") or ""))
+                if raw_fid and raw_fid != "0":
+                    raw_list = current.setdefault("rawRowFideIDs", [])
+                    if raw_fid not in raw_list:
+                        raw_list.append(raw_fid)
+                unresolved = bool(row.get("identity_unresolved")) or not raw_fid or raw_fid == "0"
+                if unresolved:
+                    clues = current.setdefault("unresolvedIdentityClues", [])
+                    if fide_id not in clues:
+                        clues.append(fide_id)
+                elif raw_fid == fide_id:
+                    if fide_id not in current["fideIDs"]:
+                        current["fideIDs"].append(fide_id)
+                else:
+                    conflicts = current.setdefault("identityConflicts", [])
+                    pair = {"queried": fide_id, "rowFideId": raw_fid}
+                    if pair not in conflicts:
+                        conflicts.append(pair)
                 if override.get("chinese_name"):
                     current["eventName"] = override["chinese_name"]
                 if status == "suppressed":

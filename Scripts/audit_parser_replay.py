@@ -62,26 +62,21 @@ def _verify_raw_file(path: pathlib.Path) -> tuple[bool, str]:
 
 
 def _verify_evidence_blob(ev_root: pathlib.Path, sha256: str, expected_bytes: int | None) -> tuple[bool, str]:
-    """Verify an EvidenceStore blob exists, decompresses cleanly, and matches size+SHA."""
+    """Verify an EvidenceStore blob using EvidenceStore's real ``.bin.gz`` reader (R36)."""
     if not sha256 or len(sha256) != 64:
         return False, "invalid-sha"
-    blob_gz = ev_root / "blobs" / sha256[:2] / f"{sha256}.gz"
-    blob_raw = ev_root / "blobs" / sha256[:2] / sha256
+    from evidence_store import EvidenceCorruptError, EvidenceStore
+    store = EvidenceStore(ev_root)
     try:
-        if blob_gz.is_file():
-            data = gzip.decompress(blob_gz.read_bytes())
-        elif blob_raw.is_file():
-            data = blob_raw.read_bytes()
-        else:
-            return False, "blob-missing"
-    except (OSError, gzip.BadGzipFile, EOFError) as exc:
-        return False, f"blob-corrupt:{type(exc).__name__}"
-    if expected_bytes is not None and int(expected_bytes) > 0 and len(data) != int(expected_bytes):
-        return False, "size-mismatch"
-    actual_sha = hashlib.sha256(data).hexdigest()
-    if actual_sha != sha256:
-        return False, "sha-mismatch"
-    return True, ""
+        store.read_blob(sha256, int(expected_bytes) if expected_bytes is not None and int(expected_bytes) > 0 else None)
+        return True, ""
+    except EvidenceCorruptError as exc:
+        msg = str(exc).lower()
+        if "missing blob" in msg:
+            return False, "missing"
+        return False, f"corrupt:{msg[:80]}"
+    except OSError as exc:
+        return False, f"corrupt:{type(exc).__name__}"
 
 
 def scan_runs_raw(runs_dir: pathlib.Path) -> tuple[dict[str, set[str]], dict[str, list[str]]]:
@@ -109,8 +104,16 @@ def scan_runs_raw(runs_dir: pathlib.Path) -> tuple[dict[str, set[str]], dict[str
     return found, corrupt
 
 
-def scan_evidence_store(ev_root: pathlib.Path) -> tuple[dict[str, set[str]], set[str], dict[str, list[str]]]:
-    """Scan EvidenceStore index verifying pinned conflicts and blob integrity."""
+def scan_evidence_store(
+    ev_root: pathlib.Path,
+    *,
+    source_type: str = "chess-results-event",
+) -> tuple[dict[str, set[str]], set[str], dict[str, list[str]]]:
+    """Scan EvidenceStore index strictly scoped to ``source_type`` (R36).
+
+    Never mixes player-search or directory pages into event replay inventories.
+    Separates ``pinned-conflict``, ``missing``, ``corrupt``, and ``wrong-target``.
+    """
     pages: dict[str, set[str]] = {}
     conflicts: set[str] = set()
     corrupt: dict[str, list[str]] = {}
@@ -120,14 +123,19 @@ def scan_evidence_store(ev_root: pathlib.Path) -> tuple[dict[str, set[str]], set
     conn = sqlite3.connect(str(idx))
     try:
         rows = conn.execute(
-            "SELECT target_id, page_kind, sha256, raw_bytes, pinned_conflict FROM records"
+            "SELECT source_type, target_id, page_kind, sha256, raw_bytes, pinned_conflict "
+            "FROM records WHERE source_type = ?",
+            (source_type,),
         ).fetchall()
     finally:
         conn.close()
     checked_blobs: dict[str, tuple[bool, str]] = {}
-    for tid, page_kind, sha256, raw_bytes, pinned in rows:
+    for row_src, tid, page_kind, sha256, raw_bytes, pinned in rows:
         tid_s = str(tid or "")
         if not tid_s.isdigit():
+            continue
+        if row_src != source_type:
+            corrupt.setdefault(tid_s, []).append(f"ev:{page_kind}:wrong-target")
             continue
         if pinned:
             conflicts.add(tid_s)
@@ -209,8 +217,9 @@ def assess_target_evidence(
         conn = sqlite3.connect(str(idx))
         try:
             rows = conn.execute(
-                "SELECT page_kind, sha256, raw_bytes, pinned_conflict FROM records WHERE target_id = ?",
-                (str(tid),),
+                "SELECT page_kind, sha256, raw_bytes, pinned_conflict FROM records "
+                "WHERE source_type = ? AND target_id = ?",
+                ("chess-results-event", str(tid)),
             ).fetchall()
         finally:
             conn.close()

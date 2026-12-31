@@ -31,13 +31,13 @@ class P2A2ExperimentTests(unittest.TestCase):
         self.assertEqual(rep["networkRequests"], 0)
         self.assertEqual(rep["productionWrites"], 0)
         self.assertTrue(rep["orderIndependenceVerified"])
-        self.assertTrue(rep["stopAlertVerified"])
+        self.assertTrue(rep["persistentStopAcrossRestartVerified"])
         self.assertTrue(rep["missingMonitoringUnknownVerified"])
         self.assertGreaterEqual(rep["networkGuardBlockedProbes"], 1)
         self.assertEqual(rep["report"]["control"]["newValidGroups"], 1)
         self.assertEqual(rep["report"]["treatment"]["newValidGroups"], 1)  # 900002+900003 deduped to grp-t1!
         self.assertEqual(rep["report"]["treatment"]["newValidTNRs"], 2)
-        self.assertEqual(rep["report"]["treatment"]["verifiedParticipations"], 1)
+        self.assertEqual(rep["report"]["treatment"]["verifiedParticipations"], 0)  # borrowed receipt rejected!
 
     def test_shared_page_single_charge_refetch_circuit_budget_and_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -47,10 +47,9 @@ class P2A2ExperimentTests(unittest.TestCase):
             )
             r1 = led.record_request(batch_id="b1", arm="control", window_id="w1", page_key="fed-chn", validity_bucket="d00", event_ts="2026-12-31T07:00:00+00:00")
             self.assertEqual(r1["wireCost"], 1)
-            # Same validity bucket -> treatment reuses for 0 wire!
+            # Same validity bucket -> recorded, deduplicated at report time (single charge)!
             r2 = led.record_request(batch_id="b1", arm="treatment", window_id="w2", page_key="fed-chn", validity_bucket="d00", event_ts="2026-12-31T08:00:00+00:00")
-            self.assertEqual(r2["wireCost"], 0)
-            self.assertTrue(r2["sharedReuse"])
+            self.assertEqual(r2["wireCost"], 1)
             # Next day validity bucket -> real re-fetch charged!
             r3 = led.record_request(batch_id="b2", arm="treatment", window_id="w3", page_key="fed-chn", validity_bucket="d01", event_ts="2027-01-01T08:00:00+00:00")
             self.assertEqual(r3["wireCost"], 1)
@@ -63,19 +62,17 @@ class P2A2ExperimentTests(unittest.TestCase):
             led2 = exp.PersistentExperimentLedger(
                 db, max_wire_per_arm=2, max_wire_global=3, start_snapshot_id="snap0"
             )
-            r4 = led2.record_request(batch_id="b3", arm="treatment", window_id="w4", page_key="p2", validity_bucket="d01", event_ts="2027-01-01T09:00:00+00:00")
-            self.assertEqual(r4["wireCost"], 1)
-            # Now treatment at 2/2 -> blocked!
+            # Treatment already used 2/2 physical reservations -> blocked!
             r5 = led2.record_request(batch_id="b3", arm="treatment", window_id="w4", page_key="p3", validity_bucket="d01", event_ts="2027-01-01T09:01:00+00:00")
             self.assertTrue(r5["blocked"])
             self.assertEqual(r5["reason"], "VISIT_BUDGET_EXHAUSTED")
             # Duplicate receipt does NOT double-count
             led2.record_observation(tid="500", arm="treatment", window_id="w4", event_ts="2027-01-01T09:00:00+00:00", category="other", source_name="turnier")
-            self.assertTrue(led2.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="run1", snapshot_id="snap1", received_ts="2027-01-01T10:00:00+00:00"))
-            self.assertFalse(led2.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="run1", snapshot_id="snap1", received_ts="2027-01-01T10:05:00+00:00"))
+            self.assertTrue(led2.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="run1", snapshot_id="snap1", received_ts="2027-01-01T10:00:00+00:00")["accepted"])
+            self.assertFalse(led2.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="run1", snapshot_id="snap1", received_ts="2027-01-01T10:05:00+00:00")["accepted"])
             rep = led2.compute_report()
             self.assertEqual(rep["treatment"]["verifiedParticipations"], 1)
-            self.assertEqual(rep["globalWireRequests"], 3)
+            self.assertEqual(rep["globalWireRequests"], 2)
             self.assertTrue(rep["gates"]["zeroBudgetExceeded"])
 
     def test_order_independence_rotating_schedule_and_network_guard(self) -> None:

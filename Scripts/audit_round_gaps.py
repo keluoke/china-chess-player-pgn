@@ -36,11 +36,16 @@ def _classify_gap(cap: dict[str, Any], pool_item: dict[str, Any], pr: int, dr: i
         is_ongoing = False
 
     # Backward compat: never treat legacy plannedRounds == rounds write-back as proof.
+    standings_lagging = bool(
+        re_ev.get("standingsLagging")
+        or (standings_through is not None and pr > 0 and pr > int(standings_through))
+    )
     summary = {
         "sourceDeclaredRounds": declared,
         "poolPlannedRounds": dr,
         "discoveredPairingRounds": discovered,
         "standingsThroughRound": standings_through,
+        "standingsLagging": standings_lagging,
         "verifiedResultRounds": verified,
         "emptyOrUnplayedRounds": empty_or_unplayed,
         "publishedRounds": pr,
@@ -49,15 +54,19 @@ def _classify_gap(cap: dict[str, Any], pool_item: dict[str, Any], pr: int, dr: i
         "observedAt": evidence_meta.get("observedAt") or cap.get("lastSourceCheckAt"),
     }
 
+    if standings_lagging:
+        return "standings-lagging", summary
     if is_ongoing and not conflicts:
         return "ongoing-in-progress", summary
     if (
         empty_or_unplayed
         and evidence_meta.get("evidenceSha256")
         and all(r in empty_or_unplayed for r in range(pr + 1, dr + 1))
+        and not re_ev.get("probeErrors")
     ):
-        # Bound to evidence SHA-256: any new source signal invalidates/reopens this!
-        return "verified-unplayed-or-shortened", summary
+        # Bound to evidence SHA-256: paired on source with NO public decided results.
+        # Do NOT claim cancelled/shortened without independent confirmation (R35).
+        return "paired-no-public-results", summary
     return "needs-source-verification", summary
 
 
@@ -88,15 +97,22 @@ def audit_round_gaps(
             dr = int(pool_rounds) if pool_rounds is not None else 0
         except (TypeError, ValueError):
             continue
-        if pr > 0 and dr > pr:
-            cap = (capture_state or {}).get(str(tid), {})
+        cap = (capture_state or {}).get(str(tid), {})
+        re_ev = cap.get("roundEvidence") if isinstance(cap.get("roundEvidence"), dict) else {}
+        st_through = re_ev.get("standingsThroughRound")
+        st_lagging = bool(
+            re_ev.get("standingsLagging")
+            or (st_through is not None and pr > 0 and pr > int(st_through))
+            or pub.get("standingsLagging")
+        )
+        if (pr > 0 and dr > pr) or (pr > 0 and st_lagging):
             cls, round_ev = _classify_gap(cap, pool_item, pr, dr)
             gaps.append({
                 "tournamentID": str(tid),
                 "displayName": pub.get("displayName") or pool_item.get("eventName") or "",
                 "publishedRounds": pr,
                 "poolRounds": dr,
-                "delta": dr - pr,
+                "delta": max(0, dr - pr),
                 "poolDate": pool_item.get("date"),
                 "captureStatus": cap.get("status"),
                 "captureErrorCode": cap.get("errorCode"),

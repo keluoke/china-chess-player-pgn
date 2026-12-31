@@ -413,7 +413,9 @@ def search_player(fide_id: str, html_sink: list[str] | None = None) -> list[dict
                 r["fide_id"] = fide_id
                 filtered.append(r)
         elif st == "zero-or-empty":
-            r["fide_id"] = fide_id
+            r["fide_id"] = ""
+            r["queried_fide_id"] = fide_id
+            r["identity_unresolved"] = True
             filtered.append(r)
         else:
             # column-missing / column-conflict -> keep evidence unresolved

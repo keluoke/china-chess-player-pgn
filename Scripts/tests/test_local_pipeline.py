@@ -2851,8 +2851,8 @@ class PrivateCaptureQueueTests(unittest.TestCase):
                 if sink is not None:
                     sink.append(f"<html>private {fide_id}</html>")
                 return [
-                    {"tnrid": "888888", "tournament": "Recent Event", "end_date": "2026-07-20", "rounds": "9", "participants": "80"},
-                    {"tnrid": "1375162", "tournament": "Aggregate", "end_date": "2026-07-19", "rounds": "", "participants": "758"},
+                    {"tnrid": "888888", "tournament": "Recent Event", "end_date": "2026-07-20", "rounds": "9", "participants": "80", "fide_id": fide_id, "identity_unresolved": False},
+                    {"tnrid": "1375162", "tournament": "Aggregate", "end_date": "2026-07-19", "rounds": "", "participants": "758", "fide_id": fide_id, "identity_unresolved": False},
                 ]
 
             result = discover_player_events.discover(

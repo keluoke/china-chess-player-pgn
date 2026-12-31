@@ -118,10 +118,29 @@ def extract_participation_stats(html_text: str, source_name: str) -> dict[str, A
 
 
 def extract_rows_from_html(html_text: str, source_name: str) -> dict[str, dict[str, Any]]:
-    """Extract TNR metadata rows separating playerFederation vs eventFederation (R25)."""
+    """Extract TNR metadata rows separating playerFederation vs eventFederation (R25/R39).
+
+    For player-search pages (``chn-7d``, ``chn-overseas-30d``), ``hasFideIdHint``
+    STRICTLY uses ``crawl_player_events.parse_spieler_suche_table()`` header-based
+    ``FideID`` resolution rather than scanning arbitrary numeric cells.
+    """
     out: dict[str, dict[str, Any]] = {}
     is_player_search = source_name in {"chn-7d", "chn-overseas-30d"}
     is_domestic_search = source_name in {"fed-chn", "chn-30d-fixed", "r2-keyword", "r2-chn-pgn-filter"}
+
+    # R39: Authoritative header-driven FideID set for player-search tables.
+    header_fide_tnrs: set[str] = set()
+    if is_player_search:
+        try:
+            sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+            import crawl_player_events as cpe
+            for pr in cpe.parse_spieler_suche_table(html_text, "https://s3.chess-results.com/SpielerSuche.aspx?lan=1"):
+                p_tid = re.sub(r"\D", "", str(pr.get("tnrid") or ""))
+                p_fid = re.sub(r"\D", "", str(pr.get("fide_id_seen") or pr.get("fide_id") or ""))
+                if p_tid and p_fid and p_fid != "0" and pr.get("fide_id_status") == "parsed":
+                    header_fide_tnrs.add(p_tid)
+        except Exception:
+            header_fide_tnrs = set()
 
     for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html_text, re.I | re.S):
         m = re.search(r'<a\b[^>]*href=["\'][^"\']*?tnr(\d+)\.aspx[^"\']*["\'][^>]*>(.*?)</a>', tr, re.I | re.S)
@@ -137,7 +156,8 @@ def extract_rows_from_html(html_text: str, source_name: str) -> dict[str, dict[s
         )
         fed_tok = fed_match.group(1) if fed_match else ""
         date_match = re.search(r"(\d{4}[./-]\d{2}[./-]\d{2})", row_text)
-        has_fide_id = any(FIDE_IN_CELL_RE.fullmatch(c) and c != tid for c in cells)
+        legacy_hint = any(FIDE_IN_CELL_RE.fullmatch(c) and c != tid for c in cells)
+        has_fide_id = (tid in header_fide_tnrs) if is_player_search else legacy_hint
         date_val = date_match.group(1).replace("/", "-").replace(".", "-") if date_match else ""
         if is_player_search:
             player_fed = "CHN"
@@ -161,6 +181,7 @@ def extract_rows_from_html(html_text: str, source_name: str) -> dict[str, dict[s
                 "discoveryScope": disc_scope,
                 "date": date_val,
                 "hasFideIdHint": has_fide_id,
+                "legacyHasFideIdHint": legacy_hint,
                 "hitCount": 1,
                 "hasPgnSignal": source_name == "r2-chn-pgn-filter",
             }
@@ -171,6 +192,7 @@ def extract_rows_from_html(html_text: str, source_name: str) -> dict[str, dict[s
             if not existing["date"] and date_val:
                 existing["date"] = date_val
             existing["hasFideIdHint"] = existing["hasFideIdHint"] or has_fide_id
+            existing["legacyHasFideIdHint"] = existing["legacyHasFideIdHint"] or legacy_hint
     for tid, raw_label in re.findall(r'<a\b[^>]*href=["\'][^"\']*?tnr(\d+)\.aspx[^"\']*["\'][^>]*>(.*?)</a>', html_text, re.I | re.S):
         if tid not in out:
             out[tid] = {

@@ -385,6 +385,18 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
             payload["completeness"] = public_completeness(report)
             if report.get("resultsStatus") == "results-complete":
                 totals["resultsComplete"] += 1
+            elif report.get("resultsStatus") == "standings-lagging":
+                st_gate = (report.get("gates") or {}).get("standings") or {}
+                payload["standingsFinal"] = False
+                payload["standingsLagging"] = True
+                if st_gate.get("standingsThroughRound") is not None:
+                    payload["standingsThroughRound"] = st_gate["standingsThroughRound"]
+                payload["standingsNotice"] = (
+                    f"来源排名截至第 {st_gate.get('standingsThroughRound')} 轮，尚滞后于已核实对阵；"
+                    "当前排名不作为最终名次。"
+                    if st_gate.get("standingsThroughRound") is not None
+                    else "来源排名与已核实对阵积分存在跨轮滞后；当前排名不作为最终名次。"
+                )
             if report.get("eventComplete"):
                 totals["eventComplete"] += 1
         strip_private_fields(payload)

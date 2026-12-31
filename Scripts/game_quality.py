@@ -54,7 +54,9 @@ def coverage_contract(report: dict) -> dict:
     """One serialized coverage vocabulary for catalog, details and series UI."""
     status = report.get('pgnIngestStatus', '')
     counts = report.get('counts') or {}
-    if report.get('resultsStatus') != 'results-complete' or 'unresolved' in status:
+    if report.get('resultsStatus') == 'standings-lagging':
+        code, label = 'unknown', '赛果待核验（排名滞后）'
+    elif report.get('resultsStatus') != 'results-complete' or 'unresolved' in status:
         code, label = 'unknown', '棋谱覆盖待核验'
     elif report.get('playableComplete') and status == 'full-board-complete':
         code, label = 'full', '全台棋谱可复盘'

@@ -51,6 +51,7 @@ def compute_throughput_baseline(
     pool_path: pathlib.Path,
     capture_state_path: pathlib.Path,
     outbox_dir: pathlib.Path,
+    opening_snapshot_path: pathlib.Path | None = None,
     days: int = 7,
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -140,16 +141,26 @@ def compute_throughput_baseline(
         finally:
             conn.close()
 
-    # 4. Delivery & online-verified latency (from createdAt -> online.checkedAt)
+    # 4. Delivery & online-verified latency (exclude legacy RELEASE_BASE_CONFLICT!)
     delivered_by_day: Counter[str] = Counter()
     verified_by_day: Counter[str] = Counter()
     online_latencies_min: list[float] = []
+    first_obs_to_online_hours: list[float] = []
     waiting_deliveries = 0
+    excluded_conflict_deliveries: list[str] = []
+    first_disc_by_tid = {
+        str(k): _parse_iso(v.get("firstDiscoveredAt"))
+        for k, v in pool.items()
+        if isinstance(v, dict)
+    }
     if outbox_dir.is_dir():
         for dp in outbox_dir.glob("*/delivery.json"):
             try:
                 d = json.loads(dp.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
+                continue
+            if d.get("lastError") == "RELEASE_BASE_CONFLICT":
+                excluded_conflict_deliveries.append(str(d.get("runId") or dp.parent.name))
                 continue
             created = _parse_iso(d.get("createdAt"))
             if created:
@@ -160,8 +171,52 @@ def compute_throughput_baseline(
                     verified_by_day[checked.astimezone(ZONE).date().isoformat()] += 1
                     if created:
                         online_latencies_min.append(max(0.0, (checked - created).total_seconds() / 60.0))
+                    # Track firstObserved -> online when run result lists exact TNR(s)
+                    run_res = dp.parent.parent.parent / "runs" / str(d.get("runId") or dp.parent.name) / "result.json"
+                    if run_res.is_file():
+                        try:
+                            for tid in (json.loads(run_res.read_text(encoding="utf-8")).get("targets") or {}):
+                                fd = first_disc_by_tid.get(str(tid))
+                                if fd and checked >= fd:
+                                    first_obs_to_online_hours.append((checked - fd).total_seconds() / 3600.0)
+                        except (OSError, json.JSONDecodeError):
+                            pass
             elif d.get("status") not in {"abandoned"}:
                 waiting_deliveries += 1
+
+    # 4b. Opening snapshot stock conservation (R40)
+    opening_info: dict[str, Any] = {"openingStatus": "unknown", "reason": "no-opening-snapshot"}
+    closing_pending = sum(1 for item in pool.values() if isinstance(item, dict) and item.get("status") == "pending")
+    if opening_snapshot_path and opening_snapshot_path.is_file():
+        op = json.loads(opening_snapshot_path.read_text(encoding="utf-8"))
+        op_pending_tids = set(str(t) for t in (op.get("poolPendingTids") or []))
+        cur_pending_tids = {str(k) for k, v in pool.items() if isinstance(v, dict) and v.get("status") == "pending"}
+        entered = sorted(cur_pending_tids - op_pending_tids)
+        removed = sorted(op_pending_tids - cur_pending_tids)
+        opening_info = {
+            "openingStatus": "verified",
+            "capturedAt": op.get("capturedAt"),
+            "openingPending": len(op_pending_tids),
+            "firstEligibleEntry": len(entered),
+            "removedOrExited": len(removed),
+            "closingPending": len(cur_pending_tids),
+            "conserved": (len(op_pending_tids) + len(entered) - len(removed)) == len(cur_pending_tids),
+            "enteredTidsSample": entered[:20],
+            "removedTidsSample": removed[:20],
+        }
+
+    # 4c. Historical formula error (control max(6, r*2+6) vs actual wire requests)
+    formula_abs_errors: list[float] = []
+    formula_pct_errors: list[float] = []
+    for (_rid, tid), stats in event_wire_map.items():
+        c = cap.get(tid, {})
+        rds = int(c.get("rounds") or 0)
+        if rds <= 0 or stats["wire"] <= 0:
+            continue
+        pred = float(max(6, rds * 2 + 6))
+        actual = float(stats["wire"])
+        formula_abs_errors.append(abs(actual - pred))
+        formula_pct_errors.append(abs(actual - pred) / actual)
 
     # 5. Cost breakdown by format / round-bucket / player-bucket
     by_format: dict[str, list[int]] = defaultdict(list)
@@ -241,14 +296,24 @@ def compute_throughput_baseline(
     total_done_window = sum(r["eventOk"] for r in daily_rows)
     can_drain = total_done_window > total_new_window
 
+    # R40: Split manual vs scheduled launches and exclude telemetry gap from claiming drain proof.
+    first_completions_in_win = sum(
+        1 for c in cap.values()
+        if isinstance(c, dict)
+        and c.get("status") == "complete"
+        and (dt_cap := _parse_iso(c.get("capturedAt"))) is not None
+        and dt_cap.astimezone(ZONE).date() >= (now.date() - dt.timedelta(days=days - 1))
+    )
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "networkRequests": 0,
         "productionWrites": 0,
         "windowDays": days,
         "asOf": now.isoformat(),
+        "openingConservation": opening_info,
+        "excludedConflictDeliveries": sorted(excluded_conflict_deliveries),
         "stockSnapshot": {
-            "poolPendingTotal": sum(1 for item in pool.values() if item.get("status") == "pending"),
+            "poolPendingTotal": closing_pending,
             "neverCaptured": never_captured,
             "completeInCaptureState": complete_count,
             "quarantinedOrUnsupported": quarantined_or_unsupported,
@@ -260,12 +325,35 @@ def compute_throughput_baseline(
         "windowSummary": {
             "dedupedNewTotal": total_new_window,
             "eventCompletionsTotal": total_done_window,
+            "uniqueFirstCompletions": first_completions_in_win,
             "netDrainTotal": total_done_window - total_new_window,
             "drainStatus": "draining" if can_drain else ("cannot-drain" if total_new_window >= total_done_window and total_new_window > 0 else "unknown"),
+            "drainEta": None if not can_drain else "requires-multi-day-telemetry",
+            "telemetryCoverageNote": "Wire request telemetry begins 2026-12-30 evening; earlier days mark wire requests as incomplete/unknown.",
+            "latencies": {
+                "sourceUpdateToQueryable": {"status": "unknown", "reason": "source-update-timestamp-unavailable"},
+                "firstObservedToOnlineHours": {
+                    "median": _percentile(first_obs_to_online_hours, 0.5),
+                    "p95": _percentile(first_obs_to_online_hours, 0.95),
+                    "samples": len(first_obs_to_online_hours),
+                },
+                "deliveryToOnlineVerifiedMinutes": {
+                    "median": _percentile(online_latencies_min, 0.5),
+                    "p95": _percentile(online_latencies_min, 0.95),
+                    "samples": len(online_latencies_min),
+                    "excludedConflictCount": len(excluded_conflict_deliveries),
+                },
+            },
             "deliveryToOnlineMedianMinutes": _percentile(online_latencies_min, 0.5),
             "deliveryToOnlineP95Minutes": _percentile(online_latencies_min, 0.95),
-            "latencyBasis": "delivery-createdAt-to-online-checkedAt (source-update timestamp unavailable; marked separately)",
+            "latencyBasis": "delivery-createdAt-to-online-checkedAt (excludes RELEASE_BASE_CONFLICT)",
             "onlineLatencySamples": len(online_latencies_min),
+        },
+        "costEstimatorCheck": {
+            "controlFormula": "max(6, rounds * 2 + 6)",
+            "samples": len(formula_abs_errors),
+            "maeWire": round(sum(formula_abs_errors) / len(formula_abs_errors), 2) if formula_abs_errors else None,
+            "mape": round(sum(formula_pct_errors) / len(formula_pct_errors), 4) if formula_pct_errors else None,
         },
         "costDistributions": {
             "byFormat": _dist(by_format),
@@ -291,6 +379,7 @@ def main() -> int:
     parser.add_argument("--pool", type=pathlib.Path, default=base / "chess-results" / "event-discovery-pool.json")
     parser.add_argument("--capture-state", type=pathlib.Path, default=base / "chess-results" / "capture-state.json")
     parser.add_argument("--outbox", type=pathlib.Path, default=base / "outbox")
+    parser.add_argument("--opening-snapshot", type=pathlib.Path)
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--out", type=pathlib.Path)
     args = parser.parse_args()
@@ -301,6 +390,7 @@ def main() -> int:
         pool_path=args.pool,
         capture_state_path=args.capture_state,
         outbox_dir=args.outbox,
+        opening_snapshot_path=args.opening_snapshot,
         days=args.days,
     )
     text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
