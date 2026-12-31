@@ -969,7 +969,26 @@
       4,
       5
     ],
-    "standingsThroughRound": 4,
+    "pairedRounds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "decidedResultRounds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "fullyVerifiedRounds": [
+      1,
+      2,
+      3,
+      4
+    ],
     "verifiedResultRounds": [
       1,
       2,
@@ -977,22 +996,61 @@
       4,
       5
     ],
+    "standingsThroughRound": 4,
+    "standingsLagging": true,
+    "standingsCoverage": "partial-lagging",
+    "standingsScoreMismatches": [
+      {
+        "playerNo": "1",
+        "standingScore": 3.0,
+        "minKnownScore": 4.0,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "11",
+        "standingScore": 1.5,
+        "minKnownScore": 2.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "2",
+        "standingScore": 2.5,
+        "minKnownScore": 3.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "4",
+        "standingScore": 3.5,
+        "minKnownScore": 4.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "5",
+        "standingScore": 1.5,
+        "minKnownScore": 2.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "6",
+        "standingScore": 2.5,
+        "minKnownScore": 3.5,
+        "maxRound": 5
+      }
+    ],
+    "unresolvedSinglePlayerRounds": [
+      5
+    ],
+    "officialFinished": false,
     "emptyOrUnplayedRounds": [],
-    "conflicts": [],
+    "probeErrors": [],
+    "conflicts": [
+      "standings-lagging:through=4,mismatched=6",
+      "unresolved-single-player-score:[5]"
+    ],
     "evidenceMeta": {
-      "pageKinds": [
-        "round-1",
-        "round-2",
-        "round-3",
-        "round-4",
-        "round-5",
-        "standings",
-        "starting-rank",
-        "tournament-details",
-        "tournament-details-expanded"
-      ],
-      "evidenceSha256": "40e7f0e0e0ebcc0a4a8e21e32d5101ce564ee723187e09e01dc27c390e6f0796",
-      "observedAt": "2026-12-31T10:58:22+00:00"
+      "pageKinds": [],
+      "evidenceSha256": null,
+      "observedAt": "2026-12-31T15:02:06+00:00"
     }
   },
   "canonicalEventID": null,
@@ -1002,8 +1060,8 @@
   "completeness": {
     "replayCoverage": {
       "version": 1,
-      "code": "none",
-      "label": "赛果完整 · 来源未公开棋谱"
+      "code": "unknown",
+      "label": "赛果待核验（排名滞后）"
     },
     "counts": {
       "players": 15,
@@ -1026,7 +1084,7 @@
       "matchedPairings": 0,
       "localGameFingerprints": 0
     },
-    "resultsStatus": "results-complete",
+    "resultsStatus": "standings-lagging",
     "pgnAvailability": "not-published",
     "pgnSourceStatus": "not-published",
     "pgnLastAttemptedAt": null,
@@ -1042,6 +1100,10 @@
     "eventComplete": false,
     "playableComplete": false
   },
-  "snapshotId": "20261231T111308Z-dfe5b414",
-  "generatedAt": "2026-12-31T11:26:38+00:00"
+  "standingsFinal": false,
+  "standingsLagging": true,
+  "standingsThroughRound": 4,
+  "standingsNotice": "来源排名截至第 4 轮，尚滞后于已核实对阵；当前排名不作为最终名次。",
+  "snapshotId": "20261231T151227Z-2fbdb4ca",
+  "generatedAt": "2026-12-31T15:26:58+00:00"
 }
