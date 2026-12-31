@@ -750,7 +750,10 @@ def event_report(
 
     # --- R35: Cross-round standings coverage lag check (works even without roundEvidence) ---
     re_ev = payload.get("roundEvidence") if isinstance(payload.get("roundEvidence"), dict) else {}
-    max_captured_round = max((round_number(r.get("round")) for r in rounds), default=0)
+    max_captured_round = max(
+        (int(m) for r in rounds if (m := str(round_number(r.get("round")))).isdigit()),
+        default=0,
+    )
     st_through_raw = re_ev.get("standingsThroughRound")
     try:
         st_through = int(st_through_raw) if st_through_raw is not None else None
