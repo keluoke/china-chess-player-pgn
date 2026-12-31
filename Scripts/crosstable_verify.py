@@ -335,7 +335,12 @@ def _norm_m3_result(value: str) -> str | None:
 
 
 def diff_crosstable_vs_m3(crosstable_result: dict[str, Any], m3_json: dict[str, Any]) -> dict[str, Any]:
-    """Compare parsed crosstable edges against M3 non-bye pairings."""
+    """Compare parsed crosstable edges against M3 non-bye pairings.
+
+    R16: Never count an unknown result on either side as a result match.
+    Separately report pairingPresent, colorAgree, resultAgree, resultUnknown,
+    resultConflict, flippedColor, and missingInCrosstable.
+    """
     ct_edges: dict[tuple[int, str, str], str] = crosstable_result.get("_edges") or {}
     m3_edges: dict[tuple[int, str, str], str] = {}
     m3_byes = 0
@@ -353,20 +358,37 @@ def diff_crosstable_vs_m3(crosstable_result: dict[str, Any], m3_json: dict[str, 
                 m3_forfeits += 1
             m3_edges[(rno, wn, bn)] = res
 
-    exact_match = color_flip = result_mismatch = 0
-    only_in_m3 = 0
-    for (rno, wn, bn), raw_res in m3_edges.items():
+    pairing_present = color_agree = result_agree = result_unknown = result_conflict = 0
+    color_flip = only_in_m3 = 0
+    unknown_samples: list[dict[str, Any]] = []
+    conflict_samples: list[dict[str, Any]] = []
+    flipped_samples: list[dict[str, Any]] = []
+    missing_samples: list[dict[str, Any]] = []
+    for (rno, wn, bn), raw_res in sorted(m3_edges.items()):
         if (rno, wn, bn) in ct_edges:
+            pairing_present += 1
+            color_agree += 1
             ct_res = ct_edges[(rno, wn, bn)]
             m3_norm = _norm_m3_result(raw_res)
-            if m3_norm is None or m3_norm == ct_res:
-                exact_match += 1
+            if m3_norm is None or ct_res not in {"1", "0", "0.5"}:
+                result_unknown += 1
+                if len(unknown_samples) < 10:
+                    unknown_samples.append({"round": rno, "white": wn, "black": bn, "m3": raw_res, "crosstable": ct_res})
+            elif m3_norm == ct_res:
+                result_agree += 1
             else:
-                result_mismatch += 1
+                result_conflict += 1
+                if len(conflict_samples) < 10:
+                    conflict_samples.append({"round": rno, "white": wn, "black": bn, "m3": raw_res, "crosstable": ct_res})
         elif (rno, bn, wn) in ct_edges:
+            pairing_present += 1
             color_flip += 1
+            if len(flipped_samples) < 10:
+                flipped_samples.append({"round": rno, "white": wn, "black": bn})
         else:
             only_in_m3 += 1
+            if len(missing_samples) < 10:
+                missing_samples.append({"round": rno, "white": wn, "black": bn, "m3": raw_res})
 
     extra_keys = sorted(set(ct_edges) - set(m3_edges))
     extra_by_round: Counter[int] = Counter(r for r, _, _ in extra_keys)
@@ -377,12 +399,21 @@ def diff_crosstable_vs_m3(crosstable_result: dict[str, Any], m3_json: dict[str, 
         "m3NonByePairings": len(m3_edges),
         "m3Byes": m3_byes,
         "m3ForfeitLike": m3_forfeits,
-        "matchedExactColor": exact_match,
-        "resultMismatch": result_mismatch,
+        "pairingPresent": pairing_present,
+        "colorAgree": color_agree,
+        "resultAgree": result_agree,
+        "resultUnknown": result_unknown,
+        "resultConflict": result_conflict,
+        "matchedExactColor": result_agree,
+        "resultMismatch": result_conflict,
         "flippedColor": color_flip,
         "missingInCrosstable": only_in_m3,
         "extraInCrosstable": len(extra_keys),
         "extraInCrosstableByRound": dict(sorted(extra_by_round.items())),
+        "resultUnknownSamples": unknown_samples,
+        "resultConflictSamples": conflict_samples,
+        "flippedColorSamples": flipped_samples,
+        "missingSamples": missing_samples,
     }
 
 

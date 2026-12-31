@@ -470,8 +470,21 @@ def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
                         online = {"ok": False, "error": "latest deploy receipt does not match the live snapshot"}
                     else:
                         proof = verify_release_reachable_from_snapshot(repository, live, run_id)
+                        try:
+                            live_obj = json.loads(live)
+                        except (ValueError, TypeError, UnicodeDecodeError):
+                            live_obj = {}
+                        live_snapshot_id = str(live_obj.get("snapshotId") or "").strip() or "unknown"
+                        live_input_commit = str(live_obj.get("inputCommit") or "").strip()
                         if not proof.get("ok"):
-                            online = {"ok": False, "error": proof.get("error"), "releaseInputProof": proof}
+                            online = {
+                                "ok": False,
+                                "error": proof.get("error"),
+                                "releaseInputProof": proof,
+                                "snapshotId": live_snapshot_id,
+                                "snapshotInputCommit": live_input_commit or None,
+                                "deployTargetSHA": deployed_sha,
+                            }
                         else:
                             stage_results["indexes-rebuilt"] = {"ok": True}
                             stage_results["deployed"] = {"ok": True}
@@ -480,6 +493,9 @@ def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
                                 release_input_proof=proof, bundle_root=entry,
                             )
                             online["releaseInputProof"] = proof
+                            online["snapshotId"] = live_snapshot_id
+                            online["snapshotInputCommit"] = live_input_commit or None
+                            online["deployTargetSHA"] = deployed_sha
                 receipts["online"] = {**online, "checkedAt": run_manager.now()}
                 if online.get("ok"):
                     stage_results["online-verified"] = {"ok": True}
@@ -521,9 +537,15 @@ def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
     )
     proof = (receipts.get("online") or {}).get("releaseInputProof") or {}
     input_commit = str(proof.get("ingestCommit") or proof.get("inputCommit") or remote_sha or "")
-    snapshot_id = str((receipts.get("online") or {}).get("snapshotId") or "")
-    if not snapshot_id and receipts.get("deploy", {}).get("targetSHA"):
-        snapshot_id = str(receipts["deploy"]["targetSHA"])[:12]
+    # R17: NEVER substitute deploy target SHA prefix for the real snapshotId.
+    raw_snap_id = str((receipts.get("online") or {}).get("snapshotId") or "").strip()
+    snapshot_id = raw_snap_id if raw_snap_id else "unknown"
+    stage_detail = {
+        "ingestCommit": proof.get("ingestCommit") or None,
+        "snapshotInputCommit": (receipts.get("online") or {}).get("snapshotInputCommit") or proof.get("inputCommit") or None,
+        "deployTargetSHA": (receipts.get("deploy") or {}).get("targetSHA") or None,
+        "snapshotId": snapshot_id,
+    }
     stage_map = {
         "ingested-to-main": "ingest",
         "indexes-rebuilt": "rebuild",
@@ -540,18 +562,31 @@ def check_entry(repository: str, delivery: dict[str, Any]) -> dict[str, Any]:
                     run_id=run_id,
                     input_commit=input_commit,
                     snapshot_id=snapshot_id,
+                    detail=stage_detail,
                 )
-    elif err_code or (receipts.get("ingest") or {}).get("conclusion") not in {None, "success"}:
-        fail_stage = "online_verified" if err_code else "ingest"
-        fail_code = err_code or str((receipts.get("ingest") or {}).get("conclusion") or "failed")
-        _emit_receipt_stage(
-            fail_stage,
-            "failed",
-            run_id=run_id,
-            input_commit=input_commit,
-            snapshot_id=snapshot_id,
-            error_code=fail_code,
-        )
+    else:
+        fail_stage = ""
+        fail_code = ""
+        if err_code:
+            fail_stage, fail_code = "online_verified", err_code
+        elif (receipts.get("ingest") or {}).get("conclusion") not in {None, "success"}:
+            fail_stage, fail_code = "ingest", str(receipts["ingest"].get("conclusion") or "failed")
+        elif (receipts.get("rebuild") or {}).get("conclusion") not in {None, "success"}:
+            fail_stage, fail_code = "rebuild", str(receipts["rebuild"].get("conclusion") or "failed")
+        elif (receipts.get("deploy") or {}).get("conclusion") not in {None, "success"}:
+            fail_stage, fail_code = "deploy", str(receipts["deploy"].get("conclusion") or "failed")
+        elif (receipts.get("online") or {}).get("ok") is False and (receipts.get("online") or {}).get("error"):
+            fail_stage, fail_code = "online_verified", str(receipts["online"]["error"])[:64]
+        if fail_stage:
+            _emit_receipt_stage(
+                fail_stage,
+                "failed",
+                run_id=run_id,
+                input_commit=input_commit,
+                snapshot_id=snapshot_id,
+                error_code=fail_code,
+                detail=stage_detail,
+            )
     updated["receipts"] = receipts
     entry_delivery = run_manager.read_json(entry / "delivery.json")
     entry_delivery["receipts"] = receipts

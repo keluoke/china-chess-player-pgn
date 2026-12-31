@@ -165,6 +165,20 @@ class WireBudget:
             except OSError:
                 pass
 
+    def reconcile_external(self, external_id: str, count: int, label: str) -> dict[str, Any]:
+        """Idempotently record wire requests spent by another entrypoint in the same campaign."""
+        with self._locked():
+            data = self._load_or_init()
+            reconciled = data.setdefault("reconciledExternal", {})
+            if external_id in reconciled:
+                return {"added": 0, "used": int(data.get("used") or 0), "maxRequests": self.max_requests, "alreadyReconciled": True}
+            n = max(0, int(count))
+            used = int(data.get("used") or 0) + n
+            data["used"] = used
+            reconciled[external_id] = {"count": n, "label": label, "reconciledAt": now_iso()}
+            self._save(data)
+            return {"added": n, "used": used, "maxRequests": self.max_requests, "alreadyReconciled": False}
+
 
 class _NoAutoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):

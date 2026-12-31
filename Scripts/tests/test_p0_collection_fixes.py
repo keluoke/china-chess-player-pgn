@@ -404,6 +404,103 @@ class TelemetryTests(unittest.TestCase):
             summary = rt.summarize(root / "telemetry" / "telemetry.sqlite")
             self.assertTrue(any(s["stage"] == "capture" and s["status"] == "evidence-warning" for s in summary["stageEvents"]))
 
+    def test_r15_merge_event_payload_guards_shrinkage_and_downgrades(self):
+        base_event = {
+            "tournamentID": "1571719",
+            "captureStatus": "complete",
+            "fideEventID": "473232",
+            "players": [
+                {"playerNo": "1", "name": "A", "fideID": "8600001"},
+                {"playerNo": "2", "name": "B", "fideID": "8600002"},
+            ],
+            "standings": [
+                {"playerNo": "1", "rank": "1", "score": "1"},
+                {"playerNo": "2", "rank": "2", "score": "0"},
+            ],
+            "rounds": [
+                {
+                    "round": 1,
+                    "pairings": [{
+                        "board": "1",
+                        "white": {"playerNo": "1", "name": "A"},
+                        "black": {"playerNo": "2", "name": "B"},
+                        "result": "1-0",
+                        "hasPGN": True,
+                        "pgnURL": "https://s3.chess-results.com/p.pgn",
+                    }],
+                },
+                {
+                    "round": 2,
+                    "pairings": [{
+                        "board": "1",
+                        "white": {"playerNo": "2", "name": "B"},
+                        "black": {"playerNo": "1", "name": "A"},
+                        "result": "0-1",
+                        "hasPGN": False,
+                    }],
+                },
+            ],
+        }
+        import copy
+        # 1. Missing round (2 -> 1)
+        f_round = copy.deepcopy(base_event)
+        f_round["rounds"] = f_round["rounds"][:1]
+        with self.assertRaises(sce.EventCaptureError) as ctx:
+            sce.merge_event_payload(base_event, f_round)
+        self.assertEqual(ctx.exception.code, "EVENT_DATA_REGRESSION")
+
+        # 2. Same-count replaced pairing
+        f_rep = copy.deepcopy(base_event)
+        f_rep["rounds"][1]["pairings"][0]["white"]["playerNo"] = "1"
+        f_rep["rounds"][1]["pairings"][0]["black"]["playerNo"] = "2"
+        with self.assertRaises(sce.EventCaptureError):
+            sce.merge_event_payload(base_event, f_rep)
+
+        # 3. Result downgrade (1-0 -> *)
+        f_res = copy.deepcopy(base_event)
+        f_res["rounds"][0]["pairings"][0]["result"] = "*"
+        with self.assertRaises(sce.EventCaptureError):
+            sce.merge_event_payload(base_event, f_res)
+
+        # 4. Valid FIDE ID lost
+        f_fid = copy.deepcopy(base_event)
+        f_fid["players"][0]["fideID"] = ""
+        with self.assertRaises(sce.EventCaptureError):
+            sce.merge_event_payload(base_event, f_fid)
+
+        # 5. PGN link lost
+        f_pgn = copy.deepcopy(base_event)
+        f_pgn["rounds"][0]["pairings"][0]["hasPGN"] = False
+        f_pgn["rounds"][0]["pairings"][0]["pgnURL"] = ""
+        with self.assertRaises(sce.EventCaptureError):
+            sce.merge_event_payload(base_event, f_pgn)
+
+        # 6. Normal growth (2 -> 3) passes with changed=True
+        f_grow = copy.deepcopy(base_event)
+        f_grow["rounds"].append({"round": 3, "pairings": []})
+        _, changed = sce.merge_event_payload(base_event, f_grow)
+        self.assertTrue(changed)
+
+        # 7. Unchanged re-run returns changed=False
+        _, changed_same = sce.merge_event_payload(base_event, copy.deepcopy(base_event))
+        self.assertFalse(changed_same)
+
+        # 8. Reviewed revision escape hatch allows explicit correction
+        _, changed_rev = sce.merge_event_payload(base_event, f_round, allow_reviewed_revision=True)
+        self.assertTrue(changed_rev)
+
+    def test_r17_stage_event_dedup_preserves_transitions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = pathlib.Path(tmp) / "telemetry.sqlite"
+            rt.record_stage_event(stage="capture", status="failed", run_id="r1", target_id="1571719", error_code="HTTP_404", db_path=db)
+            rt.record_stage_event(stage="capture", status="failed", run_id="r1", target_id="1571719", error_code="HTTP_404", db_path=db)
+            rt.record_stage_event(stage="capture", status="complete", run_id="r1", target_id="1571719", db_path=db)
+            rt.record_stage_event(stage="capture", status="complete", run_id="r1", target_id="1571719", db_path=db)
+            summary = rt.summarize(db)
+            cap_total = sum(s["count"] for s in summary["stageEvents"] if s["stage"] == "capture")
+            self.assertEqual(cap_total, 2)
+            self.assertTrue(rt.has_stage_event(run_id="r1", stage="capture", target_id="1571719", db_path=db))
+
 
 if __name__ == "__main__":
     unittest.main()

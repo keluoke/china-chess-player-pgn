@@ -114,6 +114,21 @@ class WireBudgetTests(unittest.TestCase):
             self.assertEqual(b2.used, 5)
             self.assertEqual(b1.used, 1)
 
+    def test_r17_reconcile_external_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            b = p1.WireBudget(root, max_requests=20, campaign="round2")
+            for _ in range(9):
+                b.reserve_one("p", "H08", "GET", "https://s3.chess-results.com/fed.aspx")
+            r1 = b.reconcile_external("20261230-225848-f2e8023b", 1, "H11 1554627")
+            r2 = b.reconcile_external("20261230-225942-d01d3b9e", 1, "H11 1573407")
+            r3 = b.reconcile_external("20261230-225848-f2e8023b", 1, "H11 1554627 dup")
+            self.assertEqual(r1["used"], 10)
+            self.assertEqual(r2["used"], 11)
+            self.assertEqual(r3["used"], 11)
+            self.assertTrue(r3["alreadyReconciled"])
+            self.assertEqual(b.remaining, 9)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -146,3 +146,29 @@ class MaintenanceTest(unittest.TestCase):
         ids = {item[2] for item in queue}
         self.assertEqual(ids, {"1571719", "1571720", "1571722"})
         self.assertEqual(skipped["publishedStable"], 1)
+
+    def test_r14_ongoing_negative_age_allowed_but_future_blocked(self):
+        now_dt = datetime(2026, 12, 31, 9, 0, tzinfo=ZONE)
+        now_ts = int(now_dt.timestamp())
+        pool = {
+            "5001": {"status": "pending", "date": "2027-01-05", "fideIDs": ["8600001"], "eventName": "Ongoing Event"},
+            "5002": {"status": "pending", "date": "2027-01-10", "fideIDs": ["8600001"], "eventName": "Future Unstarted"},
+        }
+        capture = {
+            "5001": {"status": "complete", "format": "individual-swiss", "parserVersion": "chess-results-v9", "dateBegin": "2026-12-27", "dateEnd": "2027-01-05"},
+            "5002": {"status": "complete", "format": "individual-swiss", "parserVersion": "chess-results-v9", "dateBegin": "2027-01-06", "dateEnd": "2027-01-10"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            queue, _ = select_event_queue(
+                pool,
+                {"5001"},
+                capture,
+                set(),
+                lambda _k: (0, "", ""),
+                now_ts,
+                now_dt,
+                Path(tmp),
+                current_parser_version="chess-results-v9",
+            )
+        ids = {item[2] for item in queue}
+        self.assertEqual(ids, {"5001"})

@@ -271,18 +271,44 @@ def record_stage_event(
     snapshot_id: str = "",
     next_action: str = "",
     detail: dict[str, Any] | None = None,
+    dedup: bool = True,
     db_path: pathlib.Path | None = None,
 ) -> None:
-    """Append one lifecycle stage event; never raise into collection flow."""
+    """Append one lifecycle stage event; never raise into collection flow.
+
+    R17: When ``dedup=True``, skip inserting an identical consecutive state for
+    the same ``(run_id, target_id, stage)`` so wrapper/poll callers do not
+    double-report ``capture`` or ``finalization`` while distinct attempts and
+    status transitions are always preserved.
+    """
     if os.environ.get("CHINA_CHESS_TELEMETRY_DISABLED") == "1" and db_path is None:
         return
     scope = current_scope()
     normalized_stage = stage.strip().lower()
     if normalized_stage not in VALID_STAGES:
         normalized_stage = normalized_stage[:32] or "unknown"
+    eff_run = (run_id or scope["run_id"])[:80] or None
+    eff_target = (target_id or scope["target_id"])[:64] or None
+    eff_status = (status or "unknown")[:32]
+    eff_err = (error_code or "")[:64] or None
+    eff_commit = (input_commit or "")[:64] or None
+    eff_snap = (snapshot_id or "")[:64] or None
+    eff_next = (next_action or "")[:64] or None
     detail_json = json.dumps(detail, ensure_ascii=False, sort_keys=True) if detail else None
     try:
         with contextlib.closing(_connect(db_path)) as conn:
+            if dedup and eff_run:
+                latest = conn.execute(
+                    """
+                    SELECT status, error_code, input_commit, snapshot_id
+                    FROM stage_events
+                    WHERE run_id = ? AND COALESCE(target_id, '') = COALESCE(?, '') AND stage = ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (eff_run, eff_target, normalized_stage),
+                ).fetchone()
+                if latest == (eff_status, eff_err, eff_commit, eff_snap):
+                    return
             conn.execute(
                 """
                 INSERT INTO stage_events (
@@ -292,20 +318,46 @@ def record_stage_event(
                 """,
                 (
                     now_iso(),
-                    (run_id or scope["run_id"])[:80] or None,
-                    (target_id or scope["target_id"])[:64] or None,
+                    eff_run,
+                    eff_target,
                     normalized_stage,
-                    (status or "unknown")[:32],
-                    (error_code or "")[:64] or None,
-                    (input_commit or "")[:64] or None,
-                    (snapshot_id or "")[:64] or None,
-                    (next_action or "")[:64] or None,
+                    eff_status,
+                    eff_err,
+                    eff_commit,
+                    eff_snap,
+                    eff_next,
                     detail_json,
                 ),
             )
             conn.commit()
     except (OSError, sqlite3.Error):
         return
+
+
+def has_stage_event(
+    *,
+    run_id: str,
+    stage: str,
+    target_id: str = "",
+    db_path: pathlib.Path | None = None,
+) -> bool:
+    path = db_path if db_path is not None else telemetry_db_path()
+    if not path.exists() or not run_id:
+        return False
+    try:
+        with contextlib.closing(_connect(path)) as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM stage_events
+                WHERE run_id = ? AND stage = ?
+                  AND (? = '' OR COALESCE(target_id, '') = ?)
+                LIMIT 1
+                """,
+                (run_id, stage.strip().lower(), target_id, target_id),
+            ).fetchone()
+            return row is not None
+    except (OSError, sqlite3.Error):
+        return False
 
 
 def summarize(db_path: pathlib.Path | None = None, *, since: str = "") -> dict[str, Any]:

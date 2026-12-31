@@ -54,6 +54,16 @@ def _open_url_single_hop(
     return opener.open(request, timeout=timeout)
 
 
+def _origin_tuple(url: str) -> tuple[str, str, int | None]:
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return (scheme, host, port)
+
+
 def _clone_redirect_request(
     req: urllib.request.Request,
     location: str,
@@ -61,13 +71,62 @@ def _clone_redirect_request(
 ) -> urllib.request.Request:
     target = urllib.parse.urljoin(req.full_url, location)
     method = req.get_method().upper()
-    headers = {k: v for k, v in req.header_items()}
+    same_origin = _origin_tuple(req.full_url) == _origin_tuple(target)
+    # Never copy unredirected_hdrs (which carries urllib's auto-generated Host
+    # header for the previous origin). Always strip Host so urllib regenerates
+    # it from the target URL, and drop sensitive headers across origins.
+    headers: dict[str, str] = {}
+    for k, v in req.headers.items():
+        lk = k.lower()
+        if lk == "host":
+            continue
+        if not same_origin and lk in {"authorization", "proxy-authorization", "cookie"}:
+            continue
+        headers[k] = v
     data = req.data
     if status_code in {301, 302, 303} and method != "HEAD":
         method = "GET"
         data = None
         headers = {k: v for k, v in headers.items() if k.lower() not in {"content-length", "content-type"}}
     return urllib.request.Request(target, data=data, headers=headers, method=method)
+
+
+def _reserve_shared_budget(provider: str, url: str, method: str) -> None:
+    """Optional cross-entrypoint locked budget guard for bounded validation runs."""
+    budget_file = os.environ.get("CHINA_CHESS_BUDGET_FILE", "").strip()
+    if not budget_file:
+        return
+    max_raw = os.environ.get("CHINA_CHESS_BUDGET_MAX", "").strip()
+    path = pathlib.Path(budget_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.parent / f".{path.name}.lock"
+    with lock_path.open("a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                if not max_raw:
+                    return
+                data = {
+                    "schemaVersion": 1,
+                    "campaign": "shared-budget",
+                    "maxRequests": int(max_raw),
+                    "used": 0,
+                    "createdAt": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
+                }
+            cap = int(data.get("maxRequests") or max_raw or 0)
+            used = int(data.get("used") or 0)
+            if cap > 0 and used >= cap:
+                raise SourceHTTPError(
+                    "VISIT_BUDGET_EXHAUSTED",
+                    f"共享验证预算已耗尽 ({used}/{cap})：{provider} {method}",
+                )
+            data["used"] = used + 1
+            data["updatedAt"] = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+            _atomic_json(path, data)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 @dataclass(frozen=True)
@@ -311,12 +370,14 @@ def fetch_bytes(
         current_req = request
         current_provider = provider
         hop_index = 0
+        visited_urls = {current_req.full_url}
         try:
             while True:
                 hop_started = time.monotonic()
                 status_code: int | None = None
                 byte_count = 0
                 try:
+                    _reserve_shared_budget(current_provider, current_req.full_url, current_req.get_method())
                     _reserve_request(current_provider)
                     with _open_url_single_hop(current_req, timeout=timeout, context=tls_context()) as response:
                         status_code = getattr(response, "status", None) or getattr(response, "code", None)
@@ -332,7 +393,8 @@ def fetch_bytes(
                         and status_code in {301, 302, 303, 307, 308}
                         and location
                     ):
-                        _record_result(current_provider, True)
+                        # 302 only records a redirect hop; NEVER reset
+                        # consecutiveFailures here — terminal outcome decides.
                         _emit_telemetry(
                             provider=current_provider,
                             url=current_req.full_url,
@@ -349,6 +411,9 @@ def fetch_bytes(
                         if hop_index >= _MAX_REDIRECT_HOPS:
                             raise SourceHTTPError("SOURCE_TOO_MANY_REDIRECTS", f"{current_provider} 重定向超过 {_MAX_REDIRECT_HOPS} 跳：{url}")
                         next_req = _clone_redirect_request(current_req, location, status_code)
+                        if next_req.full_url in visited_urls:
+                            raise SourceHTTPError("SOURCE_REDIRECT_LOOP", f"{current_provider} 检测到重定向循环：{next_req.full_url}")
+                        visited_urls.add(next_req.full_url)
                         next_provider = provider_for_url(next_req.full_url)
                         require_local_collector(next_provider)
                         current_req = next_req
@@ -372,6 +437,10 @@ def fetch_bytes(
                         logical_id=logical_id,
                         hop_index=hop_index,
                     )
+                    if status_code in {403, 429}:
+                        raise SourceHTTPError("SOURCE_BLOCKED_OR_RATE_LIMITED", f"{current_provider} 返回 HTTP {status_code} 拦截或限流。") from error
+                    if status_code in {404, 410}:
+                        raise SourceHTTPError(f"SOURCE_HTTP_{status_code}", f"{current_provider} 返回 HTTP {status_code}：{current_req.full_url}") from error
                     raise
                 except http.client.IncompleteRead as error:
                     _emit_telemetry(
@@ -454,7 +523,17 @@ def fetch_bytes(
                 return body, final_url, headers
         except SourceHTTPError as error:
             last_error = error
-            if error.code in {"VISIT_BUDGET_EXHAUSTED", "SOURCE_CIRCUIT_OPEN"}:
+            if error.code in {
+                "VISIT_BUDGET_EXHAUSTED",
+                "SOURCE_CIRCUIT_OPEN",
+                "SOURCE_BLOCKED_OR_RATE_LIMITED",
+                "SOURCE_HTTP_404",
+                "SOURCE_HTTP_410",
+                "SOURCE_REDIRECT_LOOP",
+                "SOURCE_TOO_MANY_REDIRECTS",
+            }:
+                if error.code not in {"VISIT_BUDGET_EXHAUSTED", "SOURCE_CIRCUIT_OPEN"}:
+                    _record_result(current_provider, False, force_circuit=_should_force_circuit(error))
                 raise
         except (http.client.IncompleteRead, urllib.error.URLError, TimeoutError, OSError, ssl.SSLError) as error:
             last_error = error

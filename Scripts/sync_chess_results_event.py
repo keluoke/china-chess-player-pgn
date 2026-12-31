@@ -1301,19 +1301,117 @@ def _merge_comparable(payload: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in payload.items() if k not in _MERGE_VOLATILE_KEYS}
 
 
-def merge_event_payload(existing: dict[str, Any] | None, fresh: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+def _is_decided_result(value: Any) -> bool:
+    text = re.sub(r"\s+", "", str(value or "").strip()).replace("½", "1/2")
+    if not text or text in {"*", "?", "-", "--"}:
+        return False
+    return bool(re.match(r"^(?:1-0|0-1|1/2-1/2|\+|--|\+\-|\-\+)", text, re.I))
+
+
+def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> list[dict[str, Any]]:
+    """Detect any silent shrinkage or downgrade against a complete published event.
+
+    R15: Protects rounds, pairings (including same-count replacement), decided
+    results, players/valid FIDE IDs, standings, fideEventID, and PGN flags.
+    """
+    if not isinstance(existing, dict) or existing.get("captureStatus", "complete") != "complete":
+        return []
+    regressions: list[dict[str, Any]] = []
+    # 1. Players / identity shrinkage
+    ex_players = {str(p.get("playerNo") or ""): p for p in (existing.get("players") or []) if p.get("playerNo")}
+    fr_players = {str(p.get("playerNo") or ""): p for p in (fresh.get("players") or []) if p.get("playerNo")}
+    if len(fr_players) < len(ex_players):
+        regressions.append({"kind": "player-count-shrink", "existing": len(ex_players), "fresh": len(fr_players)})
+    missing_players = sorted(set(ex_players) - set(fr_players))
+    if missing_players:
+        regressions.append({"kind": "player-missing", "count": len(missing_players), "sample": missing_players[:5]})
+    for pno, ep in ex_players.items():
+        fp = fr_players.get(pno)
+        if not fp:
+            continue
+        efid = re.sub(r"\D", "", str(ep.get("fideID") or ""))
+        ffid = re.sub(r"\D", "", str(fp.get("fideID") or ""))
+        if re.fullmatch(r"\d{5,10}", efid) and not ffid:
+            regressions.append({"kind": "fide-id-lost", "playerNo": pno, "existing": efid})
+            if len(regressions) >= 20:
+                return regressions
+    # 2. Standings shrinkage
+    ex_st = {str(s.get("playerNo") or "") for s in (existing.get("standings") or []) if s.get("playerNo")}
+    fr_st = {str(s.get("playerNo") or "") for s in (fresh.get("standings") or []) if s.get("playerNo")}
+    if len(fresh.get("standings") or []) < len(existing.get("standings") or []):
+        regressions.append({"kind": "standings-count-shrink", "existing": len(existing.get("standings") or []), "fresh": len(fresh.get("standings") or [])})
+    missing_st = sorted(ex_st - fr_st)
+    if missing_st:
+        regressions.append({"kind": "standing-player-missing", "count": len(missing_st), "sample": missing_st[:5]})
+    # 3. FIDE Event ID loss
+    ex_fev = clean(str(existing.get("fideEventID") or ""))
+    fr_fev = clean(str(fresh.get("fideEventID") or ""))
+    if ex_fev and not fr_fev:
+        regressions.append({"kind": "fide-event-id-lost", "existing": ex_fev})
+    # 4. Rounds / pairings / decided results / PGN loss
+    ex_rounds = {int(r["round"]): r for r in (existing.get("rounds") or []) if str(r.get("round", "")).isdigit()}
+    fr_rounds = {int(r["round"]): r for r in (fresh.get("rounds") or []) if str(r.get("round", "")).isdigit()}
+    missing_rounds = sorted(set(ex_rounds) - set(fr_rounds))
+    if missing_rounds:
+        regressions.append({"kind": "round-missing", "rounds": missing_rounds})
+    for rno, er in sorted(ex_rounds.items()):
+        fr = fr_rounds.get(rno)
+        if not fr:
+            continue
+        ep_list = er.get("pairings") or []
+        fp_list = fr.get("pairings") or []
+        if len(fp_list) < len(ep_list):
+            regressions.append({"kind": "pairing-count-shrink", "round": rno, "existing": len(ep_list), "fresh": len(fp_list)})
+        def _pkey(pair: dict[str, Any]) -> tuple[str, str]:
+            return (
+                str((pair.get("white") or {}).get("playerNo") or ""),
+                str((pair.get("black") or {}).get("playerNo") or ""),
+            )
+        ep_map = {_pkey(p): p for p in ep_list if all(_pkey(p))}
+        fp_map = {_pkey(p): p for p in fp_list if all(_pkey(p))}
+        missing_pairs = sorted(set(ep_map) - set(fp_map))
+        if missing_pairs:
+            regressions.append({"kind": "pairing-missing-or-replaced", "round": rno, "count": len(missing_pairs), "sample": missing_pairs[:5]})
+        for pk, epair in ep_map.items():
+            fpair = fp_map.get(pk)
+            if not fpair:
+                continue
+            if _is_decided_result(epair.get("result")) and not _is_decided_result(fpair.get("result")):
+                regressions.append({"kind": "result-downgrade", "round": rno, "pair": list(pk), "existing": epair.get("result"), "fresh": fpair.get("result")})
+            if (bool(epair.get("hasPGN")) and not bool(fpair.get("hasPGN"))) or (
+                clean(epair.get("pgnURL") or "") and not clean(fpair.get("pgnURL") or "")
+            ):
+                regressions.append({"kind": "pgn-link-lost", "round": rno, "pair": list(pk)})
+            if len(regressions) >= 20:
+                return regressions
+    return regressions
+
+
+def merge_event_payload(
+    existing: dict[str, Any] | None,
+    fresh: dict[str, Any],
+    *,
+    allow_reviewed_revision: bool = False,
+) -> tuple[dict[str, Any], bool]:
     """Merge a freshly cleaned capture with the already-published copy.
 
     The local worktree mirrors cloud main for machine paths (single-writer
     local-data branch, collector never pulls), so the existing file *is* the
-    cloud state.  Completeness rules: locally cleaned data wins on conflict;
-    non-empty collections already on the cloud are kept when the fresh capture
-    lacks them.  Returns ``(payload, changed)`` — ``changed`` is False when the
-    merged event content is identical to what is already published, so the
-    caller can skip the write and keep it out of the release manifest.
+    cloud state.  R15: Any shrinkage or downgrade against a complete published
+    event raises ``EventCaptureError("EVENT_DATA_REGRESSION")`` unless
+    ``allow_reviewed_revision=True`` is explicitly requested.
     """
     if not isinstance(existing, dict) or not existing:
         return fresh, True
+    if not allow_reviewed_revision:
+        regressions = check_event_regression(existing, fresh)
+        if regressions:
+            raise EventCaptureError(
+                "EVENT_DATA_REGRESSION",
+                f"拒绝覆盖更完整已发布赛事数据（{len(regressions)} 项退化，首项：{regressions[0]}）。",
+                failed_page="merge",
+                structural=True,
+            )
     merged = dict(existing)
     offline_evidence = "sourceSnapshots" in fresh and not fresh["sourceSnapshots"] and bool(existing.get("sourceSnapshots"))
     for key, value in fresh.items():
@@ -1556,6 +1654,11 @@ def main() -> int:
     parser.add_argument("--delay", type=float, default=1.0)
     parser.add_argument("--max-rounds", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--allow-reviewed-revision",
+        action="store_true",
+        help="显式允许经人工核验的赛事撤赛/更正覆盖更完整已发布副本（R15 门禁逃生口）",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-updates", action="store_true", help="检查源站最新页面，不复用旧页")
     modes.add_argument("--pgn-only", action="store_true", help="只补已有完整赛事的棋谱，不抓赛事详情")
@@ -1803,7 +1906,32 @@ def main() -> int:
                             existing = json.loads(public_output.read_text(encoding="utf-8"))
                         except (OSError, json.JSONDecodeError):
                             existing = None
-                        published_payload, changed = merge_event_payload(existing, payload)
+                        try:
+                            published_payload, changed = merge_event_payload(
+                                existing,
+                                payload,
+                                allow_reviewed_revision=args.allow_reviewed_revision,
+                            )
+                        except EventCaptureError as reg_err:
+                            diag_dir = private_root / "diagnostics"
+                            diag_dir.mkdir(parents=True, exist_ok=True)
+                            write_private_json(
+                                diag_dir / f"tnr{tid}-regression.json",
+                                {
+                                    "tournamentID": tid,
+                                    "errorCode": reg_err.code,
+                                    "message": str(reg_err),
+                                    "regressions": check_event_regression(existing, payload) if isinstance(existing, dict) else [],
+                                    "candidateSummary": {
+                                        "players": len(payload.get("players") or []),
+                                        "standings": len(payload.get("standings") or []),
+                                        "rounds": len(payload.get("rounds") or []),
+                                        "fideEventID": payload.get("fideEventID"),
+                                    },
+                                    "recordedAt": now_iso(),
+                                },
+                            )
+                            raise
                         if changed:
                             public_output.parent.mkdir(parents=True, exist_ok=True)
                             tmp = public_output.with_name(f".{public_output.name}.{os.getpid()}.tmp")

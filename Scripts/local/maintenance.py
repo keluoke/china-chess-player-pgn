@@ -31,6 +31,15 @@ def _load_parser_version():
         return DEFAULT_PARSER_VERSION
 
 
+def _has_stage(stage, run_id, target_id=""):
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from request_telemetry import has_stage_event
+        return has_stage_event(run_id=run_id, stage=stage, target_id=target_id)
+    except Exception:
+        return False
+
+
 def _record_stage(stage, status, **kwargs):
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -208,11 +217,17 @@ def select_event_queue(
         bypass_cooldown = (recheck_requested and (not started or started < recheck_req_ts)) or (
             parser_upgraded and result == "ok"
         )
+        # R14: respect cooldown after a round_gap check so verified planned-vs-actual
+        # differences never loop tightly.
         if not bypass_cooldown and started and now_ts - started < (hours or 24) * 3600:
             continue
         if is_master and age < 1 and not 8 <= now_dt.hour < 22:
             continue
-        if (quarantine_dir / tid).exists() or age < 0:
+        # R14: Ongoing events whose dateBegin has already passed (or already
+        # published events) must not be blocked by age < 0 simply because
+        # dateEnd is still in the future.
+        started_already = tid in published or (cap.get("dateBegin") and epoch(cap.get("dateBegin")) <= now_ts)
+        if (quarantine_dir / tid).exists() or (age < 0 and not started_already):
             continue
         if not is_master and (age > 365 or not item.get("date")):
             continue
@@ -258,14 +273,15 @@ def tick(collector):
                         "failed" if current.get("errorCode") == "FINAL_STATE_WRITE_FAILED" else "ok"
                     )
                     outbox_delivery = read(ROOT/"outbox"/run_id/"delivery.json", {})
-                    _record_stage(
-                        "capture",
-                        cap_status or ("ok" if rc == 0 else "failed"),
-                        run_id=run_id,
-                        target_id=target_id,
-                        error_code=target.get("errorCode") or "",
-                    )
-                    if outbox_delivery:
+                    if not _has_stage("capture", run_id, target_id):
+                        _record_stage(
+                            "capture",
+                            cap_status or ("ok" if rc == 0 else "failed"),
+                            run_id=run_id,
+                            target_id=target_id,
+                            error_code=target.get("errorCode") or "",
+                        )
+                    if outbox_delivery and not _has_stage("delivery", run_id):
                         _record_stage(
                             "delivery",
                             outbox_delivery.get("status") or "unknown",
@@ -273,13 +289,14 @@ def tick(collector):
                             target_id=target_id,
                             error_code=outbox_delivery.get("lastError") or "",
                         )
-                    _record_stage(
-                        "finalization",
-                        fin_status,
-                        run_id=run_id,
-                        target_id=target_id,
-                        error_code=current.get("errorCode") or "" if fin_status != "ok" else "",
-                    )
+                    if not _has_stage("finalization", run_id):
+                        _record_stage(
+                            "finalization",
+                            fin_status,
+                            run_id=run_id,
+                            target_id=target_id,
+                            error_code=current.get("errorCode") or "" if fin_status != "ok" else "",
+                        )
         except Exception as exc:
             result, detail = "failed", type(exc).__name__
         db.execute("UPDATE runs SET finished=?,result=?,run_id=?,detail=? WHERE rowid=?",
@@ -375,7 +392,7 @@ def tick(collector):
             perform("ordinary", lambda: None)
         event_cmd = ["event-queue", "--", tid]
         if tid in published:
-            event_cmd.append("--overwrite")
+            event_cmd.append("--check-updates")
         perform("event:"+tid, event_cmd)
     if (now.hour,now.minute) >= (1,30) and last("history")[0] < window(now,[1]):
         perform("history", lambda: None)

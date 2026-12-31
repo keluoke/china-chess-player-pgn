@@ -77,6 +77,41 @@ class CrosstableVerifyTests(unittest.TestCase):
         self.assertEqual(res["ambiguousRows"], 1)
         self.assertEqual(res["unmappedRows"], 0)
 
+    def test_r16_unknown_result_not_counted_as_result_match(self):
+        html = """
+        <html><body>
+        <table>
+          <tr><th>Rk.</th><th>Name</th><th>Rtg</th><th>FED</th><th>1.Rd</th><th>Pts.</th></tr>
+          <tr><td>1</td><td>Alpha, One</td><td>2000</td><td>CHN</td><td>2w1</td><td>1,0</td></tr>
+          <tr><td>2</td><td>Beta, Two</td><td>1900</td><td>CHN</td><td>1b0</td><td>0,0</td></tr>
+        </table>
+        </body></html>
+        """
+        m3 = {
+            "players": [
+                {"playerNo": "1", "name": "Alpha, One", "rating": "2000", "federation": "CHN"},
+                {"playerNo": "2", "name": "Beta, Two", "rating": "1900", "federation": "CHN"},
+            ],
+            "standings": [{}, {}],
+            "rounds": [{
+                "round": 1,
+                "pairings": [{
+                    "board": "1",
+                    "white": {"playerNo": "1", "name": "Alpha, One"},
+                    "black": {"playerNo": "2", "name": "Beta, Two"},
+                    "result": "*",
+                }],
+            }],
+        }
+        res = cv.verify_crosstable(html, "https://s3.chess-results.com/tnr3.aspx?art=4", m3_json=m3)
+        diff = res["m3Comparison"]
+        self.assertEqual(diff["pairingPresent"], 1)
+        self.assertEqual(diff["colorAgree"], 1)
+        self.assertEqual(diff["resultUnknown"], 1)
+        self.assertEqual(diff["resultAgree"], 0)
+        self.assertEqual(diff["matchedExactColor"], 0)
+        self.assertEqual(diff["resultConflict"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
