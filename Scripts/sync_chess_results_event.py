@@ -1403,15 +1403,6 @@ def merge_event_payload(
     """
     if not isinstance(existing, dict) or not existing:
         return fresh, True
-    if not allow_reviewed_revision:
-        regressions = check_event_regression(existing, fresh)
-        if regressions:
-            raise EventCaptureError(
-                "EVENT_DATA_REGRESSION",
-                f"拒绝覆盖更完整已发布赛事数据（{len(regressions)} 项退化，首项：{regressions[0]}）。",
-                failed_page="merge",
-                structural=True,
-            )
     merged = dict(existing)
     offline_evidence = "sourceSnapshots" in fresh and not fresh["sourceSnapshots"] and bool(existing.get("sourceSnapshots"))
     for key, value in fresh.items():
@@ -1420,6 +1411,15 @@ def merge_event_payload(
         if key in _MERGE_LIST_KEYS and not value and existing.get(key):
             continue  # keep the fuller published collection
         merged[key] = value
+    if not allow_reviewed_revision:
+        regressions = check_event_regression(existing, merged)
+        if regressions:
+            raise EventCaptureError(
+                "EVENT_DATA_REGRESSION",
+                f"拒绝覆盖更完整已发布赛事数据（{len(regressions)} 项退化，首项：{regressions[0]}）。",
+                failed_page="merge",
+                structural=True,
+            )
     changed = _merge_comparable(merged) != _merge_comparable(existing)
     return merged, changed
 
