@@ -1,46 +1,95 @@
 #!/usr/bin/env python3
-"""R23 read-only inventory of parser-upgrade targets and offline recoverability.
+"""R23/R30 shared required-pages contract and read-only evidence inventory.
 
-Zero network access, zero mutations. Classifies old-parser published complete
-targets across local ``runs/`` (both ``.html`` and ``.html.gz``) and
-``EvidenceStore`` into:
-- full-offline-replayable
-- partial-pages
-- no-local-evidence
-- version-or-hash-conflict
+Zero network access, zero mutations. Used identically by ``maintenance.py`` and
+``sync_chess_results_event.py`` so inventory classification and execution routing
+never diverge.
+
+Four canonical classifications:
+- ``complete-replayable``: every required page is readable, hash-verified (where
+  indexed), non-empty, and free of pinned conflicts.
+- ``partial-pages``: at least one valid page exists; explicit ``missingPages``
+  lists only the missing pages to fetch online.
+- ``no-local-evidence``: zero readable required pages exist locally (even if
+  ``capture-state.json`` still carries a stale ``runPrivateRoot`` string).
+- ``conflict-or-corrupt``: pinned conflict, corrupt gzip/HTML, or SHA/size
+  mismatch; must be held/quarantined rather than silently overwritten.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+import gzip
+import hashlib
 import json
 import pathlib
 import sqlite3
 from typing import Any
 
 
-def classify_recoverability(
-    *,
-    expected_pages: int,
-    run_pages: set[str],
-    evidence_pages: set[str],
-    has_conflict: bool = False,
-) -> str:
-    if has_conflict:
-        return "version-or-hash-conflict"
-    combined = run_pages | evidence_pages
-    if expected_pages > 0 and len(combined) >= expected_pages:
-        return "full-offline-replayable"
-    if combined:
-        return "partial-pages"
-    return "no-local-evidence"
+BASE_REQUIRED_PAGES: tuple[str, ...] = ("starting-rank", "standings", "tournament-details")
 
 
-def scan_runs_raw(runs_dir: pathlib.Path) -> dict[str, set[str]]:
+def required_page_kinds(entry: dict[str, Any] | None = None, *, rounds: int | None = None) -> list[str]:
+    """Return the canonical ordered list of required raw page kinds for an event."""
+    if rounds is None:
+        raw_r = (entry or {}).get("rounds") or (entry or {}).get("standingsThroughRound") or 0
+        try:
+            rounds = int(raw_r)
+        except (TypeError, ValueError):
+            rounds = 0
+    kinds = list(BASE_REQUIRED_PAGES)
+    if rounds and rounds > 0:
+        kinds.extend(f"round-{i}" for i in range(1, rounds + 1))
+    return kinds
+
+
+def _verify_raw_file(path: pathlib.Path) -> tuple[bool, str]:
+    """Verify a local ``.html`` or ``.html.gz`` file is readable and looks like HTML."""
+    try:
+        raw = path.read_bytes()
+        if path.name.endswith(".gz"):
+            raw = gzip.decompress(raw)
+        if len(raw) < 100:
+            return False, "too-small"
+        sample = raw[:20000].lower()
+        if b"<html" not in sample and b"<table" not in sample and b"<!doctype" not in sample:
+            return False, "not-html"
+        return True, ""
+    except (OSError, gzip.BadGzipFile, EOFError, ValueError) as exc:
+        return False, f"corrupt:{type(exc).__name__}"
+
+
+def _verify_evidence_blob(ev_root: pathlib.Path, sha256: str, expected_bytes: int | None) -> tuple[bool, str]:
+    """Verify an EvidenceStore blob exists, decompresses cleanly, and matches size+SHA."""
+    if not sha256 or len(sha256) != 64:
+        return False, "invalid-sha"
+    blob_gz = ev_root / "blobs" / sha256[:2] / f"{sha256}.gz"
+    blob_raw = ev_root / "blobs" / sha256[:2] / sha256
+    try:
+        if blob_gz.is_file():
+            data = gzip.decompress(blob_gz.read_bytes())
+        elif blob_raw.is_file():
+            data = blob_raw.read_bytes()
+        else:
+            return False, "blob-missing"
+    except (OSError, gzip.BadGzipFile, EOFError) as exc:
+        return False, f"blob-corrupt:{type(exc).__name__}"
+    if expected_bytes is not None and int(expected_bytes) > 0 and len(data) != int(expected_bytes):
+        return False, "size-mismatch"
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != sha256:
+        return False, "sha-mismatch"
+    return True, ""
+
+
+def scan_runs_raw(runs_dir: pathlib.Path) -> tuple[dict[str, set[str]], dict[str, list[str]]]:
+    """Scan local ``runs/`` validating actual file readability (never paths alone)."""
     found: dict[str, set[str]] = {}
+    corrupt: dict[str, list[str]] = {}
     if not runs_dir.is_dir():
-        return found
+        return found, corrupt
     for pattern in ("*/raw/chess-results/tnr*", "*/chess-results/tnr*"):
         for event_dir in runs_dir.glob(pattern):
             if not event_dir.is_dir():
@@ -48,36 +97,150 @@ def scan_runs_raw(runs_dir: pathlib.Path) -> dict[str, set[str]]:
             tid = event_dir.name.removeprefix("tnr")
             if not tid.isdigit():
                 continue
-            kinds = {
-                p.name.removesuffix(".gz").removesuffix(".html")
-                for p in event_dir.glob("*.html*")
-                if p.is_file()
-            }
-            if kinds:
-                found.setdefault(tid, set()).update(kinds)
-    return found
+            for p in sorted(event_dir.glob("*.html*")):
+                if not p.is_file():
+                    continue
+                kind = p.name.removesuffix(".gz").removesuffix(".html")
+                ok, reason = _verify_raw_file(p)
+                if ok:
+                    found.setdefault(tid, set()).add(kind)
+                else:
+                    corrupt.setdefault(tid, []).append(f"run:{p.name}:{reason}")
+    return found, corrupt
 
 
-def scan_evidence_store(ev_root: pathlib.Path) -> tuple[dict[str, set[str]], set[str]]:
+def scan_evidence_store(ev_root: pathlib.Path) -> tuple[dict[str, set[str]], set[str], dict[str, list[str]]]:
+    """Scan EvidenceStore index verifying pinned conflicts and blob integrity."""
     pages: dict[str, set[str]] = {}
     conflicts: set[str] = set()
+    corrupt: dict[str, list[str]] = {}
     idx = ev_root / "index.sqlite"
     if not idx.is_file():
-        return pages, conflicts
+        return pages, conflicts, corrupt
     conn = sqlite3.connect(str(idx))
     try:
-        for tid, page_kind, pinned in conn.execute(
-            "SELECT target_id, page_kind, pinned_conflict FROM records"
-        ).fetchall():
-            tid_s = str(tid or "")
-            if not tid_s.isdigit():
-                continue
-            pages.setdefault(tid_s, set()).add(str(page_kind or ""))
-            if pinned:
-                conflicts.add(tid_s)
+        rows = conn.execute(
+            "SELECT target_id, page_kind, sha256, raw_bytes, pinned_conflict FROM records"
+        ).fetchall()
     finally:
         conn.close()
-    return pages, conflicts
+    checked_blobs: dict[str, tuple[bool, str]] = {}
+    for tid, page_kind, sha256, raw_bytes, pinned in rows:
+        tid_s = str(tid or "")
+        if not tid_s.isdigit():
+            continue
+        if pinned:
+            conflicts.add(tid_s)
+        sha_s = str(sha256 or "")
+        if sha_s not in checked_blobs:
+            checked_blobs[sha_s] = _verify_evidence_blob(ev_root, sha_s, raw_bytes)
+        ok, reason = checked_blobs[sha_s]
+        if ok:
+            pages.setdefault(tid_s, set()).add(str(page_kind or ""))
+        else:
+            corrupt.setdefault(tid_s, []).append(f"ev:{page_kind}:{reason}")
+    return pages, conflicts, corrupt
+
+
+def classify_recoverability(
+    *,
+    required_pages: list[str] | None = None,
+    expected_pages: int = 0,
+    run_pages: set[str],
+    evidence_pages: set[str],
+    has_conflict: bool = False,
+    corrupt_reasons: list[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Classify one event strictly into the 4 R30 buckets and return missing pages."""
+    if has_conflict or corrupt_reasons:
+        return "conflict-or-corrupt", []
+    combined = run_pages | evidence_pages
+    if required_pages:
+        missing = [pk for pk in required_pages if pk not in combined]
+        if not missing:
+            return "complete-replayable", []
+        if len(missing) < len(required_pages):
+            return "partial-pages", missing
+        return "no-local-evidence", list(required_pages)
+    # Fallback when called with count only
+    if expected_pages > 0 and len(combined) >= expected_pages:
+        return "complete-replayable", []
+    if combined:
+        return "partial-pages", []
+    return "no-local-evidence", []
+
+
+def assess_target_evidence(
+    tid: str,
+    entry: dict[str, Any] | None,
+    runs_dir: pathlib.Path,
+    ev_root: pathlib.Path,
+) -> dict[str, Any]:
+    """Single-target canonical evidence check shared by scheduler and collector."""
+    req = required_page_kinds(entry)
+    r_pages: set[str] = set()
+    corrupt_reasons: list[str] = []
+    prev_root = (entry or {}).get("runPrivateRoot")
+    candidate_dirs: list[pathlib.Path] = []
+    if prev_root:
+        pr = pathlib.Path(str(prev_root)) / "raw" / "chess-results" / f"tnr{tid}"
+        if pr.is_dir():
+            candidate_dirs.append(pr)
+    if runs_dir.is_dir():
+        for pattern in (f"*/raw/chess-results/tnr{tid}", f"*/chess-results/tnr{tid}"):
+            for d in runs_dir.glob(pattern):
+                if d.is_dir() and d not in candidate_dirs:
+                    candidate_dirs.append(d)
+    for d in candidate_dirs:
+        for p in sorted(d.glob("*.html*")):
+            if not p.is_file():
+                continue
+            ok, reason = _verify_raw_file(p)
+            kind = p.name.removesuffix(".gz").removesuffix(".html")
+            if ok:
+                r_pages.add(kind)
+            else:
+                corrupt_reasons.append(f"run:{p.name}:{reason}")
+
+    e_pages: set[str] = set()
+    has_conflict = False
+    idx = ev_root / "index.sqlite"
+    if idx.is_file():
+        conn = sqlite3.connect(str(idx))
+        try:
+            rows = conn.execute(
+                "SELECT page_kind, sha256, raw_bytes, pinned_conflict FROM records WHERE target_id = ?",
+                (str(tid),),
+            ).fetchall()
+        finally:
+            conn.close()
+        for page_kind, sha256, raw_bytes, pinned in rows:
+            if pinned:
+                has_conflict = True
+            ok, reason = _verify_evidence_blob(ev_root, str(sha256 or ""), raw_bytes)
+            if ok:
+                e_pages.add(str(page_kind or ""))
+            else:
+                corrupt_reasons.append(f"ev:{page_kind}:{reason}")
+
+    cls, missing = classify_recoverability(
+        required_pages=req,
+        run_pages=r_pages,
+        evidence_pages=e_pages,
+        has_conflict=has_conflict,
+        corrupt_reasons=corrupt_reasons,
+    )
+    return {
+        "tournamentID": str(tid),
+        "requiredPages": req,
+        "runPages": sorted(r_pages),
+        "evidencePages": sorted(e_pages),
+        "missingPages": missing,
+        "hasConflict": has_conflict,
+        "corruptReasons": corrupt_reasons,
+        "staleRunPrivateRoot": bool(prev_root and not pathlib.Path(str(prev_root)).exists()),
+        "classification": cls,
+    }
 
 
 def inventory(
@@ -94,8 +257,8 @@ def inventory(
         for e in public_events
         if e.get("detailStatus") == "published" and e.get("tournamentID")
     }
-    run_pages = scan_runs_raw(runs_dir)
-    es_pages, es_conflicts = scan_evidence_store(ev_root)
+    run_pages, run_corrupt = scan_runs_raw(runs_dir)
+    es_pages, es_conflicts, es_corrupt = scan_evidence_store(ev_root)
 
     parser_counts: Counter[str] = Counter()
     class_counts: Counter[str] = Counter()
@@ -108,41 +271,50 @@ def inventory(
         ver = str(cap.get("parserVersion") or "")
         if cap.get("status") != "complete" or not ver or ver == current_parser_version:
             continue
-        exp = int(cap.get("pagesExpected") or (3 + int(cap.get("rounds") or 0)))
+        req = required_page_kinds(cap)
         r_set = run_pages.get(tid, set())
         e_set = es_pages.get(tid, set())
-        cls = classify_recoverability(
-            expected_pages=exp,
+        c_reasons = run_corrupt.get(tid, []) + es_corrupt.get(tid, [])
+        cls, missing = classify_recoverability(
+            required_pages=req,
             run_pages=r_set,
             evidence_pages=e_set,
             has_conflict=tid in es_conflicts,
+            corrupt_reasons=c_reasons,
         )
+        prev_root = str(cap.get("runPrivateRoot") or "")
+        stale_root = bool(prev_root and not pathlib.Path(prev_root).exists())
         parser_counts[ver] += 1
         class_counts[cls] += 1
         items.append({
             "tournamentID": tid,
             "parserVersion": ver,
             "rounds": cap.get("rounds"),
-            "pagesExpected": exp,
+            "requiredPages": req,
+            "pagesExpected": len(req),
             "runPages": len(r_set),
             "evidencePages": len(e_set),
-            "missingPagesEstimate": max(0, exp - len(r_set | e_set)),
+            "missingPages": missing,
+            "missingPagesEstimate": len(missing),
+            "staleRunPrivateRoot": stale_root,
+            "corruptReasons": c_reasons,
             "classification": cls,
             "recommendedAction": (
-                "offline-replay" if cls == "full-offline-replayable"
+                "offline-replay" if cls == "complete-replayable"
                 else "gap-fetch-only" if cls == "partial-pages"
-                else "hold-conflict" if cls == "version-or-hash-conflict"
+                else "hold-conflict" if cls == "conflict-or-corrupt"
                 else "quota-limited-backfill"
             ),
         })
 
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "networkRequests": 0,
         "currentParserVersion": current_parser_version,
         "totalPublishedCompleteOldParser": len(items),
         "byParserVersion": dict(sorted(parser_counts.items())),
         "byRecoverability": dict(sorted(class_counts.items())),
+        "staleRunPrivateRootCount": sum(1 for row in items if row["staleRunPrivateRoot"]),
         "items": items,
     }
 

@@ -1017,31 +1017,75 @@ def rounds_from_headings(parser: TableParser) -> int:
     return 0
 
 
+def extract_declared_rounds(*parsers: TableParser) -> int:
+    """Parse explicit 'Number of rounds' metadata rows from detail/expanded pages (R27)."""
+    for parser in parsers:
+        for table in parser.tables:
+            for row in table:
+                if len(row) < 2:
+                    continue
+                label = clean(row[0].text).lower()
+                if re.search(r"number\s+of\s+rounds|anzahl\s+runden|total\s+rounds|轮数", label):
+                    m = re.search(r"\b(\d{1,2})\b", clean(row[1].text))
+                    if m:
+                        val = int(m.group(1))
+                        if 1 <= val <= 30:
+                            return val
+    return 0
+
+
+def discovered_pairing_rounds(pages: list[TableParser]) -> list[int]:
+    """Return sorted unique round numbers linked via art=2/art=3 across all pages (R27)."""
+    found: set[int] = set()
+    for page in pages:
+        for link in page.links:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            if query.get("art", ["-"])[0] in {"2", "3"} and query.get("rd"):
+                try:
+                    val = int(query["rd"][0])
+                    if 1 <= val <= 30:
+                        found.add(val)
+                except ValueError:
+                    continue
+    return sorted(found)
+
+
+def _round_page_matches_request(parser: TableParser, tid: str, round_no: int, url: str) -> tuple[bool, str]:
+    """Validate that a fetched round page belongs to ``tid`` and matches ``round_no`` (R27)."""
+    url_l = (url or "").lower()
+    if tid and f"tnr{tid}" not in url_l and not any(f"tnr{tid}" in (lnk or "").lower() for lnk in parser.links):
+        return False, "wrong-tournament-or-home-redirect"
+    # If the page explicitly announces a round number in headings, enforce it.
+    explicit_rds: set[int] = set()
+    for h in parser.h2s:
+        for m in re.finditer(r"(?:pairings?(?:/results)?|results?|round|runde|rd\.?)\s*(?:for\s+)?(?:round\s*)?(\d{1,2})\b", h, re.I):
+            explicit_rds.add(int(m.group(1)))
+    if explicit_rds and round_no not in explicit_rds:
+        return False, f"round-mismatch:expected={round_no},seen={sorted(explicit_rds)}"
+    return True, ""
+
+
 def rounds_from_links(parser: TableParser) -> int:
-    best = 0
-    for link in parser.links:
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
-        if query.get("art", ["-"])[0] in {"2", "3"} and query.get("rd"):
-            try:
-                best = max(best, int(query["rd"][0]))
-            except ValueError:
-                continue
-    return best
+    rds = discovered_pairing_rounds([parser])
+    return rds[-1] if rds else 0
 
 
-def discover_rounds(pages: list[TableParser], queue_rounds: int, max_rounds: int) -> tuple[int, dict[str, int]]:
-    """Cross-validate round count from headings, page links and queue metadata."""
-    candidates = {
-        "heading": max((rounds_from_headings(page) for page in pages), default=0),
-        "links": max((rounds_from_links(page) for page in pages), default=0),
+def discover_rounds(pages: list[TableParser], queue_rounds: int, max_rounds: int) -> tuple[int, dict[str, Any]]:
+    """Cross-validate round count from headings, page links (incl. expanded), and queue metadata."""
+    heading_rd = max((rounds_from_headings(page) for page in pages), default=0)
+    link_rds = discovered_pairing_rounds(pages)
+    declared_rd = extract_declared_rounds(*pages)
+    candidates: dict[str, Any] = {
+        "heading": heading_rd,
+        "links": link_rds[-1] if link_rds else 0,
+        "discoveredPairingRounds": link_rds,
+        "sourceDeclaredRounds": declared_rd or None,
         "queue": max(0, int(queue_rounds or 0)),
     }
-    valid = [value for value in candidates.values() if 1 <= value <= 30]
+    valid = [value for value in (heading_rd, candidates["links"], candidates["queue"]) if 1 <= value <= 30]
     rounds = 0
     if valid:
-        # Prefer agreement; otherwise trust the largest directly observed value
-        # (heading/links) before human-entered queue metadata.
-        for value in (candidates["heading"], candidates["links"], candidates["queue"]):
+        for value in (heading_rd, candidates["links"], candidates["queue"]):
             if 1 <= value <= 30:
                 rounds = value
                 break
@@ -1233,6 +1277,7 @@ class EventCollector:
         fide_event_id = extract_fide_event_id(tournament_details_page)
         # P2B-0A: Historical (>5d) Chess-Results pages collapse metadata behind
         # cb_alleDetails. Expand cleanly when fideEventID or dateBegin is hidden.
+        exp_parser: TableParser | None = None
         details_expanded_cached = self.store.load(self.tid, "tournament-details-expanded", None)
         if details_expanded_cached is not None and (not fide_event_id or not date_begin):
             exp_body, exp_url = details_expanded_cached
@@ -1243,12 +1288,15 @@ class EventCollector:
                 fide_event_id = exp_fid
             if exp_db and not date_begin:
                 date_begin, date_end = exp_db, (exp_de or date_end)
+        elif details_expanded_cached is not None:
+            exp_body, exp_url = details_expanded_cached
+            exp_parser = parse_html(exp_body, exp_url)
         elif (
             not self.options.offline
             and (not fide_event_id or not date_begin)
             and re.search(r'name=["\']cb_alleDetails["\']', details_raw_html, re.I)
         ):
-            def _try_expand_details(raw_html: str, req_url: str) -> tuple[str, str, str, str, str] | None:
+            def _try_expand_details(raw_html: str, req_url: str) -> tuple[str, str, TableParser, str, str, str] | None:
                 if self.pages_fetched:
                     time.sleep(self.options.delay)
                 with telemetry_scope(purpose="event-detail:tournament-details-expand", target_id=self.tid):
@@ -1269,16 +1317,17 @@ class EventCollector:
                     "sha256": exp_entry["sha256"], "bytes": exp_entry["bytes"],
                     "localPrivatePath": f"raw/chess-results/tnr{self.tid}/tournament-details-expanded.html.gz",
                 })
-                exp_parser = parse_html(exp_body, exp_url)
-                exp_fid = extract_fide_event_id(exp_parser)
-                exp_db, exp_de = extract_event_dates(exp_parser)
-                return exp_body, exp_url, exp_fid, exp_db, exp_de
+                ep = parse_html(exp_body, exp_url)
+                exp_fid = extract_fide_event_id(ep)
+                exp_db, exp_de = extract_event_dates(ep)
+                return exp_body, exp_url, ep, exp_fid, exp_db, exp_de
 
             try:
                 exp_res = _try_expand_details(details_raw_html, tournament_details_url)
-                exp_fid = exp_res[2] if exp_res else ""
-                exp_db = exp_res[3] if exp_res else ""
-                exp_de = exp_res[4] if exp_res else ""
+                exp_parser = exp_res[2] if exp_res else None
+                exp_fid = exp_res[3] if exp_res else ""
+                exp_db = exp_res[4] if exp_res else ""
+                exp_de = exp_res[5] if exp_res else ""
                 # If the cached details page had a stale ASP.NET __VIEWSTATE,
                 # fetch one fresh tournament-details page and retry expand once.
                 if details_cached and (not exp_res or (not exp_fid and not exp_db)):
@@ -1302,11 +1351,13 @@ class EventCollector:
                     })
                     if re.search(r'name=["\']cb_alleDetails["\']', fresh_body, re.I):
                         exp_res = _try_expand_details(fresh_body, fresh_url)
-                        exp_fid = exp_res[2] if exp_res else ""
-                        exp_db = exp_res[3] if exp_res else ""
-                        exp_de = exp_res[4] if exp_res else ""
+                        exp_parser = exp_res[2] if exp_res else exp_parser
+                        exp_fid = exp_res[3] if exp_res else ""
+                        exp_db = exp_res[4] if exp_res else ""
+                        exp_de = exp_res[5] if exp_res else ""
                     else:
                         fp = parse_html(fresh_body, fresh_url)
+                        exp_parser = fp
                         exp_fid = extract_fide_event_id(fp)
                         exp_db, exp_de = extract_event_dates(fp)
                 if exp_fid:
@@ -1316,10 +1367,18 @@ class EventCollector:
             except SourceHTTPError as exp_exc:
                 print(f"WARNING: tnr{self.tid} cb_alleDetails 展开失败（保留未展开页）：{exp_exc}", file=sys.stderr)
 
-        # 4. rounds: heading + page links + queue metadata cross-validation.
+        # 4. rounds: separate evidence sources including expanded details (R27).
+        all_meta_pages = [standings_page, players_page, tournament_details_page]
+        if exp_parser is not None:
+            all_meta_pages.append(exp_parser)
         rounds, round_candidates = discover_rounds(
-            [standings_page, players_page], self.queue_rounds, self.options.max_rounds
+            all_meta_pages, self.queue_rounds, self.options.max_rounds
         )
+        source_declared_rounds = round_candidates.get("sourceDeclaredRounds")
+        discovered_rds = list(round_candidates.get("discoveredPairingRounds") or [])
+        standings_through = int(round_candidates.get("heading") or 0) or None
+        empty_or_unplayed_rounds: list[int] = []
+        round_conflicts: list[str] = []
         if event_format == "team" and not rounds:
             crosstable_rounds = team_crosstable_rounds(standings_page)
             round_candidates["teamCrosstable"] = crosstable_rounds
@@ -1340,11 +1399,6 @@ class EventCollector:
                 kind = f"round-{round_no}"
                 if all_rounds_page is None:
                     round_page, round_url, _ = self.page(kind, 2, round_no)
-                    # Some legacy pages render every round in the first result
-                    # table even when ``rd`` is supplied. Reuse that verified
-                    # local page for the remaining rounds instead of issuing
-                    # eight identical source requests (or failing offline
-                    # replay because round-2..N cache files do not exist).
                     embedded = embedded_round_tables(round_page)
                     if all(number in embedded for number in range(1, rounds + 1)):
                         all_rounds_page, all_rounds_url = round_page, round_url
@@ -1352,6 +1406,12 @@ class EventCollector:
                         self.report("rounds", rounds=rounds, legacyCombinedRounds=True)
                 else:
                     round_page, round_url = all_rounds_page, all_rounds_url
+                req_ok, req_reason = _round_page_matches_request(round_page, self.tid, round_no, round_url)
+                if not req_ok:
+                    round_conflicts.append(f"round-{round_no}:{req_reason}")
+                    failed_page = kind
+                    status, error_code = "partial", "ROUND_PAGE_MISMATCH"
+                    break
                 pairings = (
                     parse_team_pairings(round_page, team_numbers)
                     if event_format == "team"
@@ -1374,10 +1434,6 @@ class EventCollector:
                     if side.get("playerNo")
                 } - set(players))
                 if unknown_refs and event_format != "team":
-                    # Every pairing reference must exist in the starting list;
-                    # extra numbers mean the roster was truncated (pagination)
-                    # or the pages belong to different groups — either way the
-                    # capture cannot be trusted as a complete event.
                     raise EventCaptureError(
                         "PAIRING_REFS_OUTSIDE_ROSTER",
                         f"tnr{self.tid} 第 {round_no} 轮有 {len(unknown_refs)} 个名单外编号"
@@ -1404,10 +1460,94 @@ class EventCollector:
                 if not date_begin and not date_end and round_page not in dated_round_pages:
                     dated_round_pages.append(round_page)
                 round_rows.append({"round": round_no, "sourceURL": round_url, "pairings": pairings})
+
+            # R27: Probe extra linked/declared round(s) beyond standings heading
+            # without fabricating results or discarding verified R1..R_n.
+            extra_targets: list[int] = []
+            if status == "complete" and not self.options.max_rounds and event_format != "team":
+                max_cand = max(
+                    [r for r in discovered_rds if r > rounds]
+                    + ([source_declared_rounds] if source_declared_rounds and source_declared_rounds > rounds else []),
+                    default=rounds,
+                )
+                for extra_no in range(rounds + 1, min(max_cand, 30) + 1):
+                    if extra_no in discovered_rds or (source_declared_rounds and extra_no <= source_declared_rounds):
+                        extra_targets.append(extra_no)
+            for extra_no in extra_targets:
+                ekind = f"round-{extra_no}"
+                # Never hit network in offline mode for speculative extra rounds.
+                if self.options.offline and self.store.load(self.tid, ekind, None) is None:
+                    round_conflicts.append(f"round-{extra_no}:unprobed-offline")
+                    continue
+                try:
+                    ep, eurl, _ = self.page(ekind, 2, extra_no)
+                except SourceHTTPError as eexc:
+                    round_conflicts.append(f"round-{extra_no}:fetch-error:{eexc.code}")
+                    continue
+                req_ok, req_reason = _round_page_matches_request(ep, self.tid, extra_no, eurl)
+                if not req_ok:
+                    empty_or_unplayed_rounds.append(extra_no)
+                    round_conflicts.append(f"round-{extra_no}:{req_reason}")
+                    continue
+                ep_pairings = parse_pairings_for_round(ep, players, extra_no)
+                if not ep_pairings:
+                    empty_or_unplayed_rounds.append(extra_no)
+                    round_conflicts.append(f"round-{extra_no}:empty-or-unplayed")
+                    continue
+                # Distinguish real decided games from empty/pre-paired tables.
+                has_decided = any(_is_decided_result(p.get("result")) for p in ep_pairings)
+                if not has_decided:
+                    empty_or_unplayed_rounds.append(extra_no)
+                    round_conflicts.append(f"round-{extra_no}:paired-only-no-decided-results")
+                    continue
+                unk = sorted({
+                    side.get("playerNo")
+                    for pairing in ep_pairings
+                    for side in (pairing.get("white") or {}, pairing.get("black") or {})
+                    if side.get("playerNo")
+                } - set(players))
+                if unk:
+                    round_conflicts.append(f"round-{extra_no}:refs-outside-roster:{len(unk)}")
+                    continue
+                self.pages_parsed += 1
+                round_rows.append({"round": extra_no, "sourceURL": eurl, "pairings": ep_pairings})
+                rounds = extra_no
         if status == "complete" and not date_begin and not date_end:
             date_begin, date_end = round_date_range(rounds, dated_round_pages)
         if status == "partial" and not round_rows:
             event_format = event_format if event_format == "team" else "standings-only"
+
+        verified_result_rounds = sorted(
+            int(r["round"])
+            for r in round_rows
+            if any(_is_decided_result(p.get("result")) for p in (r.get("pairings") or []))
+        )
+        interior_missing = [
+            i for i in range(1, max(verified_result_rounds or [0]) + 1)
+            if i not in {int(r["round"]) for r in round_rows}
+        ]
+        if interior_missing:
+            round_conflicts.append(f"interior-missing:{interior_missing}")
+        ev_digest = hashlib.sha256(
+            json.dumps(
+                sorted((s.get("kind"), s.get("sha256")) for s in self.snapshots),
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest() if self.snapshots else None
+        round_evidence = {
+            "sourceDeclaredRounds": source_declared_rounds,
+            "poolPlannedRounds": self.queue_rounds or None,
+            "discoveredPairingRounds": discovered_rds,
+            "standingsThroughRound": standings_through,
+            "verifiedResultRounds": verified_result_rounds,
+            "emptyOrUnplayedRounds": sorted(set(empty_or_unplayed_rounds)),
+            "conflicts": round_conflicts,
+            "evidenceMeta": {
+                "pageKinds": sorted({str(s.get("kind") or "") for s in self.snapshots if s.get("kind")}),
+                "evidenceSha256": ev_digest,
+                "observedAt": fetched_at,
+            },
+        }
 
         payload = {
             "schemaVersion": 2,
@@ -1427,6 +1567,7 @@ class EventCollector:
             "failedPage": failed_page or None,
             "roundCount": rounds,
             "roundCandidates": round_candidates,
+            "roundEvidence": round_evidence,
             "players": list(players.values()),
             "standings": standings,
             "rounds": round_rows,
@@ -1509,51 +1650,101 @@ def _norm_decided_result(value: Any) -> str:
     return text
 
 
+def _norm_single_result(value: Any) -> str:
+    text = re.sub(r"\s+", "", str(value or "").strip()).replace("½", "1/2").lower()
+    if text in {"0.5", "1/2", "1/2-1/2", "½-½"}:
+        return "1/2"
+    if text in {"1", "1-0", "+"}:
+        return "1" if text != "+" else "+"
+    if text in {"0", "0-1", "-"}:
+        return "0" if text != "-" else "-"
+    return text
+
+
+def _single_label(pair: dict[str, Any]) -> str:
+    w = pair.get("white") or {}
+    b = pair.get("black") or {}
+    empty = b if str(w.get("playerNo") or "") else w
+    return clean(str(empty.get("name") or "")).lower()
+
+
 def _diff_identity_key(diff: dict[str, Any]) -> tuple[str, str]:
     kind = str(diff.get("kind") or "")
-    if "playerNo" in diff:
-        return (kind, f"p:{diff['playerNo']}")
     if "round" in diff and "pair" in diff:
         return (kind, f"r{diff['round']}:{','.join(map(str, diff['pair']))}")
+    if "round" in diff and "playerNo" in diff:
+        return (kind, f"r{diff['round']}:p:{diff['playerNo']}")
+    if "playerNo" in diff:
+        return (kind, f"p:{diff['playerNo']}")
     if "round" in diff:
         return (kind, f"r{diff['round']}")
     return (kind, "")
 
 
+def _diff_signature(diff: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Exact 1-to-1 signature binding kind, path/key, old value, and new value (R28)."""
+    kind, key = _diff_identity_key(diff)
+    old_val = json.dumps(diff.get("existing", diff.get("old")), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    new_val = json.dumps(diff.get("fresh", diff.get("new")), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return (kind, key, old_val, new_val)
+
+
 def _validate_reviewed_revision(
     existing: dict[str, Any],
+    fresh: dict[str, Any],
     regressions: list[dict[str, Any]],
     reviewed_revision: dict[str, Any],
 ) -> None:
-    """Validate scoped reviewed-revision proof against baseline and exact diffs (R20)."""
+    """Validate scoped reviewed-revision proof against baseline, target, and exact diffs (R28)."""
+    if not isinstance(reviewed_revision, dict):
+        raise EventCaptureError("REVIEWED_REVISION_PROOF_REQUIRED", "修订证明必须为非空 JSON 对象。", failed_page="merge", structural=True)
     req_tid = clean(str(reviewed_revision.get("tournamentID") or ""))
     ex_tid = clean(str(existing.get("tournamentID") or ""))
     if not req_tid or req_tid != ex_tid:
         raise EventCaptureError("REVIEWED_REVISION_INVALID", f"修订证明赛事 ID 不匹配：{req_tid!r} != {ex_tid!r}", failed_page="merge", structural=True)
     if not clean(str(reviewed_revision.get("reason") or "")) or not clean(str(reviewed_revision.get("reviewedBy") or "")):
         raise EventCaptureError("REVIEWED_REVISION_INVALID", "修订证明缺少 reason 或 reviewedBy。", failed_page="merge", structural=True)
-    expected_sha = clean(str(reviewed_revision.get("baselineSha256") or "")).lower()
-    actual_sha = _canonical_event_sha256(existing)
-    if not expected_sha or expected_sha != actual_sha:
+    source_ev = reviewed_revision.get("sourceEvidence")
+    if not source_ev or (isinstance(source_ev, str) and not clean(source_ev)):
+        raise EventCaptureError("REVIEWED_REVISION_INVALID", "修订证明缺少 sourceEvidence 来源证据引用/哈希。", failed_page="merge", structural=True)
+    expected_base = clean(str(reviewed_revision.get("baselineSha256") or "")).lower()
+    actual_base = _canonical_event_sha256(existing)
+    if not expected_base or expected_base != actual_base:
         raise EventCaptureError(
             "REVIEWED_REVISION_BASELINE_DRIFT",
-            f"修订证明基线 SHA 已漂移（expected={expected_sha[:12]}, actual={actual_sha[:12]}）。",
+            f"修订证明基线 SHA 已漂移（expected={expected_base[:12]}, actual={actual_base[:12]}）。",
+            failed_page="merge",
+            structural=True,
+        )
+    expected_target = clean(str(reviewed_revision.get("targetSha256") or "")).lower()
+    actual_target = _canonical_event_sha256(fresh)
+    if not expected_target or expected_target != actual_target:
+        raise EventCaptureError(
+            "REVIEWED_REVISION_TARGET_DRIFT",
+            f"修订证明目标 SHA 不匹配或已漂移（expected={expected_target[:12]}, actual={actual_target[:12]}）。",
             failed_page="merge",
             structural=True,
         )
     approved = reviewed_revision.get("approvedDiffs")
     if not isinstance(approved, list) or not approved:
         raise EventCaptureError("REVIEWED_REVISION_INVALID", "修订证明缺少 approvedDiffs 列表。", failed_page="merge", structural=True)
-    approved_keys = {
-        (str(item.get("kind") or ""), str(item.get("key") or ""))
-        for item in approved
-        if isinstance(item, dict)
-    }
-    unapproved = [d for d in regressions if _diff_identity_key(d) not in approved_keys]
-    if unapproved:
+
+    def _approved_sig(item: dict[str, Any]) -> tuple[str, str, str, str]:
+        kind = str(item.get("kind") or "")
+        key = str(item.get("key") or "")
+        old_val = json.dumps(item.get("existing", item.get("old")), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        new_val = json.dumps(item.get("fresh", item.get("new")), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return (kind, key, old_val, new_val)
+
+    approved_sigs = [_approved_sig(item) for item in approved if isinstance(item, dict)]
+    actual_sigs = [_diff_signature(d) for d in regressions]
+    if sorted(approved_sigs) != sorted(actual_sigs):
+        approved_set = set(approved_sigs)
+        unapproved = [d for d in regressions if _diff_signature(d) not in approved_set]
+        sample = unapproved[0] if unapproved else regressions[0]
         raise EventCaptureError(
             "REVIEWED_REVISION_EXTRA_DIFF",
-            f"存在未获批准的额外差异（{len(unapproved)} 项，首项：{unapproved[0]}）。",
+            f"修订差异与批准清单未精确 1:1 匹配（approved={len(approved_sigs)}, actual={len(actual_sigs)}, 首项差异：{sample}）。",
             failed_page="merge",
             structural=True,
         )
@@ -1567,11 +1758,7 @@ def _is_decided_result(value: Any) -> bool:
 
 
 def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> list[dict[str, Any]]:
-    """Detect any silent shrinkage or downgrade against a complete published event.
-
-    R15: Protects rounds, pairings (including same-count replacement), decided
-    results, players/valid FIDE IDs, standings, fideEventID, and PGN flags.
-    """
+    """Detect ALL silent shrinkages, replacements, or downgrades (R28: never truncate)."""
     if not isinstance(existing, dict) or existing.get("captureStatus", "complete") != "complete":
         return []
     regressions: list[dict[str, Any]] = []
@@ -1582,8 +1769,8 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
         regressions.append({"kind": "player-count-shrink", "existing": len(ex_players), "fresh": len(fr_players)})
     missing_players = sorted(set(ex_players) - set(fr_players))
     if missing_players:
-        regressions.append({"kind": "player-missing", "count": len(missing_players), "sample": missing_players[:5]})
-    for pno, ep in ex_players.items():
+        regressions.append({"kind": "player-missing", "count": len(missing_players), "existing": missing_players, "fresh": []})
+    for pno, ep in sorted(ex_players.items()):
         fp = fr_players.get(pno)
         if not fp:
             continue
@@ -1591,11 +1778,9 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
         ffid = re.sub(r"\D", "", str(fp.get("fideID") or ""))
         if re.fullmatch(r"\d{5,10}", efid):
             if not ffid:
-                regressions.append({"kind": "fide-id-lost", "playerNo": pno, "existing": efid})
+                regressions.append({"kind": "fide-id-lost", "playerNo": pno, "existing": efid, "fresh": ""})
             elif ffid != efid:
                 regressions.append({"kind": "fide-id-changed", "playerNo": pno, "existing": efid, "fresh": ffid})
-            if len(regressions) >= 20:
-                return regressions
     # 2. Standings shrinkage
     ex_st = {str(s.get("playerNo") or "") for s in (existing.get("standings") or []) if s.get("playerNo")}
     fr_st = {str(s.get("playerNo") or "") for s in (fresh.get("standings") or []) if s.get("playerNo")}
@@ -1603,21 +1788,21 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
         regressions.append({"kind": "standings-count-shrink", "existing": len(existing.get("standings") or []), "fresh": len(fresh.get("standings") or [])})
     missing_st = sorted(ex_st - fr_st)
     if missing_st:
-        regressions.append({"kind": "standing-player-missing", "count": len(missing_st), "sample": missing_st[:5]})
-    # 3. FIDE Event ID loss
+        regressions.append({"kind": "standing-player-missing", "count": len(missing_st), "existing": missing_st, "fresh": []})
+    # 3. FIDE Event ID loss or change
     ex_fev = clean(str(existing.get("fideEventID") or ""))
     fr_fev = clean(str(fresh.get("fideEventID") or ""))
     if ex_fev:
         if not fr_fev:
-            regressions.append({"kind": "fide-event-id-lost", "existing": ex_fev})
+            regressions.append({"kind": "fide-event-id-lost", "existing": ex_fev, "fresh": ""})
         elif fr_fev != ex_fev:
             regressions.append({"kind": "fide-event-id-changed", "existing": ex_fev, "fresh": fr_fev})
-    # 4. Rounds / pairings / decided results / PGN loss
+    # 4. Rounds / pairings / decided results / boards / single-player / PGN loss
     ex_rounds = {int(r["round"]): r for r in (existing.get("rounds") or []) if str(r.get("round", "")).isdigit()}
     fr_rounds = {int(r["round"]): r for r in (fresh.get("rounds") or []) if str(r.get("round", "")).isdigit()}
     missing_rounds = sorted(set(ex_rounds) - set(fr_rounds))
     if missing_rounds:
-        regressions.append({"kind": "round-missing", "rounds": missing_rounds})
+        regressions.append({"kind": "round-missing", "existing": missing_rounds, "fresh": []})
     for rno, er in sorted(ex_rounds.items()):
         fr = fr_rounds.get(rno)
         if not fr:
@@ -1626,17 +1811,19 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
         fp_list = fr.get("pairings") or []
         if len(fp_list) < len(ep_list):
             regressions.append({"kind": "pairing-count-shrink", "round": rno, "existing": len(ep_list), "fresh": len(fp_list)})
+
         def _pkey(pair: dict[str, Any]) -> tuple[str, str]:
             return (
                 str((pair.get("white") or {}).get("playerNo") or ""),
                 str((pair.get("black") or {}).get("playerNo") or ""),
             )
+
         ep_map = {_pkey(p): p for p in ep_list if all(_pkey(p))}
         fp_map = {_pkey(p): p for p in fp_list if all(_pkey(p))}
         missing_pairs = sorted(set(ep_map) - set(fp_map))
         if missing_pairs:
-            regressions.append({"kind": "pairing-missing-or-replaced", "round": rno, "count": len(missing_pairs), "sample": missing_pairs[:5]})
-        for pk, epair in ep_map.items():
+            regressions.append({"kind": "pairing-missing-or-replaced", "round": rno, "count": len(missing_pairs), "existing": [list(x) for x in missing_pairs], "fresh": []})
+        for pk, epair in sorted(ep_map.items()):
             fpair = fp_map.get(pk)
             if not fpair:
                 continue
@@ -1649,16 +1836,18 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
                     regressions.append({"kind": "result-reversed-or-changed", "round": rno, "pair": list(pk), "existing": eres, "fresh": fres})
             eb = clean(str(epair.get("board") or ""))
             fb = clean(str(fpair.get("board") or ""))
-            if eb and fb and eb != fb:
+            if eb and eb != fb:
                 regressions.append({"kind": "board-changed", "round": rno, "pair": list(pk), "existing": eb, "fresh": fb})
             if (bool(epair.get("hasPGN")) and not bool(fpair.get("hasPGN"))) or (
                 clean(epair.get("pgnURL") or "") and not clean(fpair.get("pgnURL") or "")
             ):
-                regressions.append({"kind": "pgn-link-lost", "round": rno, "pair": list(pk)})
-            if len(regressions) >= 20:
-                return regressions
-        # Single-player / bye records (allow valid single -> two-player fill in same round)
-        fresh_two_players = {pno for pk in fp_map for pno in pk}
+                regressions.append({"kind": "pgn-link-lost", "round": rno, "pair": list(pk), "existing": epair.get("pgnURL") or True, "fresh": fpair.get("pgnURL") or False})
+
+        # Single-player / bye / forfeit records with dedicated semantics (R28)
+        fresh_two_players: dict[str, tuple[str, str]] = {}
+        for pk in fp_map:
+            fresh_two_players[pk[0]] = pk
+            fresh_two_players[pk[1]] = pk
 
         def _single_key(pair: dict[str, Any]) -> str | None:
             w = str((pair.get("white") or {}).get("playerNo") or "")
@@ -1672,16 +1861,29 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
         for sk, epair in sorted(ex_singles.items()):
             fpair = fr_singles.get(sk)
             if fpair is None:
-                if sk in fresh_two_players:
-                    continue  # valid single -> two-player pairing transition
-                regressions.append({"kind": "single-player-record-missing-or-replaced", "round": rno, "playerNo": sk})
+                # Allow single -> two-player fill only when opponent is a valid rostered player.
+                pk_new = fresh_two_players.get(sk)
+                if pk_new and all(p in fr_players for p in pk_new):
+                    elbl = _single_label(epair)
+                    if elbl in {"bye", "not paired", "", "-"} and not _norm_single_result(epair.get("result")):
+                        continue
+                    # Even if bye had a provisional mark (e.g. ½ / not paired), allow only when real opponent exists
+                    if elbl in {"not paired", "bye"}:
+                        continue
+                regressions.append({"kind": "single-player-record-missing-or-replaced", "round": rno, "playerNo": sk, "existing": epair.get("result"), "fresh": None})
             else:
-                eres = epair.get("result")
-                fres = fpair.get("result")
-                if _is_decided_result(eres) and _norm_decided_result(eres) != _norm_decided_result(fres):
-                    regressions.append({"kind": "single-player-record-missing-or-replaced", "round": rno, "playerNo": sk, "existing": eres, "fresh": fres})
-            if len(regressions) >= 20:
-                return regressions
+                er_norm = _norm_single_result(epair.get("result"))
+                fr_norm = _norm_single_result(fpair.get("result"))
+                if er_norm and er_norm not in {"*", "?", ""} and er_norm != fr_norm:
+                    regressions.append({"kind": "single-player-result-changed", "round": rno, "playerNo": sk, "existing": epair.get("result"), "fresh": fpair.get("result")})
+                elbl = _single_label(epair)
+                flbl = _single_label(fpair)
+                if elbl and flbl and elbl != flbl:
+                    regressions.append({"kind": "single-player-label-changed", "round": rno, "playerNo": sk, "existing": elbl, "fresh": flbl})
+                eb = clean(str(epair.get("board") or ""))
+                fb = clean(str(fpair.get("board") or ""))
+                if eb and eb != fb:
+                    regressions.append({"kind": "board-changed", "round": rno, "playerNo": sk, "existing": eb, "fresh": fb})
     return regressions
 
 
@@ -1694,11 +1896,8 @@ def merge_event_payload(
 ) -> tuple[dict[str, Any], bool]:
     """Merge a freshly cleaned capture with the already-published copy.
 
-    The local worktree mirrors cloud main for machine paths (single-writer
-    local-data branch, collector never pulls), so the existing file *is* the
-    cloud state.  R15: Any shrinkage or downgrade against a complete published
-    event raises ``EventCaptureError("EVENT_DATA_REGRESSION")`` unless
-    ``allow_reviewed_revision=True`` is explicitly requested.
+    R28: Bare ``allow_reviewed_revision=True`` without a verified
+    ``reviewed_revision`` proof dict is always rejected.
     """
     if not isinstance(existing, dict) or not existing:
         return fresh, True
@@ -1706,15 +1905,22 @@ def merge_event_payload(
     offline_evidence = "sourceSnapshots" in fresh and not fresh["sourceSnapshots"] and bool(existing.get("sourceSnapshots"))
     for key, value in fresh.items():
         if offline_evidence and key in {"fetchedAt", "sourceSnapshots"}:
-            continue  # replay parsed cached pages, not a new capture of the source
+            continue
         if key in _MERGE_LIST_KEYS and not value and existing.get(key):
-            continue  # keep the fuller published collection
+            continue
         merged[key] = value
     regressions = check_event_regression(existing, merged)
     if regressions:
         if reviewed_revision is not None:
-            _validate_reviewed_revision(existing, regressions, reviewed_revision)
-        elif not allow_reviewed_revision:
+            _validate_reviewed_revision(existing, merged, regressions, reviewed_revision)
+        elif allow_reviewed_revision:
+            raise EventCaptureError(
+                "REVIEWED_REVISION_PROOF_REQUIRED",
+                "禁止使用裸 allow_reviewed_revision=True；必须提供完整的 reviewed_revision 证明。",
+                failed_page="merge",
+                structural=True,
+            )
+        else:
             raise EventCaptureError(
                 "EVENT_DATA_REGRESSION",
                 f"拒绝覆盖更完整已发布赛事数据（{len(regressions)} 项退化，首项：{regressions[0]}）。",
@@ -1912,17 +2118,26 @@ def record_target_result(
         entry["pagesFetched"] = collector.pages_fetched + collector.pages_cached
         entry["pagesParsed"] = collector.pages_parsed
     if payload is not None:
+        re_ev = payload.get("roundEvidence") if isinstance(payload.get("roundEvidence"), dict) else {}
         entry.update({
             "capturedAt": payload.get("fetchedAt") or now_iso(),
             "players": len(payload.get("players", [])),
             "rounds": len(payload.get("rounds", [])),
-            "plannedRounds": int(payload.get("roundCount") or 0) or None,
+            "sourceDeclaredRounds": re_ev.get("sourceDeclaredRounds"),
+            "poolPlannedRounds": re_ev.get("poolPlannedRounds"),
+            "standingsThroughRound": re_ev.get("standingsThroughRound"),
+            "verifiedResultRounds": re_ev.get("verifiedResultRounds"),
+            "emptyOrUnplayedRounds": re_ev.get("emptyOrUnplayedRounds"),
+            "roundEvidence": re_ev or None,
             "standings": len(payload.get("standings", [])),
             "dateBegin": payload.get("dateBegin"),
             "dateEnd": payload.get("dateEnd"),
             "format": payload.get("format"),
             "releasePolicy": payload.get("releasePolicy") or chess_results_release_policy(),
         })
+        # R27: Do NOT write roundCount back as plannedRounds; keep poolPlannedRounds separate.
+        if re_ev.get("poolPlannedRounds") is not None:
+            entry["plannedRounds"] = int(re_ev["poolPlannedRounds"])
     if collector is not None and collector.pages_fetched:
         entry["lastSourceCheckAt"] = now_iso()
     if status == "complete":
@@ -2007,6 +2222,11 @@ def main() -> int:
         "--replay",
         action="store_true",
         help="offline re-parse from private raw pages only; zero source access",
+    )
+    parser.add_argument(
+        "--parser-backfill",
+        action="store_true",
+        help="R30 parser-upgrade backfill: reuse valid cached pages, fetch only missing pages online",
     )
     parser.add_argument(
         "--private-root",
@@ -2176,9 +2396,10 @@ def main() -> int:
         previous_root = entry.get("runPrivateRoot") if entry else None
         if previous_root and not args.force_source:
             extra_roots.append(pathlib.Path(previous_root) / "raw" / "chess-results")
-        parser_replay = bool(entry.get("parserVersion") and entry["parserVersion"] != PARSER_VERSION
-                             and previous_root and not args.force_source and not args.pgn_only)
-        offline = args.replay or parser_replay
+        parser_backfill = bool(getattr(args, "parser_backfill", False))
+        # R30: NEVER auto-switch to offline mode just because capture-state has
+        # a stale runPrivateRoot string! Only explicit --replay runs offline.
+        offline = bool(args.replay)
         default_state = (local_state_root() / "chess-results" / "capture-state.json").resolve()
         ev_root = (
             local_state_root() / "evidence-store"
@@ -2219,7 +2440,7 @@ def main() -> int:
             if (
                 reusable_output.exists()
                 and not args.overwrite
-                and not parser_replay
+                and not parser_backfill
                 and (not entry or entry.get("status") == "complete" or args.pgn_only or pgn_retry)
                 and not args.force_source
                 and tid not in queued_ids

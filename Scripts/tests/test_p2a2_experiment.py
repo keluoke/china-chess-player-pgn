@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Unit tests for P2A-2 offline-only experiment harness."""
+"""Unit tests for R33/R34 P2A-2 persistent order-independent experiment harness."""
 
 from __future__ import annotations
 
-import json
 import pathlib
+import random
 import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.request
-from unittest import mock
 
 LOCAL_DIR = pathlib.Path(__file__).resolve().parents[1] / "local"
 if str(LOCAL_DIR) not in sys.path:
@@ -20,54 +19,77 @@ import p2a2_experiment as exp  # noqa: E402
 
 
 class P2A2ExperimentTests(unittest.TestCase):
-    def test_live_mode_fails_closed(self) -> None:
+    def test_live_mode_fails_closed_exit_2(self) -> None:
         script = LOCAL_DIR / "p2a2_experiment.py"
         proc = subprocess.run([sys.executable, str(script), "--mode", "live"], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("EXPERIMENT_NOT_AUTHORIZED", proc.stderr)
 
-    def test_shared_page_single_charge_dedup_late_receipt_and_budget_stop(self) -> None:
-        ledger = exp.ExperimentLedger(max_wire_per_arm=2, known_tids={"100"}, in_flight_tids={"101"})
-        self.assertTrue(ledger.charge_page("control", "fed-chn", is_discovery=True))
-        # Shared reuse by treatment MUST cost 0 wire!
-        self.assertTrue(ledger.charge_page("treatment", "fed-chn", is_discovery=True))
-        self.assertTrue(ledger.charge_page("treatment", "chn-30d-fixed", is_discovery=True))
-        self.assertTrue(ledger.charge_page("treatment", "chn-overseas-30d", is_discovery=True))
-        # Treatment now at 2/2 -> next unique page MUST be blocked!
-        self.assertFalse(ledger.charge_page("treatment", "r2-keyword", is_discovery=True))
+    def test_isolated_verify_passes_all_r34_assertions(self) -> None:
+        rep = exp.run_isolated_verify()
+        self.assertFalse(rep["liveAuthorized"])
+        self.assertEqual(rep["networkRequests"], 0)
+        self.assertEqual(rep["productionWrites"], 0)
+        self.assertTrue(rep["orderIndependenceVerified"])
+        self.assertTrue(rep["stopAlertVerified"])
+        self.assertTrue(rep["missingMonitoringUnknownVerified"])
+        self.assertGreaterEqual(rep["networkGuardBlockedProbes"], 1)
+        self.assertEqual(rep["report"]["control"]["newValidGroups"], 1)
+        self.assertEqual(rep["report"]["treatment"]["newValidGroups"], 1)  # 900002+900003 deduped to grp-t1!
+        self.assertEqual(rep["report"]["treatment"]["newValidTNRs"], 2)
+        self.assertEqual(rep["report"]["treatment"]["verifiedParticipations"], 1)
 
-        self.assertEqual(ledger.record_candidate("control", "100"), "known")
-        self.assertEqual(ledger.record_candidate("control", "101"), "in-flight")
-        self.assertEqual(ledger.record_candidate("control", "200"), "first-discovery")
-        self.assertEqual(ledger.record_candidate("treatment", "200"), "repeat")
-        self.assertEqual(ledger.record_candidate("treatment", "300"), "first-discovery")
-        self.assertEqual(ledger.record_late_receipt("300", "snap-1", verified_participations=5), "treatment")
-
-        ev = ledger.evaluate_gates()
-        self.assertEqual(ev["control"]["wireRequests"], 1)
-        self.assertEqual(ev["treatment"]["wireRequests"], 2)
-        self.assertEqual(ev["treatment"]["sharedPageReuses"], 1)
-        self.assertEqual(ev["treatment"]["budgetBlocked"], 1)
-        self.assertEqual(ev["treatment"]["repeatHits"], 1)
-        self.assertEqual(ev["treatment"]["newVerifiedParticipations"], 5)
-        self.assertTrue(ev["gates"]["zeroBudgetExceeded"])
-
-    def test_offline_replay_blocks_network_and_is_deterministic(self) -> None:
+    def test_shared_page_single_charge_refetch_circuit_budget_and_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            sr = pathlib.Path(tmp) / "shadow-report.json"
-            sr.write_text(json.dumps({
-                "candidates": [
-                    {"tnr": "10", "sources": ["fed-chn"], "excludedReason": ""},
-                    {"tnr": "11", "sources": ["chn-30d-fixed"], "excludedReason": ""},
-                    {"tnr": "12", "sources": ["chn-overseas-30d"], "excludedReason": ""},
-                ]
-            }), encoding="utf-8")
-            with mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("NETWORK BLOCKED")):
-                r1 = exp.run_offline_replay(sr, max_wire_per_arm=10)
-                r2 = exp.run_offline_replay(sr, max_wire_per_arm=10)
-            self.assertEqual(r1, r2)
-            self.assertEqual(r1["networkRequests"], 0)
-            self.assertEqual(r1["productionWrites"], 0)
+            db = pathlib.Path(tmp) / "exp.sqlite"
+            led = exp.PersistentExperimentLedger(
+                db, max_wire_per_arm=2, max_wire_global=3, start_snapshot_id="snap0"
+            )
+            r1 = led.record_request(batch_id="b1", arm="control", window_id="w1", page_key="fed-chn", validity_bucket="d00", event_ts="2026-12-31T07:00:00+00:00")
+            self.assertEqual(r1["wireCost"], 1)
+            # Same validity bucket -> treatment reuses for 0 wire!
+            r2 = led.record_request(batch_id="b1", arm="treatment", window_id="w2", page_key="fed-chn", validity_bucket="d00", event_ts="2026-12-31T08:00:00+00:00")
+            self.assertEqual(r2["wireCost"], 0)
+            self.assertTrue(r2["sharedReuse"])
+            # Next day validity bucket -> real re-fetch charged!
+            r3 = led.record_request(batch_id="b2", arm="treatment", window_id="w3", page_key="fed-chn", validity_bucket="d01", event_ts="2027-01-01T08:00:00+00:00")
+            self.assertEqual(r3["wireCost"], 1)
+            # Circuit open -> blocked before charge (0 wire)
+            rc = led.record_request(batch_id="b2", arm="treatment", window_id="w3", page_key="p9", validity_bucket="d01", event_ts="2027-01-01T08:01:00+00:00", circuit_open=True)
+            self.assertTrue(rc["blocked"])
+            self.assertEqual(rc["wireCost"], 0)
+
+            # Simulate crash/restart: reload same SQLite ledger; budget MUST persist!
+            led2 = exp.PersistentExperimentLedger(
+                db, max_wire_per_arm=2, max_wire_global=3, start_snapshot_id="snap0"
+            )
+            r4 = led2.record_request(batch_id="b3", arm="treatment", window_id="w4", page_key="p2", validity_bucket="d01", event_ts="2027-01-01T09:00:00+00:00")
+            self.assertEqual(r4["wireCost"], 1)
+            # Now treatment at 2/2 -> blocked!
+            r5 = led2.record_request(batch_id="b3", arm="treatment", window_id="w4", page_key="p3", validity_bucket="d01", event_ts="2027-01-01T09:01:00+00:00")
+            self.assertTrue(r5["blocked"])
+            self.assertEqual(r5["reason"], "VISIT_BUDGET_EXHAUSTED")
+            # Duplicate receipt does NOT double-count
+            led2.record_observation(tid="500", arm="treatment", window_id="w4", event_ts="2027-01-01T09:00:00+00:00", category="other", source_name="turnier")
+            self.assertTrue(led2.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="run1", snapshot_id="snap1", received_ts="2027-01-01T10:00:00+00:00"))
+            self.assertFalse(led2.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="run1", snapshot_id="snap1", received_ts="2027-01-01T10:05:00+00:00"))
+            rep = led2.compute_report()
+            self.assertEqual(rep["treatment"]["verifiedParticipations"], 1)
+            self.assertEqual(rep["globalWireRequests"], 3)
+            self.assertTrue(rep["gates"]["zeroBudgetExceeded"])
+
+    def test_order_independence_rotating_schedule_and_network_guard(self) -> None:
+        sched_a = exp.build_rotating_schedule(days=4, plan="A")
+        sched_b = exp.build_rotating_schedule(days=4, plan="B")
+        self.assertNotEqual([s["arm"] for s in sched_a], [s["arm"] for s in sched_b])
+        # Verify 07:00 slot alternates across days!
+        h07_arms = {s["arm"] for s in sched_a if s["hour"] == "07:00"}
+        self.assertEqual(h07_arms, {"control", "treatment"})
+
+        with exp.network_block_guard() as stats:
+            with self.assertRaises(exp.NetworkBlockedError):
+                urllib.request.urlopen("https://example.com/")
+        self.assertEqual(stats["blockedConnections"], 1)
 
 
 if __name__ == "__main__":

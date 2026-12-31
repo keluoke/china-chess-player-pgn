@@ -74,8 +74,9 @@ class P2A1ShadowDiscoveryTests(unittest.TestCase):
             ev = evidence_store.EvidenceStore(root / "ev")
             html_ov = """
             <html><body><table>
-              <tr><td><a href="tnr900010.aspx?lan=1">Overseas Open 2026</a></td><td>8600001</td><td>CHN</td><td>2026-12-20</td></tr>
-              <tr><td><a href="tnr900011.aspx?lan=1">Local Rapid 2026</a></td><td></td><td>CHN</td><td>2026-12-21</td></tr>
+              <tr><th>Name</th><th>ID</th><th>FideID</th><th>Club</th><th>FED</th><th>Tournament</th><th>End-Date</th><th>Rk.</th><th>Rd.</th><th>n</th></tr>
+              <tr><td>P1</td><td>12345</td><td>8600001</td><td>C</td><td>CHN</td><td><a href="tnr900010.aspx?lan=1">Overseas Open 2026</a></td><td>2026-12-20</td><td>1</td><td>7</td><td>20</td></tr>
+              <tr><td>P2</td><td>54321</td><td>0</td><td>C</td><td>CHN</td><td><a href="tnr900011.aspx?lan=1">Local Rapid 2026</a></td><td>2026-12-21</td><td>2</td><td>7</td><td>20</td></tr>
             </table></body></html>
             """
             sha_ov = hashlib.sha256(html_ov.encode("utf-8")).hexdigest()

@@ -209,10 +209,12 @@ class MaintenanceTest(unittest.TestCase):
         events = {}
         entry = record_target_result(
             events, "1475608", status="complete",
-            payload={"fetchedAt": "2026-12-31T02:00:00+00:00", "players": [1], "rounds": [1, 2], "roundCount": 9, "standings": [1], "dateBegin": "2026-12-27", "dateEnd": "2027-01-05", "format": "individual-swiss"},
+            payload={"fetchedAt": "2026-12-31T02:00:00+00:00", "players": [1], "rounds": [1, 2], "roundCount": 2, "roundEvidence": {"poolPlannedRounds": 9, "sourceDeclaredRounds": 9}, "standings": [1], "dateBegin": "2026-12-27", "dateEnd": "2027-01-05", "format": "individual-swiss"},
         )
         self.assertEqual(entry["dateBegin"], "2026-12-27")
         self.assertEqual(entry["plannedRounds"], 9)
+        self.assertEqual(entry["poolPlannedRounds"], 9)
+        self.assertEqual(entry["sourceDeclaredRounds"], 9)
 
     def test_r23_and_r24_replay_quota_next_retry_unsupported_and_manual_clear(self):
         now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=ZONE)

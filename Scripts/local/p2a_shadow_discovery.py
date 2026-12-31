@@ -85,32 +85,35 @@ def _extract_gender(text: str) -> str:
 
 
 def extract_participation_stats(html_text: str, source_name: str) -> dict[str, Any]:
-    """Count anonymized participation rows & FIDE-ID coverage from SpielerSuche HTML."""
-    total_rows = 0
-    rows_with_fide = 0
-    tnrs: set[str] = set()
+    """Count anonymized participation rows & header-verified FideID coverage (R29)."""
+    from crawl_player_events import parse_spieler_suche_table
+    rows = parse_spieler_suche_table(html_text, "https://chess-results.com/SpielerSuche.aspx")
+    total_rows = len(rows)
+    tnrs = {r["tnrid"] for r in rows if r.get("tnrid")}
+    rows_with_fide = sum(1 for r in rows if r.get("fide_id_status") == "parsed" and r.get("fide_id_seen"))
+    rows_zero_or_empty = sum(1 for r in rows if r.get("fide_id_status") == "zero-or-empty")
+    rows_col_missing = sum(1 for r in rows if r.get("fide_id_status") == "column-missing")
+    rows_col_conflict = sum(1 for r in rows if r.get("fide_id_status") == "column-conflict")
+    # Also compute legacy cell-scan count purely for transparent delta audit vs R29
+    legacy_with_fide = 0
     for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html_text, re.I | re.S):
         m = re.search(r'<a\b[^>]*href=["\'][^"\']*?tnr(\d+)\.aspx[^"\']*["\'][^>]*>', tr, re.I | re.S)
         if not m:
             continue
         tid = m.group(1)
         cells = [_clean_text(c) for c in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", tr, re.I | re.S)]
-        total_rows += 1
-        tnrs.add(tid)
-        # SpielerSuche rows include player FIDE ID as a standalone 5-10 digit cell
-        # distinct from tournament ID and rating (usually 1000-2999).
-        has_fide = any(
-            FIDE_IN_CELL_RE.fullmatch(c) and c != tid
-            for c in cells
-        )
-        if has_fide:
-            rows_with_fide += 1
+        if any(FIDE_IN_CELL_RE.fullmatch(c) and c != tid for c in cells):
+            legacy_with_fide += 1
     return {
         "source": source_name,
         "participationRows": total_rows,
         "uniqueTnr": len(tnrs),
         "rowsWithFideId": rows_with_fide,
         "rowsWithoutFideId": max(0, total_rows - rows_with_fide),
+        "rowsZeroOrEmpty": rows_zero_or_empty,
+        "rowsColumnMissing": rows_col_missing,
+        "rowsColumnConflict": rows_col_conflict,
+        "legacyScanOvercount": max(0, legacy_with_fide - rows_with_fide),
     }
 
 
@@ -304,44 +307,90 @@ def score_candidate(cand: dict[str, Any], *, calibrated_cost: float = 26.6) -> t
     return round(score, 2), reasons
 
 
-def calibrate_empirical_cost(telemetry_db: pathlib.Path | None = None) -> dict[str, Any]:
-    """Compute real wire-request & error distributions from telemetry.sqlite (R26)."""
-    five_repaired = {
-        "1571719": 27, "1470614": 27, "1550360": 27, "1571725": 27, "1518827": 25,
-    }
-    three_unresolved = {"1554627": 20, "1501582": 10, "1517391": 8}
+def calibrate_empirical_cost(
+    telemetry_db: pathlib.Path | None = None,
+    *,
+    min_id: int = 196,
+    max_id: int | None = None,
+) -> dict[str, Any]:
+    """Compute real wire-request & error distributions from telemetry.sqlite (R32).
+
+    Fixes the SQL OR precedence bug that previously let early PGN rows bypass
+    ``id >= min_id``, and reports all-source wire costs separately with zero
+    silent omissions. Historical 5/8-event benchmark numbers are kept only under
+    ``historicalReference``.
+    """
     result: dict[str, Any] = {
-        "priorFixedEstimate5Events": 58,
-        "actual5RepairedEvents": sum(five_repaired.values()),
-        "ratio5Events": round(sum(five_repaired.values()) / 58.0, 2),
-        "actual3UnresolvedEvents": sum(three_unresolved.values()),
-        "actual8EventsTotal": sum(five_repaired.values()) + sum(three_unresolved.values()),
-        "warning": "Multi-round sample skewed; do NOT mechanically extrapolate 2.29x to all events.",
+        "minHttpId": min_id,
+        "maxHttpId": max_id,
+        "historicalReference": {
+            "priorFixedEstimate5Events": 58,
+            "actual5RepairedEvents": 133,
+            "ratio5Events": round(133 / 58.0, 2),
+            "actual3UnresolvedEvents": 38,
+            "actual8EventsTotal": 171,
+            "warning": "Historical multi-round reference only; do NOT mechanically extrapolate 2.29x.",
+        },
         "telemetryEventRuns": [],
+        "telemetryEventRunsCount": 0,
+        "medianWirePerEvent": None,
+        "p95WirePerEvent": None,
+        "allSourceBreakdown": {},
     }
     if telemetry_db and telemetry_db.is_file():
         conn = sqlite3.connect(str(telemetry_db))
         try:
+            params: list[Any] = [int(min_id)]
+            id_clause = "id >= ?"
+            if max_id is not None:
+                id_clause += " AND id <= ?"
+                params.append(int(max_id))
             rows = conn.execute(
-                """
+                f"""
                 SELECT run_id, target_id, COUNT(*) as wire_rows,
                        SUM(CASE WHEN status_code=302 THEN 1 ELSE 0 END) as hops_302,
                        SUM(CASE WHEN status_code=200 THEN 1 ELSE 0 END) as ok_200,
                        SUM(CASE WHEN outcome='error' THEN 1 ELSE 0 END) as errors
                 FROM http_requests
-                WHERE id >= 196 AND target_id IS NOT NULL AND purpose LIKE 'event-detail:%' OR purpose LIKE 'pgn-%'
+                WHERE {id_clause}
+                  AND cache_hit = 0
+                  AND target_id IS NOT NULL
+                  AND (purpose LIKE 'event-detail:%' OR purpose LIKE 'pgn-%' OR purpose LIKE 'pgn:%')
                 GROUP BY run_id, target_id
                 ORDER BY wire_rows DESC
-                """
+                """,
+                params,
             ).fetchall()
             counts = [r[2] for r in rows if r[2] > 0]
             result["telemetryEventRunsCount"] = len(counts)
+            result["telemetryEventRuns"] = [
+                {"runId": r[0], "targetId": r[1], "wireRows": r[2], "hops302": r[3], "ok200": r[4], "errors": r[5]}
+                for r in rows
+            ]
             if counts:
                 s = sorted(counts)
-                mid = s[len(s) // 2]
-                p95_idx = min(len(s) - 1, int(len(s) * 0.95))
-                result["medianWirePerEvent"] = mid
-                result["p95WirePerEvent"] = s[p95_idx]
+                result["medianWirePerEvent"] = s[len(s) // 2]
+                result["p95WirePerEvent"] = s[min(len(s) - 1, int(len(s) * 0.95))]
+            bd = conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) as cache_hits,
+                    SUM(CASE WHEN cache_hit = 0 THEN 1 ELSE 0 END) as wire_total,
+                    SUM(CASE WHEN cache_hit = 0 AND outcome = 'error' THEN 1 ELSE 0 END) as wire_errors,
+                    SUM(CASE WHEN cache_hit = 0 AND target_id IS NULL THEN 1 ELSE 0 END) as wire_no_target,
+                    SUM(CASE WHEN cache_hit = 0 AND (run_id IS NULL OR run_id = '') THEN 1 ELSE 0 END) as wire_unattributed
+                FROM http_requests
+                WHERE {id_clause}
+                """,
+                params,
+            ).fetchone()
+            result["allSourceBreakdown"] = {
+                "cacheHits": int(bd[0] or 0),
+                "wireTotal": int(bd[1] or 0),
+                "wireErrors": int(bd[2] or 0),
+                "wireWithoutTargetId": int(bd[3] or 0),
+                "wireUnattributedRunId": int(bd[4] or 0),
+            }
         finally:
             conn.close()
     return result

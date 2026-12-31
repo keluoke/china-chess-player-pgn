@@ -485,8 +485,24 @@ class TelemetryTests(unittest.TestCase):
         _, changed_same = sce.merge_event_payload(base_event, copy.deepcopy(base_event))
         self.assertFalse(changed_same)
 
-        # 8. Reviewed revision escape hatch allows explicit correction
-        _, changed_rev = sce.merge_event_payload(base_event, f_round, allow_reviewed_revision=True)
+        # 8. R28: bare allow_reviewed_revision=True is rejected; exact proof passes
+        with self.assertRaises(sce.EventCaptureError) as ctx_bare:
+            sce.merge_event_payload(base_event, f_round, allow_reviewed_revision=True)
+        self.assertEqual(ctx_bare.exception.code, "REVIEWED_REVISION_PROOF_REQUIRED")
+        regs_round = sce.check_event_regression(base_event, f_round)
+        proof = {
+            "tournamentID": base_event["tournamentID"],
+            "baselineSha256": sce._canonical_event_sha256(base_event),
+            "targetSha256": sce._canonical_event_sha256(f_round),
+            "approvedDiffs": [
+                {"kind": sce._diff_identity_key(d)[0], "key": sce._diff_identity_key(d)[1], "existing": d.get("existing"), "fresh": d.get("fresh")}
+                for d in regs_round
+            ],
+            "reason": "verified correction",
+            "reviewedBy": "maintainer",
+            "sourceEvidence": "sha256:test",
+        }
+        _, changed_rev = sce.merge_event_payload(base_event, f_round, reviewed_revision=proof)
         self.assertTrue(changed_rev)
 
     def test_r17_stage_event_dedup_preserves_transitions(self):

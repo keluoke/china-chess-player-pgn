@@ -103,8 +103,53 @@ def reset_blocked_before_send_count() -> None:
     _BLOCKED_BEFORE_SEND = 0
 
 
-def _reserve_shared_budget(provider: str, url: str, method: str) -> None:
-    """Cross-entrypoint locked budget guard (fail-closed for validation/experiment runs)."""
+def _check_circuit_open(provider: str) -> None:
+    """Fail-fast if circuit breaker is open BEFORE consuming shared budget (R31)."""
+    now = time.time()
+    with _locked_ledger() as (_path, ledger):
+        state = ledger.get("providers", {}).get(provider, {})
+        open_until = float(state.get("circuitOpenUntil") or 0)
+        if open_until > now:
+            remaining = int(open_until - now)
+            raise SourceHTTPError(
+                "SOURCE_CIRCUIT_OPEN",
+                f"{provider} 连续失败后已熔断，请在约 {remaining} 秒后重试。",
+            )
+
+
+def _finalize_shared_budget_outcome(sent: bool) -> None:
+    """Transition a reserved shared-budget slot to ``sent`` or leave frozen (R31)."""
+    budget_file = os.environ.get("CHINA_CHESS_BUDGET_FILE", "").strip()
+    if not budget_file:
+        return
+    path = pathlib.Path(budget_file)
+    if not path.exists():
+        return
+    lock_path = path.parent / f".{path.name}.lock"
+    with lock_path.open("a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            reserved = int(data.get("reserved") or 0)
+            if sent:
+                data["sent"] = int(data.get("sent") or 0) + 1
+                if reserved > 0:
+                    data["reserved"] = reserved - 1
+            data["updatedAt"] = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+            _atomic_json(path, data)
+        except Exception:
+            pass
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _reserve_shared_budget(provider: str, url: str, method: str) -> bool:
+    """Cross-entrypoint locked budget guard (fail-closed for validation/experiment runs, R31).
+
+    Returns ``True`` when a shared budget slot was reserved. Tracks ``used``,
+    ``reserved`` (frozen if crashed before send), ``sent``, and
+    ``blockedBeforeSend``.
+    """
     global _BLOCKED_BEFORE_SEND
     run_class = os.environ.get("CHINA_CHESS_RUN_CLASS", "").strip().lower()
     require_budget = (
@@ -120,7 +165,7 @@ def _reserve_shared_budget(provider: str, url: str, method: str) -> None:
                 "BUDGET_CONFIG_REQUIRED",
                 f"{run_class or 'bounded'} 运行缺少 CHINA_CHESS_BUDGET_FILE，已阻止发送：{provider} {method}",
             )
-        return
+        return False
     if require_budget and (not max_raw or not max_raw.isdigit() or int(max_raw) <= 0):
         _BLOCKED_BEFORE_SEND += 1
         raise SourceHTTPError(
@@ -137,12 +182,15 @@ def _reserve_shared_budget(provider: str, url: str, method: str) -> None:
                 data = json.loads(path.read_text(encoding="utf-8"))
             else:
                 if not max_raw:
-                    return
+                    return False
                 data = {
                     "schemaVersion": 1,
                     "campaign": run_class or "shared-budget",
                     "maxRequests": int(max_raw),
                     "used": 0,
+                    "reserved": 0,
+                    "sent": 0,
+                    "blockedBeforeSend": 0,
                     "createdAt": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
                 }
             cap = int(data.get("maxRequests") or max_raw or 0)
@@ -151,13 +199,18 @@ def _reserve_shared_budget(provider: str, url: str, method: str) -> None:
                 cap = int(max_raw)
             if cap > 0 and used >= cap:
                 _BLOCKED_BEFORE_SEND += 1
+                data["blockedBeforeSend"] = int(data.get("blockedBeforeSend") or 0) + 1
+                data["updatedAt"] = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+                _atomic_json(path, data)
                 raise SourceHTTPError(
                     "VISIT_BUDGET_EXHAUSTED",
                     f"共享验证预算已耗尽 ({used}/{cap})：{provider} {method}",
                 )
             data["used"] = used + 1
+            data["reserved"] = int(data.get("reserved") or 0) + 1
             data["updatedAt"] = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
             _atomic_json(path, data)
+            return True
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
@@ -410,14 +463,21 @@ def fetch_bytes(
                 status_code: int | None = None
                 byte_count = 0
                 try:
-                    _reserve_shared_budget(current_provider, current_req.full_url, current_req.get_method())
+                    # R31: Check circuit breaker BEFORE reserving shared budget so
+                    # an open breaker never burns validation/experiment quota.
+                    _check_circuit_open(current_provider)
+                    reserved_shared = _reserve_shared_budget(current_provider, current_req.full_url, current_req.get_method())
                     _reserve_request(current_provider)
-                    with _open_url_single_hop(current_req, timeout=timeout, context=tls_context()) as response:
-                        status_code = getattr(response, "status", None) or getattr(response, "code", None)
-                        body = response.read()
-                        byte_count = len(body)
-                        final_url = response.geturl()
-                        headers = response.headers
+                    try:
+                        with _open_url_single_hop(current_req, timeout=timeout, context=tls_context()) as response:
+                            status_code = getattr(response, "status", None) or getattr(response, "code", None)
+                            body = response.read()
+                            byte_count = len(body)
+                            final_url = response.geturl()
+                            headers = response.headers
+                    finally:
+                        if reserved_shared:
+                            _finalize_shared_budget_outcome(sent=True)
                 except urllib.error.HTTPError as error:
                     status_code = error.code
                     location = error.headers.get("Location", "") if error.headers else ""

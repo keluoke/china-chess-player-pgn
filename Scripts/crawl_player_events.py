@@ -146,97 +146,181 @@ def registry_chinese_names() -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# HTML result-table parsing
+# HTML result-table parsing (R29 header-driven column resolution)
 # ---------------------------------------------------------------------------
 
-def _extract_rows(html_text: str, base_url: str) -> list[dict[str, Any]]:
-    """Turn a SpielerSuche result page into structured participation rows.
+_FIDE_HEADER_TOKENS = frozenset({
+    "fideid", "fide-id", "fidenr", "fide-nr", "fideno", "fide-no", "fidenumber", "fide-number",
+})
+_LOCAL_ID_HEADER_TOKENS = frozenset({"id", "natid", "nat-id", "localid", "playerid", "nr", "no"})
+_FIDE_VALUE_RE = re.compile(r"^\d{5,10}$")
 
-    The parser is layout-tolerant: it locates the *tournament* cell by the
-    ``tnr<id>`` link that has no ``snr`` query parameter, then reads the
-    player's placement columns by offset from it (matching the column order the
-    site has served for years: name | . | fide | club | fed | tournament |
-    enddate | rank | rounds | field-size).
+
+def _norm_header_token(text: str) -> str:
+    return re.sub(r"[\s_\.]+", "", (text or "").strip().lower())
+
+
+def parse_spieler_suche_table(html_text: str, base_url: str) -> list[dict[str, Any]]:
+    """Header-driven SpielerSuche row parser (R29).
+
+    Resolves ``FideID`` strictly from header columns, NEVER confusing local
+    ``ID`` or scanning arbitrary cells for digits. Reports explicit
+    ``fide_id_status``: ``parsed``, ``zero-or-empty``, ``column-missing``, or
+    ``column-conflict``.
     """
-    # We need hrefs, which the streaming parser above dropped for simplicity;
-    # re-parse links per cell with a light regex over each row's raw HTML.
     rows_out: list[dict[str, Any]] = []
-    # Split into <tr> chunks to keep link<->cell association simple.
-    for tr in re.findall(r"<tr\b.*?</tr>", html_text, flags=re.IGNORECASE | re.DOTALL):
-        cells = re.findall(r"<t[dh]\b.*?</t[dh]>", tr, flags=re.IGNORECASE | re.DOTALL)
-        if len(cells) < 8:
+    # Parse table by table so each table's header governs only its own rows.
+    tables = re.findall(r"<table\b.*?</table>", html_text, flags=re.IGNORECASE | re.DOTALL)
+    if not tables:
+        tables = [html_text]
+    for tbl_html in tables:
+        trs = re.findall(r"<tr\b.*?</tr>", tbl_html, flags=re.IGNORECASE | re.DOTALL)
+        if not trs:
             continue
-        parsed = []
-        for cell in cells:
-            text = re.sub(r"<[^>]+>", " ", cell)
-            text = re.sub(r"\s+", " ", html.unescape(text)).strip()
-            hrefs = [
-                urllib.parse.urljoin(base_url, html.unescape(m))
-                for m in re.findall(r'href="([^"]+)"', cell, flags=re.IGNORECASE)
-            ]
-            parsed.append({"text": text, "hrefs": hrefs})
+        fide_cols: list[int] | None = None
+        local_id_cols: list[int] = []
+        header_seen = False
+        for tr in trs:
+            cells = re.findall(r"<t[dh]\b.*?</t[dh]>", tr, flags=re.IGNORECASE | re.DOTALL)
+            if not cells:
+                continue
+            parsed = []
+            for cell in cells:
+                text = re.sub(r"<[^>]+>", " ", cell)
+                text = re.sub(r"\s+", " ", html.unescape(text)).strip()
+                hrefs = [
+                    urllib.parse.urljoin(base_url, html.unescape(m))
+                    for m in re.findall(r'href=["\']([^"\']+)["\']', cell, flags=re.IGNORECASE)
+                ]
+                parsed.append({"text": text, "hrefs": hrefs})
 
-        # Locate tournament cell: a tnr link WITHOUT snr= (player links carry snr=).
-        t_idx = None
-        for i, c in enumerate(parsed):
-            for href in c["hrefs"]:
-                if re.search(r"tnr\d+", href) and "snr=" not in href.lower():
-                    t_idx = i
+            # Detect header row (has <th> or known column header tokens, and no tnr link)
+            has_tnr_link = any(re.search(r"tnr\d+", h) for c in parsed for h in c["hrefs"])
+            norm_texts = [_norm_header_token(c["text"]) for c in parsed]
+            if not has_tnr_link and (
+                ("<th" in tr.lower())
+                or ({"tournament", "name"}.issubset(set(norm_texts)))
+                or ("fideid" in norm_texts)
+                or ("turnier" in norm_texts)
+            ):
+                if len(parsed) >= 6:
+                    fide_cols = [i for i, tok in enumerate(norm_texts) if tok in _FIDE_HEADER_TOKENS]
+                    local_id_cols = [i for i, tok in enumerate(norm_texts) if tok in _LOCAL_ID_HEADER_TOKENS]
+                    header_seen = True
+                continue
+
+            if len(cells) < 8:
+                continue
+
+            # Locate tournament cell: a tnr link WITHOUT snr= (player links carry snr=).
+            t_idx = None
+            for i, c in enumerate(parsed):
+                for href in c["hrefs"]:
+                    if re.search(r"tnr\d+", href) and "snr=" not in href.lower():
+                        t_idx = i
+                        break
+                if t_idx is not None:
                     break
-            if t_idx is not None:
-                break
-        if t_idx is None:
-            continue
+            if t_idx is None:
+                continue
 
-        tnr_href = next(
-            h for h in parsed[t_idx]["hrefs"] if re.search(r"tnr\d+", h)
-        )
-        m = re.search(r"tnr(\d+)", tnr_href)
-        if not m:
-            continue
-        tnrid = m.group(1)
+            tnr_href = next(
+                h for h in parsed[t_idx]["hrefs"] if re.search(r"tnr\d+", h)
+            )
+            m = re.search(r"tnr(\d+)", tnr_href)
+            if not m:
+                continue
+            tnrid = m.group(1)
 
-        def cell_text(idx: int) -> str:
-            return parsed[idx]["text"] if 0 <= idx < len(parsed) else ""
+            def cell_text(idx: int) -> str:
+                return parsed[idx]["text"] if 0 <= idx < len(parsed) else ""
 
-        # Player cell + serial number: the tnr link carrying snr=.
-        player_name = cell_text(0)
-        snr = ""
-        player_url = ""
-        for c in parsed:
-            for href in c["hrefs"]:
-                if "snr=" in href.lower() and re.search(r"tnr\d+", href):
-                    q = urllib.parse.urlparse(href).query
-                    snr = urllib.parse.parse_qs(q).get("snr", [""])[0]
-                    player_url = href
-                    if not player_name:
-                        player_name = c["text"]
+            # Strict header-based FideID resolution (NEVER guess digits!)
+            local_id = ""
+            if local_id_cols and local_id_cols[0] < len(parsed):
+                local_id = cell_text(local_id_cols[0]).replace(" ", "")
+
+            if not header_seen or fide_cols is None or len(fide_cols) == 0:
+                fide_id_seen = ""
+                fide_id_status = "column-missing"
+            elif len(fide_cols) > 1:
+                vals = {
+                    cell_text(ci).replace(" ", "")
+                    for ci in fide_cols
+                    if ci < len(parsed) and cell_text(ci).replace(" ", "") not in {"", "0"}
+                }
+                if len(vals) > 1:
+                    fide_id_seen = ""
+                    fide_id_status = "column-conflict"
+                elif len(vals) == 1:
+                    only = next(iter(vals))
+                    if _FIDE_VALUE_RE.fullmatch(only):
+                        fide_id_seen = only
+                        fide_id_status = "parsed"
+                    else:
+                        fide_id_seen = ""
+                        fide_id_status = "zero-or-empty"
+                else:
+                    fide_id_seen = ""
+                    fide_id_status = "zero-or-empty"
+            else:
+                raw_fid = cell_text(fide_cols[0]).replace(" ", "")
+                if not raw_fid or raw_fid == "0" or raw_fid == "-":
+                    fide_id_seen = ""
+                    fide_id_status = "zero-or-empty"
+                elif _FIDE_VALUE_RE.fullmatch(raw_fid):
+                    fide_id_seen = raw_fid
+                    fide_id_status = "parsed"
+                else:
+                    fide_id_seen = ""
+                    fide_id_status = "zero-or-empty"
+
+            # Player cell + serial number: the tnr link carrying snr=.
+            player_name = cell_text(0)
+            snr = ""
+            player_url = ""
+            for c in parsed:
+                for href in c["hrefs"]:
+                    if "snr=" in href.lower() and re.search(r"tnr\d+", href):
+                        q = urllib.parse.urlparse(href).query
+                        snr = urllib.parse.parse_qs(q).get("snr", [""])[0]
+                        player_url = href
+                        if not player_name:
+                            player_name = c["text"]
+                        break
+                if snr:
                     break
-            if snr:
-                break
 
-        rows_out.append(
-            {
-                "tnrid": tnrid,
-                "tournament": cell_text(t_idx),
-                "end_date": _norm_date(cell_text(t_idx + 1)),
-                "rank": cell_text(t_idx + 2),
-                "rounds": cell_text(t_idx + 3),
-                "participants": cell_text(t_idx + 4),
-                "player_name": player_name,
-                "club": cell_text(t_idx - 2),
-                "federation": cell_text(t_idx - 1),
-                "fide_id_seen": _first_fide(parsed),
-                "player_snr": snr,
-                "tournament_url": tnr_href,
-                "player_url": player_url,
-                "cjk_names": _row_cjk_names(parsed),
-            }
-        )
+            rows_out.append(
+                {
+                    "tnrid": tnrid,
+                    "tournament": cell_text(t_idx),
+                    "end_date": _norm_date(cell_text(t_idx + 1)),
+                    "rank": cell_text(t_idx + 2),
+                    "rounds": cell_text(t_idx + 3),
+                    "participants": cell_text(t_idx + 4),
+                    "player_name": player_name,
+                    "club": cell_text(t_idx - 2),
+                    "federation": cell_text(t_idx - 1),
+                    "local_id": local_id,
+                    "fide_id_seen": fide_id_seen,
+                    "fide_id_status": fide_id_status,
+                    "player_snr": snr,
+                    "tournament_url": tnr_href,
+                    "player_url": player_url,
+                    "cjk_names": _row_cjk_names(parsed),
+                }
+            )
     return rows_out
 
 
+def _extract_rows(html_text: str, base_url: str) -> list[dict[str, Any]]:
+    """Turn a SpielerSuche result page into structured participation rows (R29)."""
+    return parse_spieler_suche_table(html_text, base_url)
+
+
 def _first_fide(parsed: list[dict[str, Any]]) -> str:
+    """Legacy helper retained only for diagnostic comparison against R29."""
     for c in parsed:
         t = c["text"].replace(" ", "")
         if re.fullmatch(r"\d{6,9}", t):
@@ -319,15 +403,23 @@ def search_player(fide_id: str, html_sink: list[str] | None = None) -> list[dict
         html_sink.append(html_text)
 
     rows = _extract_rows(html_text, form["base_url"])
-    # Keep only rows that actually belong to the searched player when the page
-    # exposes a FIDE column; otherwise trust the FIDE-ID query filter.
-    filtered = [
-        r
-        for r in rows
-        if not r["fide_id_seen"] or r["fide_id_seen"] == fide_id
-    ]
-    for r in filtered:
-        r["fide_id"] = fide_id
+    # R29: Only trust fide_id_seen when resolved from an unambiguous FideID header.
+    # Missing/conflicting columns remain unresolved rather than blindly confirming identity.
+    filtered = []
+    for r in rows:
+        st = r.get("fide_id_status")
+        if st == "parsed":
+            if r["fide_id_seen"] == fide_id:
+                r["fide_id"] = fide_id
+                filtered.append(r)
+        elif st == "zero-or-empty":
+            r["fide_id"] = fide_id
+            filtered.append(r)
+        else:
+            # column-missing / column-conflict -> keep evidence unresolved
+            r["fide_id"] = ""
+            r["identity_unresolved"] = True
+            filtered.append(r)
     return filtered
 
 

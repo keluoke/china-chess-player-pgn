@@ -1,17 +1,64 @@
 #!/usr/bin/env python3
 """Read-only quality audit comparing published event rounds against discovery pool.
 
-Never mutates public data, discovery pool, or schedules. Flags potential round
-gaps for human/collector verification (planned-vs-actual vs true missing round)
-and surfaces snapshot staleness and in-flight outbox deliveries (R24).
+Never mutates public data, discovery pool, or schedules. Separates round
+evidence (R27): source-declared rounds, pool-planned rounds, discovered pairing
+links, standings-through round, verified result rounds, and empty/unplayed
+rounds bound to evidence SHA-256. Also surfaces snapshot staleness and
+in-flight outbox deliveries (R24).
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import pathlib
 from typing import Any
+
+
+def _classify_gap(cap: dict[str, Any], pool_item: dict[str, Any], pr: int, dr: int) -> tuple[str, dict[str, Any]]:
+    re_ev = cap.get("roundEvidence") if isinstance(cap.get("roundEvidence"), dict) else {}
+    verified = re_ev.get("verifiedResultRounds")
+    empty_or_unplayed = re_ev.get("emptyOrUnplayedRounds") or []
+    declared = re_ev.get("sourceDeclaredRounds")
+    discovered = re_ev.get("discoveredPairingRounds") or []
+    standings_through = re_ev.get("standingsThroughRound")
+    conflicts = re_ev.get("conflicts") or []
+    evidence_meta = re_ev.get("evidenceMeta") or {}
+
+    date_end_raw = str(cap.get("dateEnd") or pool_item.get("date") or "")[:10]
+    is_ongoing = False
+    try:
+        if date_end_raw:
+            is_ongoing = dt.date.fromisoformat(date_end_raw) >= dt.date.today()
+    except ValueError:
+        is_ongoing = False
+
+    # Backward compat: never treat legacy plannedRounds == rounds write-back as proof.
+    summary = {
+        "sourceDeclaredRounds": declared,
+        "poolPlannedRounds": dr,
+        "discoveredPairingRounds": discovered,
+        "standingsThroughRound": standings_through,
+        "verifiedResultRounds": verified,
+        "emptyOrUnplayedRounds": empty_or_unplayed,
+        "publishedRounds": pr,
+        "conflicts": conflicts,
+        "evidenceSha256": evidence_meta.get("evidenceSha256"),
+        "observedAt": evidence_meta.get("observedAt") or cap.get("lastSourceCheckAt"),
+    }
+
+    if is_ongoing and not conflicts:
+        return "ongoing-in-progress", summary
+    if (
+        empty_or_unplayed
+        and evidence_meta.get("evidenceSha256")
+        and all(r in empty_or_unplayed for r in range(pr + 1, dr + 1))
+    ):
+        # Bound to evidence SHA-256: any new source signal invalidates/reopens this!
+        return "verified-unplayed-or-shortened", summary
+    return "needs-source-verification", summary
 
 
 def audit_round_gaps(
@@ -43,6 +90,7 @@ def audit_round_gaps(
             continue
         if pr > 0 and dr > pr:
             cap = (capture_state or {}).get(str(tid), {})
+            cls, round_ev = _classify_gap(cap, pool_item, pr, dr)
             gaps.append({
                 "tournamentID": str(tid),
                 "displayName": pub.get("displayName") or pool_item.get("eventName") or "",
@@ -54,11 +102,12 @@ def audit_round_gaps(
                 "captureErrorCode": cap.get("errorCode"),
                 "captureDateEnd": cap.get("dateEnd"),
                 "captureUpdatedAt": cap.get("updatedAt"),
-                "classification": "needs-source-verification",
+                "classification": cls,
+                "roundEvidence": round_ev,
             })
     inputs_stale = bool(live_snapshot_id and input_snapshot_id and live_snapshot_id != input_snapshot_id)
     return {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "inputSnapshotId": input_snapshot_id,
         "liveSnapshotId": live_snapshot_id,
         "inputsStale": inputs_stale,
@@ -72,7 +121,7 @@ def audit_round_gaps(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    base = pathlib.Path.home() / "Library" / "Application Support" / "ChinaChessPlayerPGN"
+    base = pathlib.Path.home() / "Library/Application Support/ChinaChessPlayerPGN"
     parser.add_argument("--inputs", type=pathlib.Path, default=base / "maintenance" / "inputs.json")
     parser.add_argument("--production", type=pathlib.Path, default=base / "maintenance" / "production.json")
     parser.add_argument("--pool", type=pathlib.Path, default=base / "chess-results" / "event-discovery-pool.json")
