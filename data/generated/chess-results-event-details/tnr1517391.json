@@ -1132,7 +1132,26 @@
       4,
       5
     ],
-    "standingsThroughRound": 4,
+    "pairedRounds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "decidedResultRounds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "fullyVerifiedRounds": [
+      1,
+      2,
+      3,
+      4
+    ],
     "verifiedResultRounds": [
       1,
       2,
@@ -1140,22 +1159,61 @@
       4,
       5
     ],
+    "standingsThroughRound": 4,
+    "standingsLagging": true,
+    "standingsCoverage": "partial-lagging",
+    "standingsScoreMismatches": [
+      {
+        "playerNo": "1",
+        "standingScore": 3.0,
+        "minKnownScore": 4.0,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "11",
+        "standingScore": 1.5,
+        "minKnownScore": 2.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "2",
+        "standingScore": 2.5,
+        "minKnownScore": 3.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "4",
+        "standingScore": 3.5,
+        "minKnownScore": 4.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "5",
+        "standingScore": 1.5,
+        "minKnownScore": 2.5,
+        "maxRound": 5
+      },
+      {
+        "playerNo": "6",
+        "standingScore": 2.5,
+        "minKnownScore": 3.5,
+        "maxRound": 5
+      }
+    ],
+    "unresolvedSinglePlayerRounds": [
+      5
+    ],
+    "officialFinished": false,
     "emptyOrUnplayedRounds": [],
-    "conflicts": [],
+    "probeErrors": [],
+    "conflicts": [
+      "standings-lagging:through=4,mismatched=6",
+      "unresolved-single-player-score:[5]"
+    ],
     "evidenceMeta": {
-      "pageKinds": [
-        "round-1",
-        "round-2",
-        "round-3",
-        "round-4",
-        "round-5",
-        "standings",
-        "starting-rank",
-        "tournament-details",
-        "tournament-details-expanded"
-      ],
-      "evidenceSha256": "40e7f0e0e0ebcc0a4a8e21e32d5101ce564ee723187e09e01dc27c390e6f0796",
-      "observedAt": "2026-12-31T10:58:22+00:00"
+      "pageKinds": [],
+      "evidenceSha256": null,
+      "observedAt": "2026-12-31T15:02:06+00:00"
     }
   }
 }
