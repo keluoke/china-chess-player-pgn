@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "snapshotId": "20261231T005241Z-914a4355",
-  "generatedAt": "2026-12-31T01:01:21+00:00",
+  "snapshotId": "20261231T013424Z-abbf197a",
+  "generatedAt": "2026-12-31T01:43:06+00:00",
   "player": {
     "fideID": "574013700",
     "id": "fide-574013700",
@@ -17,17 +17,17 @@
     ]
   },
   "totals": {
-    "games": 4,
-    "archivedGames": 4,
-    "playableGames": 4,
+    "games": 8,
+    "archivedGames": 8,
+    "playableGames": 8,
     "excludedGames": 0,
     "events": 1,
     "pgnEvents": 1,
     "participationEvents": 1,
     "packages": 2,
-    "bytes": 8122,
+    "bytes": 16536,
     "stages": {
-      "U10": 4
+      "U10": 8
     }
   },
   "packages": [
@@ -35,13 +35,13 @@
       "id": "all",
       "label": "全部 PGN",
       "pgnPath": "data/pgn/by-player/fide-574013700/all.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/68/6813edded925545a7d29487f264010ca5cc45a636fd7f27bfea55f00a2a3ef31.pgn",
-      "objectPath": "data/pgn/objects/sha256/68/6813edded925545a7d29487f264010ca5cc45a636fd7f27bfea55f00a2a3ef31.pgn",
-      "gameCount": 4,
-      "pgnBytes": 4061,
-      "sha256": "6813edded925545a7d29487f264010ca5cc45a636fd7f27bfea55f00a2a3ef31",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/ce/ce41935c3b06fb11737f3dad684cf39ba18609d5a31ef1d3113fbf54d5e07211.pgn",
+      "objectPath": "data/pgn/objects/sha256/ce/ce41935c3b06fb11737f3dad684cf39ba18609d5a31ef1d3113fbf54d5e07211.pgn",
+      "gameCount": 8,
+      "pgnBytes": 8268,
+      "sha256": "ce41935c3b06fb11737f3dad684cf39ba18609d5a31ef1d3113fbf54d5e07211",
       "stages": {
-        "U10": 4
+        "U10": 8
       },
       "sources": []
     },
@@ -49,13 +49,13 @@
       "id": "U10",
       "label": "U10 PGN",
       "pgnPath": "data/pgn/by-player/fide-574013700/U10.pgn",
-      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/c9/c98c2af4d943df525fda7e69e54bee898c32c00cd5759e29f08e7f8349b3009d.pgn",
-      "objectPath": "data/pgn/objects/sha256/c9/c98c2af4d943df525fda7e69e54bee898c32c00cd5759e29f08e7f8349b3009d.pgn",
-      "gameCount": 4,
-      "pgnBytes": 4061,
-      "sha256": "c98c2af4d943df525fda7e69e54bee898c32c00cd5759e29f08e7f8349b3009d",
+      "publicURL": "https://data.chessdb.aigclabs.cc/data/pgn/objects/sha256/b4/b4ae835f90a64df555c0ddac091ce03f5bcc25a149cd36a925b525c667e4a17f.pgn",
+      "objectPath": "data/pgn/objects/sha256/b4/b4ae835f90a64df555c0ddac091ce03f5bcc25a149cd36a925b525c667e4a17f.pgn",
+      "gameCount": 8,
+      "pgnBytes": 8268,
+      "sha256": "b4ae835f90a64df555c0ddac091ce03f5bcc25a149cd36a925b525c667e4a17f",
       "stages": {
-        "U10": 4
+        "U10": 8
       },
       "sources": []
     }
@@ -71,15 +71,43 @@
       "stage": "U10",
       "naturalStage": "U10",
       "eventStage": "",
-      "gameCount": 4,
+      "gameCount": 8,
       "results": {
-        "1-0": 3,
+        "1-0": 6,
+        "1/2-1/2": 1,
         "0-1": 1
       },
       "nameTranslationPending": true
     }
   ],
   "games": [
+    {
+      "id": "424a3683be6e6667c637d336196224d2149a59deffb304892a4685402dd2057e",
+      "event": "Eastern Asia Girls Chess Championships 2026",
+      "date": "2026-12-23",
+      "white": "Tan, Sue Anne",
+      "black": "Liu, Enyu",
+      "result": "1-0",
+      "round": "7",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "black",
+      "rank": "22",
+      "tournamentID": "1571725",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
+      "sha256": "424a3683be6e6667c637d336196224d2149a59deffb304892a4685402dd2057e",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 107,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
     {
       "id": "f5cf69c1072bec9396d82a4681a392dfb98590fcf12cc83af54be275acddadec",
       "event": "Eastern Asia Girls Chess Championships 2026",
@@ -93,13 +121,40 @@
       "role": "black",
       "rank": "22",
       "tournamentID": "1571725",
-      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=add23c58b5ecd33c",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
       "sha256": "f5cf69c1072bec9396d82a4681a392dfb98590fcf12cc83af54be275acddadec",
       "quality": {
         "version": 1,
         "parser": "python-chess/1.11.2",
         "parseStatus": "legal",
         "legalPlies": 83,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "15ea1f7eb3e1ffbc24c65d4a5c5db8ff0de8dd79ff8981ff2dcba6425641c729",
+      "event": "Eastern Asia Girls Chess Championships 2026",
+      "date": "2026-12-23",
+      "white": "Luo, Zhenzhen",
+      "black": "Liu, Enyu",
+      "result": "1-0",
+      "round": "9",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "black",
+      "rank": "22",
+      "tournamentID": "1571725",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
+      "sha256": "15ea1f7eb3e1ffbc24c65d4a5c5db8ff0de8dd79ff8981ff2dcba6425641c729",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 101,
         "replayable": true,
         "finished": true,
         "resultStatus": "unverified",
@@ -120,7 +175,7 @@
       "role": "black",
       "rank": "22",
       "tournamentID": "1571725",
-      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=add23c58b5ecd33c",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
       "sha256": "7a55b9bb43d132ad3637298ec3f0f6271d7bc642714bf145fb5dfcaa2b819a59",
       "quality": {
         "version": 1,
@@ -147,13 +202,40 @@
       "role": "white",
       "rank": "22",
       "tournamentID": "1571725",
-      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=add23c58b5ecd33c",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
       "sha256": "dc9d05db7832f657acbc8a9b5822ba8b4e05a7db1e6f62fe92bb6e6d5287712f",
       "quality": {
         "version": 1,
         "parser": "python-chess/1.11.2",
         "parseStatus": "legal",
         "legalPlies": 128,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "cd727768fe0ade275a5fa58e667a914f692dde86b3363fe0b091169f148527b8",
+      "event": "Eastern Asia Girls Chess Championships 2026",
+      "date": "2026-12-23",
+      "white": "Liu, Enyu",
+      "black": "Liu, Jingxian",
+      "result": "1/2-1/2",
+      "round": "8",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "white",
+      "rank": "22",
+      "tournamentID": "1571725",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
+      "sha256": "cd727768fe0ade275a5fa58e667a914f692dde86b3363fe0b091169f148527b8",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 113,
         "replayable": true,
         "finished": true,
         "resultStatus": "unverified",
@@ -174,13 +256,40 @@
       "role": "white",
       "rank": "22",
       "tournamentID": "1571725",
-      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=add23c58b5ecd33c",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
       "sha256": "3e50d71f7b3cee7d9ce95abaeae108b79409ed3da3f69e8bc8d28dadd2428cdd",
       "quality": {
         "version": 1,
         "parser": "python-chess/1.11.2",
         "parseStatus": "legal",
         "legalPlies": 62,
+        "replayable": true,
+        "finished": true,
+        "resultStatus": "unverified",
+        "resultStatsEligible": true,
+        "errors": []
+      }
+    },
+    {
+      "id": "2aaff02d87b3a082b43cbd5c05db9a960b4a467d1a31fe48f7d3b2b32e8fdbce",
+      "event": "Eastern Asia Girls Chess Championships 2026",
+      "date": "2026-12-23",
+      "white": "Chuang, Ruei-En",
+      "black": "Liu, Enyu",
+      "result": "1-0",
+      "round": "6",
+      "stage": "U10",
+      "naturalStage": "U10",
+      "role": "black",
+      "rank": "22",
+      "tournamentID": "1571725",
+      "sourcePgnPath": "api/event-pgn?tnr=1571725&sha=abdc63f593b730e2",
+      "sha256": "2aaff02d87b3a082b43cbd5c05db9a960b4a467d1a31fe48f7d3b2b32e8fdbce",
+      "quality": {
+        "version": 1,
+        "parser": "python-chess/1.11.2",
+        "parseStatus": "legal",
+        "legalPlies": 129,
         "replayable": true,
         "finished": true,
         "resultStatus": "unverified",
