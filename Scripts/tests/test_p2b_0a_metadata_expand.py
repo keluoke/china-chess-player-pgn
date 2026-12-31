@@ -97,6 +97,54 @@ class P2B0AMetadataExpandTests(unittest.TestCase):
         self.assertIsNone(payload["fideEventID"])
         self.assertNotIn("tournament-details-expanded.html.gz", saved)
 
+    def test_extract_details_form_real_attribute_order(self) -> None:
+        html = (
+            "<html><body><form action='tnr1554627.aspx?lan=1&amp;art=0&amp;turdet=YES'>"
+            "<input type='hidden' name='__VIEWSTATE' value='VS123'/>"
+            "<input type='hidden' name='__EVENTVALIDATION' value='EV456'/>"
+            '<input type="submit" value="Show tournament details" id="cb_alleDetails" name="cb_alleDetails" style="width:250px;" />'
+            "</form></body></html>"
+        )
+        res = sce._extract_details_form(html, "https://s2.chess-results.com/tnr1554627.aspx?lan=1&art=0&turdet=YES")
+        self.assertIsNotNone(res)
+        action_url, fields, btn_val = res
+        self.assertEqual(action_url, "https://s2.chess-results.com/tnr1554627.aspx?lan=1&art=0&turdet=YES")
+        self.assertEqual(fields["__VIEWSTATE"], "VS123")
+        self.assertEqual(fields["__EVENTVALIDATION"], "EV456")
+        self.assertEqual(btn_val, "Show tournament details")
+
+    def test_expand_tournament_details_body_posts_form_end_to_end(self) -> None:
+        import email.message
+        import urllib.parse
+
+        captured = {}
+        headers = email.message.Message()
+        headers["Content-Type"] = "text/html; charset=utf-8"
+
+        def fake_fetch_bytes(req, **kwargs):
+            captured["url"] = req.full_url
+            captured["method"] = req.get_method()
+            captured["data"] = urllib.parse.parse_qs(req.data.decode("utf-8"))
+            return EXPANDED_DETAILS.encode("utf-8"), req.full_url, headers
+
+        html = (
+            "<html><body><form action='tnr1554627.aspx?lan=1&amp;art=0&amp;turdet=YES'>"
+            "<input type='hidden' name='__VIEWSTATE' value='VS123'/>"
+            '<input type="submit" value="Show tournament details" id="cb_alleDetails" name="cb_alleDetails" />'
+            "</form></body></html>"
+        )
+        with mock.patch.object(sce, "fetch_bytes", side_effect=fake_fetch_bytes):
+            res = sce.expand_tournament_details_body(
+                "1554627", html, "https://s2.chess-results.com/tnr1554627.aspx?lan=1&art=0&turdet=YES", 30, 1
+            )
+        self.assertIsNotNone(res)
+        body, final_url = res
+        self.assertIn("499622", body)
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["data"]["__VIEWSTATE"], ["VS123"])
+        self.assertEqual(captured["data"]["cb_alleDetails"], ["Show tournament details"])
+        self.assertEqual(final_url, "https://s2.chess-results.com/tnr1554627.aspx?lan=1&art=0&turdet=YES")
+
 
 if __name__ == "__main__":
     unittest.main()

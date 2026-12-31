@@ -503,19 +503,20 @@ def now_iso() -> str:
 
 def _extract_details_form(html_text: str, base_url: str) -> tuple[str, dict[str, str], str] | None:
     """Extract ASP.NET action URL, hidden fields, and cb_alleDetails submit label."""
-    if not re.search(r'name=["\']cb_alleDetails["\']', html_text, re.I):
+    m_tag = re.search(r'<input\b[^>]*name=["\']cb_alleDetails["\'][^>]*>', html_text, re.I)
+    if not m_tag:
         return None
     from html import unescape as _html_unescape
     from sync_static_pgn import FormParser
-    parser = FormParser()
+    parser = FormParser(base_url)
     parser.feed(html_text)
-    action_url = urllib.parse.urljoin(base_url, parser.action or "")
+    action_url = parser.action_url or base_url
     fields = dict(parser.fields)
     if not fields.get("__VIEWSTATE") and not action_url:
         return None
-    m_btn = re.search(r'<input\b[^>]*name=["\']cb_alleDetails["\'][^>]*value=["\']([^"\']*)["\']', html_text, re.I)
-    btn_val = _html_unescape(m_btn.group(1)) if m_btn else "Show tournament details"
-    return action_url or base_url, fields, btn_val
+    m_val = re.search(r'value=["\']([^"\']*)["\']', m_tag.group(0), re.I)
+    btn_val = _html_unescape(m_val.group(1)) if m_val else "Show tournament details"
+    return action_url, fields, btn_val
 
 
 def expand_tournament_details_body(
