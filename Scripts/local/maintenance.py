@@ -113,6 +113,56 @@ def github(*args):
     return subprocess.check_output(["gh", *args], timeout=60, env=dict(os.environ, HTTPS_PROXY="http://127.0.0.1:15236"))
 
 
+def load_evidence_start_hints(ev_store_root, tids=None):
+    """Read-only EvidenceStore scan for event start dates and observed rounds (R19)."""
+    hints = {}
+    root = Path(ev_store_root)
+    idx = root / "index.sqlite"
+    if not idx.is_file():
+        return hints
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from evidence_store import EvidenceStore
+        from sync_static_pgn import decode_response
+        from sync_chess_results_event import extract_event_dates, parse_html
+    except Exception:
+        return hints
+    store = EvidenceStore(root)
+    kinds = ("live-t1-turdet", "tournament-details", "tournament-details-expanded", "r2-h07-art1", "live-t1-art1", "standings")
+    placeholders = ",".join("?" for _ in kinds)
+    conn = sqlite3.connect(str(idx))
+    try:
+        rows = conn.execute(
+            f"SELECT target_id, page_kind, sha256, raw_bytes FROM records WHERE page_kind IN ({placeholders}) ORDER BY fetched_at ASC",
+            kinds,
+        ).fetchall()
+    finally:
+        conn.close()
+    want = {str(t) for t in tids} if tids is not None else None
+    for tid, _pk, sha, raw_len in rows:
+        tid_s = str(tid or "")
+        if not tid_s.isdigit() or (want is not None and tid_s not in want):
+            continue
+        try:
+            body = decode_response(store.read_blob(sha, raw_len))
+        except Exception:
+            continue
+        info = hints.setdefault(tid_s, {"dateBegin": None, "dateEnd": None, "observedRounds": 0})
+        if not info["dateBegin"]:
+            try:
+                db, de = extract_event_dates(parse_html(body, f"https://chess-results.com/tnr{tid_s}.aspx?lan=1"))
+                if db:
+                    info["dateBegin"] = db
+                if de and not info["dateEnd"]:
+                    info["dateEnd"] = de
+            except Exception:
+                pass
+        rd_match = re.search(r"(?:Rank after Round|Final Ranking after)\s*(\d+)", body, re.I)
+        if rd_match:
+            info["observedRounds"] = max(info["observedRounds"], int(rd_match.group(1)))
+    return hints
+
+
 def select_event_queue(
     pool_candidates,
     published,
@@ -126,8 +176,11 @@ def select_event_queue(
     deliveries=None,
     current_parser_version=None,
     published_meta=None,
+    evidence_hints=None,
+    replayable_tids=None,
+    parser_backfill_used_today=False,
 ):
-    """Select due event targets while preventing complete unpublished team events from looping."""
+    """Select due event targets with R19 ongoing-start, R23 replay isolation, and R24 backoff guards."""
     parser_ver = current_parser_version or _load_parser_version()
     in_flight_run_ids = {
         d.get("runId")
@@ -135,6 +188,8 @@ def select_event_queue(
         if d.get("status") in {"pushed", "ingested-to-main", "indexes-rebuilt", "deployed"}
         and d.get("runId")
     }
+    hints = evidence_hints or {}
+    replayable = {str(t) for t in (replayable_tids or set())}
 
     def isolated(tid):
         if tid in suppressed:
@@ -144,7 +199,16 @@ def select_event_queue(
                 (state.get("errorCode") != "EVENT_EMPTY" or now_ts - epoch(state.get("updatedAt")) < 604800))
 
     queue = []
-    skipped = {"teamCapturedUnpublished": 0, "deliveredPendingSnapshot": 0, "publishedStable": 0}
+    skipped = {
+        "teamCapturedUnpublished": 0,
+        "deliveredPendingSnapshot": 0,
+        "publishedStable": 0,
+        "unsupportedBlocked": 0,
+        "retryBackoff": 0,
+        "calendarConflicts": 0,
+        "parserBackfillDeferred": 0,
+        "reasons": {},
+    }
     for tid, item in pool_candidates.items():
         if isolated(tid) or not tid.isdigit() or item.get("status") != "pending":
             continue
@@ -152,17 +216,13 @@ def select_event_queue(
         if not is_master and not item.get("fideIDs"):
             continue
         cap = capture_state.get(tid, {})
-        date = epoch(cap.get("dateEnd") or item.get("date")) or epoch(item.get("firstDiscoveredAt"))
+        hint = hints.get(tid, {})
+        date = epoch(cap.get("dateEnd") or hint.get("dateEnd") or item.get("date")) or epoch(item.get("firstDiscoveredAt"))
         age = (now_ts - date) / 86400
         hours = interval(age)
         started, result, detail = last_fn("event:" + tid)
-        parser_upgraded = bool(
-            cap.get("status") == "complete"
-            and cap.get("parserVersion")
-            and cap.get("parserVersion") != parser_ver
-        )
-        recheck_req_ts = epoch(item.get("recheckRequestedAt"))
         cap_updated_ts = epoch(cap.get("updatedAt"))
+        recheck_req_ts = epoch(item.get("recheckRequestedAt"))
         recheck_requested = bool(
             item.get("recheckRequestedAt")
             and (
@@ -170,9 +230,30 @@ def select_event_queue(
                 or (not recheck_req_ts and not cap_updated_ts)
             )
         )
-        # R04: Do not blindly skip already-published events while they are still
-        # in the active/post-event window (age < 7d), have a round gap against
-        # public metadata, upgraded parserVersion, or requested recheck.
+        # R24: Honor capture-state nextRetryAt (unifies manual & scheduled backoff).
+        next_retry_ts = epoch(cap.get("nextRetryAt"))
+        if next_retry_ts and next_retry_ts > now_ts and not recheck_requested:
+            skipped["retryBackoff"] += 1
+            continue
+        # R24: Structural/regression blocks stay parked under the same parserVersion
+        # until parser changes or explicit recheck is requested.
+        if (
+            cap.get("status") == "unsupported"
+            and cap.get("parserVersion") == parser_ver
+            and not recheck_requested
+        ):
+            skipped["unsupportedBlocked"] += 1
+            continue
+        # R24: If a manual run completed cleanly after the last scheduled failure,
+        # clear the stale failure cooldown for scheduling decisions.
+        if cap.get("status") == "complete" and cap_updated_ts > (started or 0) and result == "failed":
+            result = "ok"
+            detail = ""
+        parser_upgraded = bool(
+            cap.get("status") == "complete"
+            and cap.get("parserVersion")
+            and cap.get("parserVersion") != parser_ver
+        )
         pub_row = (published_meta or {}).get(tid) or {}
         pub_rounds = pub_row.get("rounds")
         item_rounds = item.get("rounds")
@@ -185,9 +266,6 @@ def select_event_queue(
             if not (hours is not None or recheck_requested or parser_upgraded or round_gap):
                 skipped["publishedStable"] += 1
                 continue
-        # H10: locally complete historical team events cannot pass the public
-        # team gate yet (D7). Stop re-queuing them unless parserVersion changes,
-        # the event is still in the active/post-event window, or recheck is set.
         if (
             cap.get("status") == "complete"
             and cap.get("format") == "team"
@@ -208,8 +286,6 @@ def select_event_queue(
         ):
             skipped["deliveredPendingSnapshot"] += 1
             continue
-        # R03/R04: A previous "ok" run must NOT block a parserVersion upgrade,
-        # an explicit recheckRequestedAt request, or a detected round gap.
         if result == "ok" and hours is None and not parser_upgraded and not recheck_requested and not round_gap:
             continue
         if result == "failed":
@@ -217,21 +293,49 @@ def select_event_queue(
         bypass_cooldown = (recheck_requested and (not started or started < recheck_req_ts)) or (
             parser_upgraded and result == "ok"
         )
-        # R14: respect cooldown after a round_gap check so verified planned-vs-actual
-        # differences never loop tightly.
         if not bypass_cooldown and started and now_ts - started < (hours or 24) * 3600:
             continue
         if is_master and age < 1 and not 8 <= now_dt.hour < 22:
             continue
-        # R14: Ongoing events whose dateBegin has already passed (or already
-        # published events) must not be blocked by age < 0 simply because
-        # dateEnd is still in the future.
-        started_already = tid in published or (cap.get("dateBegin") and epoch(cap.get("dateBegin")) <= now_ts)
+        # R19: Start-date & observed-round check for ongoing unfinished events.
+        start_raw = cap.get("dateBegin") or hint.get("dateBegin") or pub_row.get("dateBegin") or item.get("dateBegin")
+        start_ts = epoch(start_raw) if start_raw else 0
+        observed_rounds = int(cap.get("rounds") or 0) or int(hint.get("observedRounds") or 0)
+        if start_ts and start_ts > now_ts:
+            if observed_rounds > 0:
+                skipped["calendarConflicts"] += 1
+            continue
+        started_already = (
+            tid in published
+            or (start_ts > 0 and start_ts <= now_ts)
+            or (observed_rounds > 0)
+        )
         if (quarantine_dir / tid).exists() or (age < 0 and not started_already):
             continue
         if not is_master and (age > 365 or not item.get("date")):
             continue
-        queue.append((0 if is_master else 1, -date, tid))
+        # R23: Pure historical parser upgrades without local replay evidence use
+        # a separate low daily quota so they never starve live/recent/gap events.
+        pure_parser_upgrade = bool(
+            parser_upgraded and tid in published and hours is None and not round_gap and not recheck_requested
+        )
+        if pure_parser_upgrade and tid not in replayable and parser_backfill_used_today:
+            skipped["parserBackfillDeferred"] += 1
+            continue
+        if recheck_requested:
+            reason = "recheck-requested"
+        elif round_gap:
+            reason = "round-gap"
+        elif pure_parser_upgrade:
+            reason = "parser-upgrade-replay" if tid in replayable else "parser-upgrade-backfill"
+        elif age < 0 and started_already:
+            reason = "ongoing-started"
+        else:
+            reason = "ordinary-due"
+        skipped["reasons"][tid] = reason
+        # Lower rank = higher priority; live/recheck/gap ahead of parser backfill
+        tier = 0 if is_master else (2 if reason == "parser-upgrade-backfill" else 1)
+        queue.append((tier, -date, tid))
     return queue, skipped
 
 
@@ -374,6 +478,27 @@ def tick(collector):
         for e in events
         if e.get("detailStatus") == "published" and e.get("tournamentID")
     }
+    evidence_hints = load_evidence_start_hints(ROOT / "evidence-store", pool().keys())
+    replayable_tids = set()
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        import audit_parser_replay
+        replay_inv = audit_parser_replay.inventory(
+            public_events=events,
+            pool_candidates=pool(),
+            capture_state=capture,
+            runs_dir=ROOT / "runs",
+            ev_root=ROOT / "evidence-store",
+            current_parser_version=_load_parser_version(),
+        )
+        replayable_tids = {
+            str(row["tournamentID"])
+            for row in replay_inv.get("items", [])
+            if row.get("classification") == "full-offline-replayable"
+        }
+    except Exception:
+        replayable_tids = set()
+    parser_backfill_used_today = last("parser-backfill")[0] >= window(now, [0])
     queue, queue_skipped = select_event_queue(
         pool(),
         published,
@@ -385,14 +510,23 @@ def tick(collector):
         BASE/"quarantine",
         deliveries=deliveries,
         published_meta=published_meta,
+        evidence_hints=evidence_hints,
+        replayable_tids=replayable_tids,
+        parser_backfill_used_today=parser_backfill_used_today,
     )
     if queue and (min(queue)[0] == 0 or ts-last("ordinary")[0] >= 7200):
         priority, _, tid = min(queue)
-        if priority:
+        reason = (queue_skipped.get("reasons") or {}).get(tid, "ordinary-due")
+        if priority == 2:
+            perform("parser-backfill", lambda: None)
+        if priority and reason != "parser-upgrade-replay":
             perform("ordinary", lambda: None)
-        event_cmd = ["event-queue", "--", tid]
-        if tid in published:
-            event_cmd.append("--check-updates")
+        if reason == "parser-upgrade-replay":
+            event_cmd = ["event-queue", "--", tid, "--replay"]
+        else:
+            event_cmd = ["event-queue", "--", tid]
+            if tid in published and reason in {"round-gap", "recheck-requested", "ordinary-due", "ongoing-started"}:
+                event_cmd.append("--check-updates")
         perform("event:"+tid, event_cmd)
     if (now.hour,now.minute) >= (1,30) and last("history")[0] < window(now,[1]):
         perform("history", lambda: None)
@@ -422,10 +556,19 @@ def tick(collector):
                         nextRetryAt=state.get("nextRetryAt"), checked=state.get("updatedAt"))
     save(BASE/"review.json",check)
     latest = db.execute("SELECT task,result,detail,run_id,started FROM runs WHERE rowid IN (SELECT max(rowid) FROM runs GROUP BY task)").fetchall()
-    status = dict(checkedAt=ts, snapshot=inputs["events"].get("snapshotId"), playerQueue=len(players),
+    input_snap = inputs["events"].get("snapshotId")
+    live_snap = read(BASE/"production.json", {}).get("snapshotId")
+    inputs_stale = bool(live_snap and input_snap and live_snap != input_snap)
+    status = dict(checkedAt=ts, snapshot=input_snap, inputSnapshotId=input_snap,
+        liveSnapshotId=live_snap, inputsStale=inputs_stale,
+        inputsSyncedAt=last("inputs")[0] or None, playerQueue=len(players),
         eventsDue=len(queue), teamCapturedUnpublished=queue_skipped["teamCapturedUnpublished"],
         deliveredPendingSnapshot=queue_skipped["deliveredPendingSnapshot"],
         publishedStable=queue_skipped["publishedStable"],
+        unsupportedBlocked=queue_skipped.get("unsupportedBlocked", 0),
+        retryBackoff=queue_skipped.get("retryBackoff", 0),
+        calendarConflicts=queue_skipped.get("calendarConflicts", 0),
+        parserBackfillDeferred=queue_skipped.get("parserBackfillDeferred", 0),
         masterGroups=len(master), masterGaps=len(gaps), needsSource=sum(not e.get("tournamentID") for e in gaps),
         delivery=Counter(d["status"] for d in deliveries), tasks=latest)
     if evidence_cleanup is not None:

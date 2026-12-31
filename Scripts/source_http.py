@@ -91,12 +91,42 @@ def _clone_redirect_request(
     return urllib.request.Request(target, data=data, headers=headers, method=method)
 
 
+_BLOCKED_BEFORE_SEND = 0
+
+
+def blocked_before_send_count() -> int:
+    return _BLOCKED_BEFORE_SEND
+
+
+def reset_blocked_before_send_count() -> None:
+    global _BLOCKED_BEFORE_SEND
+    _BLOCKED_BEFORE_SEND = 0
+
+
 def _reserve_shared_budget(provider: str, url: str, method: str) -> None:
-    """Optional cross-entrypoint locked budget guard for bounded validation runs."""
+    """Cross-entrypoint locked budget guard (fail-closed for validation/experiment runs)."""
+    global _BLOCKED_BEFORE_SEND
+    run_class = os.environ.get("CHINA_CHESS_RUN_CLASS", "").strip().lower()
+    require_budget = (
+        run_class in {"validation", "experiment"}
+        or os.environ.get("CHINA_CHESS_REQUIRE_BUDGET", "").strip() == "1"
+    )
     budget_file = os.environ.get("CHINA_CHESS_BUDGET_FILE", "").strip()
-    if not budget_file:
-        return
     max_raw = os.environ.get("CHINA_CHESS_BUDGET_MAX", "").strip()
+    if not budget_file:
+        if require_budget:
+            _BLOCKED_BEFORE_SEND += 1
+            raise SourceHTTPError(
+                "BUDGET_CONFIG_REQUIRED",
+                f"{run_class or 'bounded'} 运行缺少 CHINA_CHESS_BUDGET_FILE，已阻止发送：{provider} {method}",
+            )
+        return
+    if require_budget and (not max_raw or not max_raw.isdigit() or int(max_raw) <= 0):
+        _BLOCKED_BEFORE_SEND += 1
+        raise SourceHTTPError(
+            "BUDGET_CONFIG_REQUIRED",
+            f"{run_class or 'bounded'} 运行缺少有效的 CHINA_CHESS_BUDGET_MAX，已阻止发送：{provider} {method}",
+        )
     path = pathlib.Path(budget_file)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name}.lock"
@@ -110,14 +140,17 @@ def _reserve_shared_budget(provider: str, url: str, method: str) -> None:
                     return
                 data = {
                     "schemaVersion": 1,
-                    "campaign": "shared-budget",
+                    "campaign": run_class or "shared-budget",
                     "maxRequests": int(max_raw),
                     "used": 0,
                     "createdAt": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
                 }
             cap = int(data.get("maxRequests") or max_raw or 0)
             used = int(data.get("used") or 0)
+            if max_raw and cap > int(max_raw):
+                cap = int(max_raw)
             if cap > 0 and used >= cap:
+                _BLOCKED_BEFORE_SEND += 1
                 raise SourceHTTPError(
                     "VISIT_BUDGET_EXHAUSTED",
                     f"共享验证预算已耗尽 ({used}/{cap})：{provider} {method}",

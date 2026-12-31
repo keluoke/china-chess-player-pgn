@@ -172,3 +172,90 @@ class MaintenanceTest(unittest.TestCase):
             )
         ids = {item[2] for item in queue}
         self.assertEqual(ids, {"5001"})
+
+    def test_r19_1475608_replay_enters_queue_and_conflict_blocked(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from sync_chess_results_event import record_target_result
+        now_dt = datetime(2026, 12, 31, 10, 0, tzinfo=ZONE)
+        now_ts = int(now_dt.timestamp())
+        pool = {
+            "1475608": {"status": "pending", "date": "2027-01-05", "fideIDs": ["39922723"], "eventName": "Rilton Cup 2026/2027"},
+            "999001": {"status": "pending", "date": "2027-01-15", "fideIDs": ["8600001"], "eventName": "Registration Only Future"},
+            "999002": {"status": "pending", "date": "2027-01-20", "fideIDs": ["8600001"], "eventName": "Calendar Conflict"},
+        }
+        hints = {
+            "1475608": {"dateBegin": "2026-12-27", "dateEnd": "2027-01-05", "observedRounds": 4},
+            "999002": {"dateBegin": "2027-01-10", "dateEnd": "2027-01-20", "observedRounds": 2},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            queue, skipped = select_event_queue(
+                pool,
+                set(),
+                {},
+                set(),
+                lambda _k: (0, "", ""),
+                now_ts,
+                now_dt,
+                Path(tmp),
+                current_parser_version="chess-results-v9",
+                evidence_hints=hints,
+            )
+        self.assertEqual([q[2] for q in queue], ["1475608"])
+        self.assertEqual(skipped["reasons"]["1475608"], "ongoing-started")
+        self.assertEqual(skipped["calendarConflicts"], 1)
+
+        # Verify record_target_result persists dateBegin & plannedRounds
+        events = {}
+        entry = record_target_result(
+            events, "1475608", status="complete",
+            payload={"fetchedAt": "2026-12-31T02:00:00+00:00", "players": [1], "rounds": [1, 2], "roundCount": 9, "standings": [1], "dateBegin": "2026-12-27", "dateEnd": "2027-01-05", "format": "individual-swiss"},
+        )
+        self.assertEqual(entry["dateBegin"], "2026-12-27")
+        self.assertEqual(entry["plannedRounds"], 9)
+
+    def test_r23_and_r24_replay_quota_next_retry_unsupported_and_manual_clear(self):
+        now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=ZONE)
+        now_ts = int(now_dt.timestamp())
+        future_retry = "2026-12-31T15:00:00+08:00"
+        pool = {
+            "7001": {"status": "pending", "date": "2026-09-01", "fideIDs": ["8600001"], "eventName": "Replayable Upgrade"},
+            "7002": {"status": "pending", "date": "2026-09-01", "fideIDs": ["8600001"], "eventName": "No-Evidence Upgrade"},
+            "7003": {"status": "pending", "date": "2026-12-20", "fideIDs": ["8600001"], "eventName": "Unsupported R20"},
+            "7004": {"status": "pending", "date": "2026-12-20", "fideIDs": ["8600001"], "eventName": "Retry Backoff"},
+            "7005": {"status": "pending", "date": "2026-12-31", "fideIDs": ["8600001"], "eventName": "Manually Fixed"},
+        }
+        capture = {
+            "7001": {"status": "complete", "format": "individual-swiss", "parserVersion": "chess-results-v8", "dateEnd": "2026-09-01"},
+            "7002": {"status": "complete", "format": "individual-swiss", "parserVersion": "chess-results-v8", "dateEnd": "2026-09-01"},
+            "7003": {"status": "unsupported", "errorCode": "EVENT_DATA_REGRESSION", "parserVersion": "chess-results-v9", "dateEnd": "2026-12-20", "updatedAt": "2026-12-31T09:29:00+08:00"},
+            "7004": {"status": "retry-wait", "errorCode": "SOURCE_NETWORK_FAILURE", "parserVersion": "chess-results-v9", "dateEnd": "2026-12-20", "nextRetryAt": future_retry},
+            "7005": {"status": "complete", "format": "individual-swiss", "parserVersion": "chess-results-v9", "dateEnd": "2026-12-31", "updatedAt": "2026-12-31T10:00:00+08:00"},
+        }
+        last_map = {
+            "event:7005": (int(datetime(2026, 12, 31, 4, 0, tzinfo=ZONE).timestamp()), "failed", "HTTP_404"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            queue, skipped = select_event_queue(
+                pool,
+                {"7001", "7002", "7003", "7005"},
+                capture,
+                set(),
+                lambda k: last_map.get(k, (0, "", "")),
+                now_ts,
+                now_dt,
+                Path(tmp),
+                current_parser_version="chess-results-v9",
+                replayable_tids={"7001"},
+                parser_backfill_used_today=True,
+            )
+        ids = {q[2] for q in queue}
+        self.assertIn("7001", ids)
+        self.assertNotIn("7002", ids)
+        self.assertNotIn("7003", ids)
+        self.assertNotIn("7004", ids)
+        self.assertIn("7005", ids)
+        self.assertEqual(skipped["reasons"]["7001"], "parser-upgrade-replay")
+        self.assertEqual(skipped["parserBackfillDeferred"], 1)
+        self.assertEqual(skipped["unsupportedBlocked"], 1)
+        self.assertEqual(skipped["retryBackoff"], 1)

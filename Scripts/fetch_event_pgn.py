@@ -77,19 +77,124 @@ def source_error_code(error: Any, fallback: str) -> str:
     return match.group(1) if match else fallback
 
 
+def _private_pgn_check_state_path() -> pathlib.Path:
+    from source_policy import local_state_root
+    return local_state_root() / "chess-results" / "pgn-check-state.json"
+
+
+def _record_private_pgn_check(tournament_id: str, attempted_at: str, outcome: dict[str, Any], state_path: pathlib.Path | None = None) -> None:
+    path = state_path or _private_pgn_check_state_path()
+    try:
+        data = _read_json(path)
+        events = data.setdefault("events", {})
+        events[tournament_id] = {
+            "lastPgnCheckAt": attempted_at,
+            "status": outcome.get("status"),
+            "errorCode": outcome.get("errorCode"),
+            **({"fideEventID": outcome["fideEventID"]} if outcome.get("fideEventID") else {}),
+        }
+        data["schemaVersion"] = 1
+        data["updatedAt"] = attempted_at
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 def write_event_attempt(
     root: pathlib.Path,
     tournament_id: str,
     attempted_at: str,
     outcome: dict[str, Any],
-) -> None:
-    """Persist one independently mergeable PGN source fact per event."""
-    write_json(root / f"tnr{tournament_id}.json", {
+    *,
+    private_state_path: pathlib.Path | None = None,
+) -> bool:
+    """Persist one independently mergeable PGN source fact per event.
+
+    R22: If business fields (status, errorCode, via, fideEventID, games) match
+    the existing public file, record only ``lastPgnCheckAt`` in private state
+    and avoid rewriting the public file (returns False).
+    """
+    _record_private_pgn_check(tournament_id, attempted_at, outcome, private_state_path)
+    target = root / f"tnr{tournament_id}.json"
+    candidate = {
         "schemaVersion": 1,
         "tournamentID": tournament_id,
         "attemptedAt": attempted_at,
         **outcome,
-    }, ensure_ascii=False, indent=2)
+    }
+    if target.is_file():
+        existing = _read_json(target)
+        ex_biz = {k: v for k, v in existing.items() if k != "attemptedAt"}
+        ca_biz = {k: v for k, v in candidate.items() if k != "attemptedAt"}
+        if ex_biz and ex_biz == ca_biz:
+            return False
+    write_json(target, candidate, ensure_ascii=False, indent=2)
+    return True
+
+
+def _extract_pgn_moves(game: str) -> list[str]:
+    parts = re.split(r"\n\s*\n", game.strip(), maxsplit=1)
+    if len(parts) < 2:
+        return []
+    body = parts[1]
+    body = re.sub(r"\{[^}]*\}", " ", body)
+    body = re.sub(r"\([^)]*\)", " ", body)
+    body = re.sub(r";[^\n]*", " ", body)
+    body = re.sub(r"\$\d+", " ", body)
+    tokens: list[str] = []
+    for tok in body.split():
+        if re.fullmatch(r"\d+\.+", tok) or tok in {"1-0", "0-1", "1/2-1/2", "*"}:
+            continue
+        cleaned = re.sub(r"[!?]+$", "", tok)
+        if cleaned:
+            tokens.append(cleaned)
+    return tokens
+
+
+def _pgn_game_key(headers: dict[str, str]) -> tuple[str, str, str, str]:
+    rnd = clean(headers.get("Round") or "")
+    board = clean(headers.get("Board") or "")
+    w = normalize_name(headers.get("White") or "")
+    b = normalize_name(headers.get("Black") or "")
+    return (rnd, board, w, b)
+
+
+def check_pgn_move_prefix_regression(existing_pgn: str, fresh_pgn: str) -> list[dict[str, Any]]:
+    """Verify existing PGN games are preserved as exact move prefixes (R20).
+
+    Allows pure extensions (e.g. 222 -> 253 plies on 1470614 R8 B18) and
+    unknown-to-decided result completion; flags truncation, move divergence,
+    missing games, and decided-result reversal.
+    """
+    issues: list[dict[str, Any]] = []
+    ex_map: dict[tuple[str, str, str, str], tuple[dict[str, str], list[str]]] = {}
+    for g in split_games(existing_pgn):
+        h = parse_headers(g)
+        ex_map[_pgn_game_key(h)] = (h, _extract_pgn_moves(g))
+    fr_map: dict[tuple[str, str, str, str], tuple[dict[str, str], list[str]]] = {}
+    for g in split_games(fresh_pgn):
+        h = parse_headers(g)
+        fr_map[_pgn_game_key(h)] = (h, _extract_pgn_moves(g))
+    for key, (eh, emoves) in ex_map.items():
+        if key not in fr_map:
+            issues.append({"kind": "pgn-game-missing", "key": list(key)})
+            continue
+        fh, fmoves = fr_map[key]
+        er = clean(eh.get("Result") or "")
+        fr = clean(fh.get("Result") or "")
+        if er in {"1-0", "0-1", "1/2-1/2"} and fr != er:
+            issues.append({"kind": "pgn-result-changed", "key": list(key), "existing": er, "fresh": fr})
+        if len(fmoves) < len(emoves):
+            issues.append({"kind": "pgn-moves-truncated", "key": list(key), "existingPlies": len(emoves), "freshPlies": len(fmoves)})
+        elif fmoves[:len(emoves)] != emoves:
+            div = next((i for i, (a, b) in enumerate(zip(emoves, fmoves)) if a != b), len(emoves))
+            issues.append({"kind": "pgn-move-divergence", "key": list(key), "atPly": div + 1, "existing": emoves[div], "fresh": fmoves[div]})
+        if len(issues) >= 20:
+            break
+    return issues
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +441,10 @@ def pgn_source_eligibility(
             ):
                 ref_now = now or dt.datetime.now(dt.timezone.utc)
                 attempted_dt = _parse_iso_dt(prev_attempt.get("attemptedAt") or prev_attempt.get("updatedAt"))
+                priv_entry = (_read_json(_private_pgn_check_state_path()).get("events") or {}).get(tournament_id) or {}
+                priv_dt = _parse_iso_dt(priv_entry.get("lastPgnCheckAt"))
+                if priv_dt is not None and (attempted_dt is None or priv_dt > attempted_dt):
+                    attempted_dt = priv_dt
                 detail = _read_json(EVENT_DETAILS / f"tnr{tournament_id}.json")
                 event_end_dt = _parse_iso_dt(detail.get("dateEnd") or detail.get("dateBegin"))
                 event_age_days = (ref_now - event_end_dt).total_seconds() / 86400.0 if event_end_dt else 0.0
@@ -694,6 +803,14 @@ def process_event(
         return result
 
     if full_archive and not dry_run:
+        if archive_path.is_file():
+            existing_pgn = archive_path.read_text(encoding="utf-8", errors="replace")
+            pgn_issues = check_pgn_move_prefix_regression(existing_pgn, pgn)
+            if pgn_issues:
+                result["status"] = "error"
+                result["error"] = f"PGN_MOVE_DIVERGENCE: {pgn_issues[0]}"
+                print(f"tnr{tournament_id}: R20 拦截棋谱改写/截断：{pgn_issues[0]}", file=sys.stderr, flush=True)
+                return result
         archive_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = archive_path.with_name(f".{archive_path.name}.tmp")
         tmp.write_text(pgn.rstrip("\n") + "\n", encoding="utf-8")

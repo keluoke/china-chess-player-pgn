@@ -501,6 +501,68 @@ def now_iso() -> str:
 # --- page fetch --------------------------------------------------------------
 
 
+def _extract_details_form(html_text: str, base_url: str) -> tuple[str, dict[str, str], str] | None:
+    """Extract ASP.NET action URL, hidden fields, and cb_alleDetails submit label."""
+    if not re.search(r'name=["\']cb_alleDetails["\']', html_text, re.I):
+        return None
+    from html import unescape as _html_unescape
+    from sync_static_pgn import FormParser
+    parser = FormParser()
+    parser.feed(html_text)
+    action_url = urllib.parse.urljoin(base_url, parser.action or "")
+    fields = dict(parser.fields)
+    if not fields.get("__VIEWSTATE") and not action_url:
+        return None
+    m_btn = re.search(r'<input\b[^>]*name=["\']cb_alleDetails["\'][^>]*value=["\']([^"\']*)["\']', html_text, re.I)
+    btn_val = _html_unescape(m_btn.group(1)) if m_btn else "Show tournament details"
+    return action_url or base_url, fields, btn_val
+
+
+def expand_tournament_details_body(
+    tournament_id: str,
+    html_text: str,
+    base_url: str,
+    timeout: float,
+    retries: int,
+) -> tuple[str, str] | None:
+    """POST cb_alleDetails to expand collapsed >5-day historical metadata (P2B-0A)."""
+    extracted = _extract_details_form(html_text, base_url)
+    if extracted is None:
+        return None
+    action_url, fields, btn_val = extracted
+    fields["cb_alleDetails"] = btn_val
+    body = urllib.parse.urlencode(fields).encode("utf-8")
+    request = urllib.request.Request(
+        action_url,
+        data=body,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Encoding": "identity",
+            "Referer": base_url,
+        },
+        method="POST",
+    )
+
+    def validate(raw: bytes, _headers: Any) -> None:
+        sample = raw[:20000].lower()
+        if b"<html" not in sample and b"<table" not in sample:
+            raise SourceHTTPError("SOURCE_UNEXPECTED_CONTENT_TYPE", f"tnr{tournament_id} 展开详情返回非 HTML。")
+
+    raw, final_url, headers = fetch_bytes(
+        request,
+        timeout=timeout,
+        retries=retries,
+        expected_types=("text/html", "application/xhtml+xml"),
+        validator=validate,
+    )
+    decoded = raw.decode(headers.get_content_charset() or "utf-8", errors="replace")
+    if len(decoded) < 200 or ("<h2" not in decoded.lower() and "<table" not in decoded.lower()):
+        return None
+    return decoded, final_url
+
+
 def fetch_page_body(tournament_id: str, art: int, round_no: int | None, timeout: float, retries: int) -> tuple[str, str]:
     url = page_url(tournament_id, art, round_no)
     request = urllib.request.Request(
@@ -1039,6 +1101,7 @@ class EventCollector:
         self.pages_expected = 0
         self.snapshots: list[dict[str, Any]] = []
         self.title = f"tnr{tournament_id}"
+        self._last_raw_html = ""
 
     def report(self, stage: str, **extra: Any) -> None:
         self.progress({
@@ -1083,6 +1146,7 @@ class EventCollector:
                 "sha256": entry["sha256"], "bytes": entry["bytes"],
                 "localPrivatePath": f"raw/chess-results/tnr{self.tid}/{kind}.html.gz",
             })
+        self._last_raw_html = body
         parser = parse_html(body, url)
         self.report("fetching", currentPage=kind)
         return parser, url, cached is not None
@@ -1152,9 +1216,10 @@ class EventCollector:
         # metadata contract.  PageStore persists it before parsing and a
         # network failure remains retryable rather than becoming a false
         # "no FIDE Event ID" verdict.
-        tournament_details_page, _tournament_details_url, _ = self.page(
+        tournament_details_page, tournament_details_url, details_cached = self.page(
             "tournament-details", TOURNAMENT_DETAILS_ART
         )
+        details_raw_html = self._last_raw_html
         self.pages_parsed += 3
         self.title = (
             standings_page.h2s[0] if standings_page.h2s
@@ -1165,6 +1230,90 @@ class EventCollector:
             tournament_details_page, players_page, standings_page
         )
         fide_event_id = extract_fide_event_id(tournament_details_page)
+        # P2B-0A: Historical (>5d) Chess-Results pages collapse metadata behind
+        # cb_alleDetails. Expand cleanly when fideEventID or dateBegin is hidden.
+        details_expanded_cached = self.store.load(self.tid, "tournament-details-expanded", None)
+        if details_expanded_cached is not None and (not fide_event_id or not date_begin):
+            exp_body, exp_url = details_expanded_cached
+            exp_parser = parse_html(exp_body, exp_url)
+            exp_fid = extract_fide_event_id(exp_parser)
+            exp_db, exp_de = extract_event_dates(exp_parser)
+            if exp_fid and not fide_event_id:
+                fide_event_id = exp_fid
+            if exp_db and not date_begin:
+                date_begin, date_end = exp_db, (exp_de or date_end)
+        elif (
+            not self.options.offline
+            and (not fide_event_id or not date_begin)
+            and re.search(r'name=["\']cb_alleDetails["\']', details_raw_html, re.I)
+        ):
+            def _try_expand_details(raw_html: str, req_url: str) -> tuple[str, str, str, str, str] | None:
+                if self.pages_fetched:
+                    time.sleep(self.options.delay)
+                with telemetry_scope(purpose="event-detail:tournament-details-expand", target_id=self.tid):
+                    expanded = expand_tournament_details_body(
+                        self.tid, raw_html, req_url,
+                        self.options.timeout, self.options.retries,
+                    )
+                if expanded is None:
+                    return None
+                exp_body, exp_url = expanded
+                exp_entry = self.store.save(
+                    self.tid, "tournament-details-expanded", exp_url, exp_body,
+                    request_url=req_url,
+                )
+                self.pages_fetched += 1
+                self.snapshots.append({
+                    "kind": "tournament-details-expanded", "url": exp_url,
+                    "sha256": exp_entry["sha256"], "bytes": exp_entry["bytes"],
+                    "localPrivatePath": f"raw/chess-results/tnr{self.tid}/tournament-details-expanded.html.gz",
+                })
+                exp_parser = parse_html(exp_body, exp_url)
+                exp_fid = extract_fide_event_id(exp_parser)
+                exp_db, exp_de = extract_event_dates(exp_parser)
+                return exp_body, exp_url, exp_fid, exp_db, exp_de
+
+            try:
+                exp_res = _try_expand_details(details_raw_html, tournament_details_url)
+                exp_fid = exp_res[2] if exp_res else ""
+                exp_db = exp_res[3] if exp_res else ""
+                exp_de = exp_res[4] if exp_res else ""
+                # If the cached details page had a stale ASP.NET __VIEWSTATE,
+                # fetch one fresh tournament-details page and retry expand once.
+                if details_cached and (not exp_res or (not exp_fid and not exp_db)):
+                    if self.pages_fetched:
+                        time.sleep(self.options.delay)
+                    fresh_req_url = page_url(self.tid, TOURNAMENT_DETAILS_ART, None)
+                    with telemetry_scope(purpose="event-detail:tournament-details-refresh", target_id=self.tid):
+                        fresh_body, fresh_url = fetch_page_body(
+                            self.tid, TOURNAMENT_DETAILS_ART, None,
+                            self.options.timeout, self.options.retries,
+                        )
+                    fresh_entry = self.store.save(
+                        self.tid, "tournament-details", fresh_url, fresh_body,
+                        request_url=fresh_req_url,
+                    )
+                    self.pages_fetched += 1
+                    self.snapshots.append({
+                        "kind": "tournament-details", "url": fresh_url,
+                        "sha256": fresh_entry["sha256"], "bytes": fresh_entry["bytes"],
+                        "localPrivatePath": f"raw/chess-results/tnr{self.tid}/tournament-details.html.gz",
+                    })
+                    if re.search(r'name=["\']cb_alleDetails["\']', fresh_body, re.I):
+                        exp_res = _try_expand_details(fresh_body, fresh_url)
+                        exp_fid = exp_res[2] if exp_res else ""
+                        exp_db = exp_res[3] if exp_res else ""
+                        exp_de = exp_res[4] if exp_res else ""
+                    else:
+                        fp = parse_html(fresh_body, fresh_url)
+                        exp_fid = extract_fide_event_id(fp)
+                        exp_db, exp_de = extract_event_dates(fp)
+                if exp_fid:
+                    fide_event_id = exp_fid
+                if exp_db and not date_begin:
+                    date_begin, date_end = exp_db, (exp_de or date_end)
+            except SourceHTTPError as exp_exc:
+                print(f"WARNING: tnr{self.tid} cb_alleDetails 展开失败（保留未展开页）：{exp_exc}", file=sys.stderr)
 
         # 4. rounds: heading + page links + queue metadata cross-validation.
         rounds, round_candidates = discover_rounds(
@@ -1297,8 +1446,116 @@ _MERGE_VOLATILE_KEYS = {"fetchedAt", "evidence", "sourceSnapshots", "releasePoli
 _MERGE_LIST_KEYS = ("players", "standings", "rounds")
 
 
+def _normalize_comparable_url(url: Any) -> Any:
+    """Normalize only verified Chess-Results mirror nodes and volatile SNode (R22)."""
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return url
+    host = (parsed.hostname or "").lower()
+    if not re.fullmatch(r"(?:s[1-9]\.)?chess-results\.com", host):
+        return url
+    norm_host = "chess-results.com"
+    q_pairs = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() != "snode"
+    ]
+    netloc = f"{norm_host}:{parsed.port}" if parsed.port else norm_host
+    return urllib.parse.urlunparse((
+        parsed.scheme.lower(),
+        netloc,
+        parsed.path,
+        parsed.params,
+        urllib.parse.urlencode(q_pairs),
+        parsed.fragment,
+    ))
+
+
 def _merge_comparable(payload: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in payload.items() if k not in _MERGE_VOLATILE_KEYS}
+    comp: dict[str, Any] = {}
+    for k, v in payload.items():
+        if k in _MERGE_VOLATILE_KEYS:
+            continue
+        if k == "sourceRefs" and isinstance(v, list):
+            comp[k] = [
+                {**ref, "url": _normalize_comparable_url(ref.get("url"))} if isinstance(ref, dict) else ref
+                for ref in v
+            ]
+        elif k == "rounds" and isinstance(v, list):
+            comp[k] = [
+                {**rnd, "sourceURL": _normalize_comparable_url(rnd.get("sourceURL"))} if isinstance(rnd, dict) else rnd
+                for rnd in v
+            ]
+        else:
+            comp[k] = v
+    return comp
+
+
+def _canonical_event_sha256(payload: dict[str, Any]) -> str:
+    raw = json.dumps(_merge_comparable(payload), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _norm_decided_result(value: Any) -> str:
+    text = re.sub(r"\s+", "", str(value or "").strip()).replace("½", "1/2").lower()
+    if text in {"+:-", "+-", "+"}:
+        return "+-"
+    if text in {"-:+", "-+", "-"}:
+        return "-+"
+    return text
+
+
+def _diff_identity_key(diff: dict[str, Any]) -> tuple[str, str]:
+    kind = str(diff.get("kind") or "")
+    if "playerNo" in diff:
+        return (kind, f"p:{diff['playerNo']}")
+    if "round" in diff and "pair" in diff:
+        return (kind, f"r{diff['round']}:{','.join(map(str, diff['pair']))}")
+    if "round" in diff:
+        return (kind, f"r{diff['round']}")
+    return (kind, "")
+
+
+def _validate_reviewed_revision(
+    existing: dict[str, Any],
+    regressions: list[dict[str, Any]],
+    reviewed_revision: dict[str, Any],
+) -> None:
+    """Validate scoped reviewed-revision proof against baseline and exact diffs (R20)."""
+    req_tid = clean(str(reviewed_revision.get("tournamentID") or ""))
+    ex_tid = clean(str(existing.get("tournamentID") or ""))
+    if not req_tid or req_tid != ex_tid:
+        raise EventCaptureError("REVIEWED_REVISION_INVALID", f"修订证明赛事 ID 不匹配：{req_tid!r} != {ex_tid!r}", failed_page="merge", structural=True)
+    if not clean(str(reviewed_revision.get("reason") or "")) or not clean(str(reviewed_revision.get("reviewedBy") or "")):
+        raise EventCaptureError("REVIEWED_REVISION_INVALID", "修订证明缺少 reason 或 reviewedBy。", failed_page="merge", structural=True)
+    expected_sha = clean(str(reviewed_revision.get("baselineSha256") or "")).lower()
+    actual_sha = _canonical_event_sha256(existing)
+    if not expected_sha or expected_sha != actual_sha:
+        raise EventCaptureError(
+            "REVIEWED_REVISION_BASELINE_DRIFT",
+            f"修订证明基线 SHA 已漂移（expected={expected_sha[:12]}, actual={actual_sha[:12]}）。",
+            failed_page="merge",
+            structural=True,
+        )
+    approved = reviewed_revision.get("approvedDiffs")
+    if not isinstance(approved, list) or not approved:
+        raise EventCaptureError("REVIEWED_REVISION_INVALID", "修订证明缺少 approvedDiffs 列表。", failed_page="merge", structural=True)
+    approved_keys = {
+        (str(item.get("kind") or ""), str(item.get("key") or ""))
+        for item in approved
+        if isinstance(item, dict)
+    }
+    unapproved = [d for d in regressions if _diff_identity_key(d) not in approved_keys]
+    if unapproved:
+        raise EventCaptureError(
+            "REVIEWED_REVISION_EXTRA_DIFF",
+            f"存在未获批准的额外差异（{len(unapproved)} 项，首项：{unapproved[0]}）。",
+            failed_page="merge",
+            structural=True,
+        )
 
 
 def _is_decided_result(value: Any) -> bool:
@@ -1331,8 +1588,11 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
             continue
         efid = re.sub(r"\D", "", str(ep.get("fideID") or ""))
         ffid = re.sub(r"\D", "", str(fp.get("fideID") or ""))
-        if re.fullmatch(r"\d{5,10}", efid) and not ffid:
-            regressions.append({"kind": "fide-id-lost", "playerNo": pno, "existing": efid})
+        if re.fullmatch(r"\d{5,10}", efid):
+            if not ffid:
+                regressions.append({"kind": "fide-id-lost", "playerNo": pno, "existing": efid})
+            elif ffid != efid:
+                regressions.append({"kind": "fide-id-changed", "playerNo": pno, "existing": efid, "fresh": ffid})
             if len(regressions) >= 20:
                 return regressions
     # 2. Standings shrinkage
@@ -1346,8 +1606,11 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
     # 3. FIDE Event ID loss
     ex_fev = clean(str(existing.get("fideEventID") or ""))
     fr_fev = clean(str(fresh.get("fideEventID") or ""))
-    if ex_fev and not fr_fev:
-        regressions.append({"kind": "fide-event-id-lost", "existing": ex_fev})
+    if ex_fev:
+        if not fr_fev:
+            regressions.append({"kind": "fide-event-id-lost", "existing": ex_fev})
+        elif fr_fev != ex_fev:
+            regressions.append({"kind": "fide-event-id-changed", "existing": ex_fev, "fresh": fr_fev})
     # 4. Rounds / pairings / decided results / PGN loss
     ex_rounds = {int(r["round"]): r for r in (existing.get("rounds") or []) if str(r.get("round", "")).isdigit()}
     fr_rounds = {int(r["round"]): r for r in (fresh.get("rounds") or []) if str(r.get("round", "")).isdigit()}
@@ -1376,12 +1639,46 @@ def check_event_regression(existing: dict[str, Any], fresh: dict[str, Any]) -> l
             fpair = fp_map.get(pk)
             if not fpair:
                 continue
-            if _is_decided_result(epair.get("result")) and not _is_decided_result(fpair.get("result")):
-                regressions.append({"kind": "result-downgrade", "round": rno, "pair": list(pk), "existing": epair.get("result"), "fresh": fpair.get("result")})
+            eres = epair.get("result")
+            fres = fpair.get("result")
+            if _is_decided_result(eres):
+                if not _is_decided_result(fres):
+                    regressions.append({"kind": "result-downgrade", "round": rno, "pair": list(pk), "existing": eres, "fresh": fres})
+                elif _norm_decided_result(eres) != _norm_decided_result(fres):
+                    regressions.append({"kind": "result-reversed-or-changed", "round": rno, "pair": list(pk), "existing": eres, "fresh": fres})
+            eb = clean(str(epair.get("board") or ""))
+            fb = clean(str(fpair.get("board") or ""))
+            if eb and fb and eb != fb:
+                regressions.append({"kind": "board-changed", "round": rno, "pair": list(pk), "existing": eb, "fresh": fb})
             if (bool(epair.get("hasPGN")) and not bool(fpair.get("hasPGN"))) or (
                 clean(epair.get("pgnURL") or "") and not clean(fpair.get("pgnURL") or "")
             ):
                 regressions.append({"kind": "pgn-link-lost", "round": rno, "pair": list(pk)})
+            if len(regressions) >= 20:
+                return regressions
+        # Single-player / bye records (allow valid single -> two-player fill in same round)
+        fresh_two_players = {pno for pk in fp_map for pno in pk}
+
+        def _single_key(pair: dict[str, Any]) -> str | None:
+            w = str((pair.get("white") or {}).get("playerNo") or "")
+            b = str((pair.get("black") or {}).get("playerNo") or "")
+            if bool(w) ^ bool(b):
+                return w or b
+            return None
+
+        ex_singles = {sk: p for p in ep_list if (sk := _single_key(p))}
+        fr_singles = {sk: p for p in fp_list if (sk := _single_key(p))}
+        for sk, epair in sorted(ex_singles.items()):
+            fpair = fr_singles.get(sk)
+            if fpair is None:
+                if sk in fresh_two_players:
+                    continue  # valid single -> two-player pairing transition
+                regressions.append({"kind": "single-player-record-missing-or-replaced", "round": rno, "playerNo": sk})
+            else:
+                eres = epair.get("result")
+                fres = fpair.get("result")
+                if _is_decided_result(eres) and _norm_decided_result(eres) != _norm_decided_result(fres):
+                    regressions.append({"kind": "single-player-record-missing-or-replaced", "round": rno, "playerNo": sk, "existing": eres, "fresh": fres})
             if len(regressions) >= 20:
                 return regressions
     return regressions
@@ -1392,6 +1689,7 @@ def merge_event_payload(
     fresh: dict[str, Any],
     *,
     allow_reviewed_revision: bool = False,
+    reviewed_revision: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Merge a freshly cleaned capture with the already-published copy.
 
@@ -1411,9 +1709,11 @@ def merge_event_payload(
         if key in _MERGE_LIST_KEYS and not value and existing.get(key):
             continue  # keep the fuller published collection
         merged[key] = value
-    if not allow_reviewed_revision:
-        regressions = check_event_regression(existing, merged)
-        if regressions:
+    regressions = check_event_regression(existing, merged)
+    if regressions:
+        if reviewed_revision is not None:
+            _validate_reviewed_revision(existing, regressions, reviewed_revision)
+        elif not allow_reviewed_revision:
             raise EventCaptureError(
                 "EVENT_DATA_REGRESSION",
                 f"拒绝覆盖更完整已发布赛事数据（{len(regressions)} 项退化，首项：{regressions[0]}）。",
@@ -1510,13 +1810,20 @@ def should_skip_target(entry: dict[str, Any], refresh_days: int) -> str:
     return ""
 
 
-def queue_item_skip_reason(item: dict[str, Any], today: dt.date | None = None) -> str:
+def queue_item_skip_reason(
+    item: dict[str, Any],
+    today: dt.date | None = None,
+    *,
+    capture_entry: dict[str, Any] | None = None,
+    evidence_hint: dict[str, Any] | None = None,
+) -> str:
     """Return a queue-only schedule gate without affecting explicit TNR runs.
 
-    Player discovery records ``date`` as the event end date. Reviewed queue
-    rows may use the more explicit end-date field names. Unknown or malformed
-    dates remain eligible so a metadata defect cannot starve a real event.
+    R19: Ongoing events whose start date has arrived (or that already have
+    observed rounds without a conflicting future start date) are NOT skipped
+    merely because ``dateEnd`` is still in the future.
     """
+    ref_today = today or dt.date.today()
     value = clean(item.get("dateEnd") or item.get("endDate") or item.get("date"))
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         return ""
@@ -1524,7 +1831,25 @@ def queue_item_skip_reason(item: dict[str, Any], today: dt.date | None = None) -
         event_end = dt.date.fromisoformat(value)
     except ValueError:
         return ""
-    return "event-not-due" if event_end > (today or dt.date.today()) else ""
+    if event_end <= ref_today:
+        return ""
+    cap = capture_entry or {}
+    hint = evidence_hint or {}
+    start_raw = clean(str(cap.get("dateBegin") or hint.get("dateBegin") or item.get("dateBegin") or ""))
+    start_date: dt.date | None = None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", start_raw[:10]):
+        try:
+            start_date = dt.date.fromisoformat(start_raw[:10])
+        except ValueError:
+            start_date = None
+    observed_rounds = int(cap.get("rounds") or 0) or int(hint.get("observedRounds") or 0)
+    if start_date is not None and start_date > ref_today:
+        return "calendar-conflict" if observed_rounds > 0 else "event-not-due"
+    if start_date is not None and start_date <= ref_today:
+        return ""
+    if observed_rounds > 0:
+        return ""
+    return "event-not-due"
 
 
 def queue_targets(limit: int, refresh_days: int) -> list[str]:
@@ -1590,7 +1915,9 @@ def record_target_result(
             "capturedAt": payload.get("fetchedAt") or now_iso(),
             "players": len(payload.get("players", [])),
             "rounds": len(payload.get("rounds", [])),
+            "plannedRounds": int(payload.get("roundCount") or 0) or None,
             "standings": len(payload.get("standings", [])),
+            "dateBegin": payload.get("dateBegin"),
             "dateEnd": payload.get("dateEnd"),
             "format": payload.get("format"),
             "releasePolicy": payload.get("releasePolicy") or chess_results_release_policy(),
@@ -1655,9 +1982,14 @@ def main() -> int:
     parser.add_argument("--max-rounds", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
+        "--reviewed-revision-file",
+        type=pathlib.Path,
+        help="R20 人工核验修订证明 JSON（须含 tournamentID/baselineSha256/approvedDiffs/reason/reviewedBy，仅限单场）",
+    )
+    parser.add_argument(
         "--allow-reviewed-revision",
         action="store_true",
-        help="显式允许经人工核验的赛事撤赛/更正覆盖更完整已发布副本（R15 门禁逃生口）",
+        help="已废弃：无 --reviewed-revision-file 证明文件时一律拒绝（R20）",
     )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check-updates", action="store_true", help="检查源站最新页面，不复用旧页")
@@ -1703,6 +2035,13 @@ def main() -> int:
     if args.force_source and args.replay:
         raise SystemExit("--force-source 与 --replay 不能同时使用")
     publish = args.publish or args.authorized_publication
+    if args.allow_reviewed_revision and not args.reviewed_revision_file:
+        raise SystemExit("REVIEWED_REVISION_PROOF_REQUIRED: 必须提供 --reviewed-revision-file 证明 JSON，禁止使用裸 --allow-reviewed-revision。")
+    reviewed_revision_payload: dict[str, Any] | None = None
+    if args.reviewed_revision_file:
+        reviewed_revision_payload = json.loads(args.reviewed_revision_file.read_text(encoding="utf-8"))
+        if not isinstance(reviewed_revision_payload, dict):
+            raise SystemExit("REVIEWED_REVISION_INVALID: 修订证明 JSON 必须是对象。")
     if args.from_queue > 10:
         raise SystemExit("单次赛事队列最多 10 个目标；请拆分运行以保护访问预算。")
     if args.pgn_only and (not publish or args.from_queue):
@@ -1731,6 +2070,8 @@ def main() -> int:
     queued_ids = queue_targets(args.from_queue, args.refresh_days) if args.from_queue > 0 else []
     ids = [tournament_id(value) for value in [*args.targets, *args.tournament_id, *queued_ids]]
     ids = list(dict.fromkeys(value for value in ids if value))
+    if reviewed_revision_payload is not None and len(ids) > 1:
+        raise SystemExit("REVIEWED_REVISION_BATCH_FORBIDDEN: 修订证明仅允许用于单场目标，禁止批量使用。")
     if not ids:
         if args.from_queue > 0:
             print(json.dumps({
@@ -1910,7 +2251,7 @@ def main() -> int:
                             published_payload, changed = merge_event_payload(
                                 existing,
                                 payload,
-                                allow_reviewed_revision=args.allow_reviewed_revision,
+                                reviewed_revision=reviewed_revision_payload,
                             )
                         except EventCaptureError as reg_err:
                             diag_dir = private_root / "diagnostics"
