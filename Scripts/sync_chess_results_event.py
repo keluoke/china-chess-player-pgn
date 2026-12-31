@@ -32,6 +32,7 @@ from html.parser import HTMLParser
 from typing import Any, Callable
 
 from apply_aliases_to_registry import sanitize_person_name
+from audit_parser_replay import assess_target_evidence
 from evidence_store import EvidenceStore
 from fetch_event_pgn import (
     EVENT_ATTEMPT_ROOT,
@@ -119,6 +120,7 @@ class TableParser(HTMLParser):
         self.base_url = base_url
         self.tables: list[list[list[Cell]]] = []
         self.h2s: list[str] = []
+        self.h3s: list[str] = []
         self.links: list[str] = []
         self.text_parts: list[str] = []
         self._table: list[list[Cell]] | None = None
@@ -126,6 +128,7 @@ class TableParser(HTMLParser):
         self._cell_text: list[str] | None = None
         self._cell_links: list[str] = []
         self._h2: list[str] | None = None
+        self._h3: list[str] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {key.lower(): value or "" for key, value in attrs}
@@ -143,6 +146,8 @@ class TableParser(HTMLParser):
                 self._cell_links.append(absolute)
         elif tag == "h2":
             self._h2 = []
+        elif tag == "h3":
+            self._h3 = []
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"td", "th"} and self._cell_text is not None and self._row is not None:
@@ -162,6 +167,11 @@ class TableParser(HTMLParser):
             if value:
                 self.h2s.append(value)
             self._h2 = None
+        elif tag == "h3" and self._h3 is not None:
+            value = clean(" ".join(self._h3))
+            if value:
+                self.h3s.append(value)
+            self._h3 = None
 
     def handle_data(self, data: str) -> None:
         if clean(data):
@@ -170,6 +180,8 @@ class TableParser(HTMLParser):
             self._cell_text.append(data)
         if self._h2 is not None:
             self._h2.append(data)
+        if self._h3 is not None:
+            self._h3.append(data)
 
 
 def parse_html(body: str, base_url: str) -> TableParser:
@@ -1055,10 +1067,11 @@ def _round_page_matches_request(parser: TableParser, tid: str, round_no: int, ur
     url_l = (url or "").lower()
     if tid and f"tnr{tid}" not in url_l and not any(f"tnr{tid}" in (lnk or "").lower() for lnk in parser.links):
         return False, "wrong-tournament-or-home-redirect"
-    # If the page explicitly announces a round number in headings, enforce it.
+    # If the page explicitly announces a round number in h2/h3 headings (excluding
+    # "Round X/Y" progress ratios), enforce it.
     explicit_rds: set[int] = set()
-    for h in parser.h2s:
-        for m in re.finditer(r"(?:pairings?(?:/results)?|results?|round|runde|rd\.?)\s*(?:for\s+)?(?:round\s*)?(\d{1,2})\b", h, re.I):
+    for h in (*parser.h2s, *parser.h3s):
+        for m in re.finditer(r"\b(?:round|runde|rd\.?)\s*(\d{1,2})\b(?!\s*/\s*\d)", h, re.I):
             explicit_rds.add(int(m.group(1)))
     if explicit_rds and round_no not in explicit_rds:
         return False, f"round-mismatch:expected={round_no},seen={sorted(explicit_rds)}"
@@ -2398,14 +2411,30 @@ def main() -> int:
             extra_roots.append(pathlib.Path(previous_root) / "raw" / "chess-results")
         parser_backfill = bool(getattr(args, "parser_backfill", False))
         # R30: NEVER auto-switch to offline mode just because capture-state has
-        # a stale runPrivateRoot string! Only explicit --replay runs offline.
-        offline = bool(args.replay)
+        # a stale runPrivateRoot string! Auto-replay offline ONLY when canonical
+        # assess_target_evidence() verifies every required local page exists.
         default_state = (local_state_root() / "chess-results" / "capture-state.json").resolve()
         ev_root = (
             local_state_root() / "evidence-store"
             if CAPTURE_STATE.resolve() == default_state
             else CAPTURE_STATE.resolve().parent / "evidence-store"
         )
+        parser_upgrade = bool(
+            entry
+            and entry.get("status") == "complete"
+            and entry.get("parserVersion") != PARSER_VERSION
+            and not args.force_source
+            and not args.check_updates
+            and not parser_backfill
+            and not args.replay
+        )
+        auto_parser_replay = False
+        if parser_upgrade and previous_root:
+            prev_path = pathlib.Path(previous_root)
+            if prev_path.is_dir():
+                ev_check = assess_target_evidence(tid, entry, prev_path.parent, ev_root)
+                auto_parser_replay = ev_check.get("classification") == "complete-replayable"
+        offline = bool(args.replay or auto_parser_replay)
         ev_store = EvidenceStore(ev_root) if not args.dry_run else None
         max_age = cache_max_age(entry)
         initial_retention = "live-intermediate" if max_age is not None or not entry.get("dateEnd") else "final-event"
@@ -2445,6 +2474,7 @@ def main() -> int:
                 and not args.force_source
                 and tid not in queued_ids
                 and not args.replay
+                and not auto_parser_replay
             ):
                 payload = json.loads(reusable_output.read_text(encoding="utf-8"))
                 if publish:

@@ -49,6 +49,35 @@ class R27RoundEvidenceTests(unittest.TestCase):
         self.assertFalse(ok_home)
         self.assertEqual(reason, "wrong-tournament-or-home-redirect")
 
+    def test_round_heading_h3_mismatch_and_ratio_heading_allowed(self) -> None:
+        r1 = sce.parse_html(
+            "<html><body><h2>Event</h2><h3>Pairings/Results</h3><h3>Round 1</h3></body></html>",
+            "https://chess-results.com/tnr1501582.aspx?art=2&rd=1",
+        )
+        ok_bad, reason = sce._round_page_matches_request(
+            r1, "1501582", 7, "https://chess-results.com/tnr1501582.aspx?art=2&rd=7",
+        )
+        self.assertFalse(ok_bad)
+        self.assertEqual(reason, "round-mismatch:expected=7,seen=[1]")
+
+        r7 = sce.parse_html(
+            "<html><body><h2>Event</h2><h3>Round 7 on 2026/08/25</h3></body></html>",
+            "https://chess-results.com/tnr1501582.aspx?art=2&rd=7",
+        )
+        self.assertEqual(
+            sce._round_page_matches_request(r7, "1501582", 7, "https://chess-results.com/tnr1501582.aspx?art=2&rd=7"),
+            (True, ""),
+        )
+
+        ratio = sce.parse_html(
+            "<html><body><h2>Synthetic Open</h2><h2>Round 1/2</h2></body></html>",
+            "https://chess-results.com/tnr999001.aspx?art=2&rd=2",
+        )
+        self.assertEqual(
+            sce._round_page_matches_request(ratio, "999001", 2, "https://chess-results.com/tnr999001.aspx?art=2&rd=2"),
+            (True, ""),
+        )
+
     def test_audit_round_gaps_distinguishes_verified_unplayed_and_ongoing(self) -> None:
         pub = [
             {"tournamentID": "1001", "detailStatus": "published", "rounds": 6, "displayName": "Done"},
@@ -142,7 +171,10 @@ class R31CircuitAndOngoingCadenceTests(unittest.TestCase):
             bf = pathlib.Path(tmp) / "budget.json"
             bf.write_text(json.dumps({"schemaVersion": 1, "campaign": "val", "maxRequests": 5, "used": 1}), encoding="utf-8")
             with mock.patch.dict(os.environ, {"CHINA_CHESS_MAINTAINER_LOCAL": "1", "CHINA_CHESS_RUN_CLASS": "validation", "CHINA_CHESS_BUDGET_FILE": str(bf), "CHINA_CHESS_BUDGET_MAX": "5"}):
-                with mock.patch.object(source_http, "_check_circuit_open", side_effect=source_http.SourceHTTPError("SOURCE_CIRCUIT_OPEN", "open")):
+                with (
+                    mock.patch.object(source_http, "require_local_collector", return_value=None),
+                    mock.patch.object(source_http, "_check_circuit_open", side_effect=source_http.SourceHTTPError("SOURCE_CIRCUIT_OPEN", "open")),
+                ):
                     with self.assertRaises(source_http.SourceHTTPError) as ctx:
                         source_http.fetch_bytes("https://chess-results.com/tnr1.aspx", retries=0)
                 self.assertEqual(ctx.exception.code, "SOURCE_CIRCUIT_OPEN")
