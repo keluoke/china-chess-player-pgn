@@ -797,10 +797,14 @@ def event_report(
             1 for pno, sc in st_pts.items()
             if sc is not None and calc_pts.get(pno, 0.0) > sc + 1e-6
         )
+    # Note: legacy reviewed historical score exceptions (e.g. tnr759984, -1 penalty)
+    # are governed by .github/maintenance/quality.py::EXCEPTIONS. They stay visible
+    # in gates.standings.scoreMismatches; standings-lagging downgrades resultsStatus
+    # when roundEvidence reports lag or standingsThroughRound < max_captured_round.
+    # (Every R35+ capture/replay populates roundEvidence.standingsLagging directly.)
     standings_lagging = bool(
         re_ev.get("standingsLagging")
         or (st_through is not None and max_captured_round > st_through)
-        or score_mismatches > 0
     )
 
     gates = {

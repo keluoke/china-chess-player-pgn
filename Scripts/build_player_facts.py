@@ -196,41 +196,6 @@ def detail_contexts(
             or re_ev.get("standingsLagging")
             or (st_through is not None and str(st_through).isdigit() and max_rnd > int(st_through))
         )
-        if not st_lagging and standings and (payload.get("rounds") or []):
-            def _pt(val: Any) -> float | None:
-                t = str(val or "").strip().replace("½", ".5").replace(",", ".").replace(" ", "")
-                if not t:
-                    return None
-                if t.startswith("."):
-                    t = "0" + t
-                try:
-                    return float(t)
-                except ValueError:
-                    return None
-            st_pts = {pno: _pt(row.get("score")) for pno, row in standings.items()}
-            calc_pts: dict[str, float] = {pno: 0.0 for pno in st_pts}
-            for rrow in payload.get("rounds") or []:
-                for pr in rrow.get("pairings") or []:
-                    wn = clean((pr.get("white") or {}).get("playerNo"))
-                    bn = clean((pr.get("black") or {}).get("playerNo"))
-                    rr = str(pr.get("result") or "").strip()
-                    nr = re.sub(r"\s+", "", rr).replace("½", "1/2").lower()
-                    if bool(wn) ^ bool(bn):
-                        sv = _pt(rr)
-                        tn = wn or bn
-                        if sv is not None and tn in calc_pts:
-                            calc_pts[tn] += sv
-                    elif nr in {"1-0", "+-", "+:-"} and wn in calc_pts:
-                        calc_pts[wn] += 1.0
-                    elif nr in {"0-1", "-+", "-:+"} and bn in calc_pts:
-                        calc_pts[bn] += 1.0
-                    elif nr in {"1/2-1/2", "0.5-0.5"}:
-                        if wn in calc_pts:
-                            calc_pts[wn] += 0.5
-                        if bn in calc_pts:
-                            calc_pts[bn] += 0.5
-            if any(sc is not None and calc_pts.get(pno, 0.0) > sc + 1e-6 for pno, sc in st_pts.items()):
-                st_lagging = True
         for player_no in sorted(set(roster) | set(standings), key=lambda value: (len(value), value)):
             merged = {**standings.get(player_no, {}), **roster.get(player_no, {})}
             # Rank/score are result facts and therefore come from standings.
