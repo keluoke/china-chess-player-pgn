@@ -12,9 +12,11 @@ manifests themselves.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
+import re
 import sys
 from typing import Any
 
@@ -282,6 +284,35 @@ def event_catalog_gaps() -> list[str]:
     return event_catalog_detail_issues()
 
 
+def asset_version_errors() -> list[str]:
+    """R51: Ensure entry HTML/JS ?v=<sha10> query strings match current JS contents."""
+    errors: list[str] = []
+
+    def sha10(rel: str) -> str:
+        return hashlib.sha256((DOCS / rel).read_bytes()).hexdigest()[:10]
+
+    checks = [
+        (DOCS / "index.html", r'/archive-entry\.js\?v=([0-9a-f]{10})', "archive-entry.js"),
+        (DOCS / "master-series.html", r'/archive-entry\.js\?v=([0-9a-f]{10})', "archive-entry.js"),
+        (ROOT / "Scripts/build_seo_pages.py", r'/archive-entry\.js\?v=([0-9a-f]{10})', "archive-entry.js"),
+        (DOCS / "archive-entry.js", r'/app\.js\?v=([0-9a-f]{10})', "app.js"),
+        (DOCS / "archive-entry.js", r'/master-series\.js\?v=([0-9a-f]{10})', "master-series.js"),
+        (DOCS / "archive-entry.js", r'\./archive\.js\?v=([0-9a-f]{10})', "archive.js"),
+        (DOCS / "app.js", r'\./data-status\.js\?v=([0-9a-f]{10})', "data-status.js"),
+    ]
+    for src, pattern, target in checks:
+        if not src.is_file() or not (DOCS / target).is_file():
+            continue
+        text = src.read_text(encoding="utf-8")
+        match = re.search(pattern, text)
+        expected = sha10(target)
+        if not match:
+            errors.append(f"{src.relative_to(ROOT)}: missing content-hash ?v= for {target} (expected {expected})")
+        elif match.group(1) != expected:
+            errors.append(f"{src.relative_to(ROOT)}: stale ?v={match.group(1)} for {target} (expected {expected})")
+    return errors
+
+
 def main() -> int:
     expected = os.environ.get("SNAPSHOT_ID", "").strip()
     missing = missing_required_paths()
@@ -320,6 +351,12 @@ def main() -> int:
     if coverage_errors:
         print("SNAPSHOT CONSISTENCY FAILED — canonical player fact coverage:", file=sys.stderr)
         for error in coverage_errors[:50]:
+            print(f"  - {error}", file=sys.stderr)
+        return 1
+    asset_errors = asset_version_errors()
+    if asset_errors:
+        print("SNAPSHOT CONSISTENCY FAILED — stale frontend asset versions:", file=sys.stderr)
+        for error in asset_errors:
             print(f"  - {error}", file=sys.stderr)
         return 1
     print(json.dumps({"ok": True, "snapshotId": reference, "manifests": len(found)}, ensure_ascii=False))

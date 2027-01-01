@@ -125,6 +125,22 @@ def group_row(event: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
         "pgnStatus": category,
         "pgnStatusLabel": (report.get("replayCoverage") or {}).get("label", STATUS_META[category]["label"]),
         "replayCoverage": report.get("replayCoverage"),
+        "eventStatus": report.get("eventStatus") or event.get("eventStatus"),
+        "standingsFinal": (
+            False
+            if event.get("standingsFinal") is False
+            or (report.get("eventStatus") or {}).get("standingsFinal") is False
+            else (True if report.get("eventStatus") or event.get("eventStatus") else None)
+        ),
+        "standingsThroughRound": (
+            (report.get("eventStatus") or {}).get("standingsThroughRound")
+            if (report.get("eventStatus") or {}).get("standingsThroughRound") is not None
+            else event.get("standingsThroughRound")
+        ),
+        "standingsLagging": bool(
+            report.get("resultsStatus") == "standings-lagging"
+            or event.get("standingsLagging")
+        ) if report else event.get("standingsLagging"),
         "playableGames": counts.get("playableArchivedGames"),
         "excludedGames": counts.get("excludedArchivedGames"),
         "archivedGames": archived,

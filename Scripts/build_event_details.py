@@ -159,8 +159,14 @@ def prepare_event_people(
     payload: dict[str, Any],
     names: dict[str, str],
     registry: dict[str, dict[str, Any]],
+    *,
+    tournament_id: str = "",
+    legacy_name_keys: set[tuple[str, str, str]] | None = None,
+    explicit_s_keys: set[tuple[str, str, str]] | None = None,
+    reviewed_links: set[tuple[str, str]] | None = None,
 ) -> None:
-    """A name-only match must never assign one FIDE ID to two roster slots or override federation conflicts (R44)."""
+    """A name-only match must never assign one FIDE ID to two roster slots, override federation conflicts, or bind new unconfirmed names (R44/R52)."""
+    tid = clean(tournament_id or payload.get("tournamentID"))
     people = [
         person for collection in ("players", "standings")
         for person in payload.get(collection, [])
@@ -171,36 +177,58 @@ def prepare_event_people(
         for key in ("white", "black")
         if isinstance(side := pairing.get(key), dict)
     )
-    candidates: list[tuple[dict[str, Any], str, str, bool]] = []
+    candidates: list[tuple[dict[str, Any], str, str, bool, bool]] = []
     slots: dict[str, set[str]] = defaultdict(set)
     explicit_slots: dict[str, set[str]] = defaultdict(set)
     for person in people:
         slot = clean(person.get("playerNo"))
-        explicit = clean(person.get("fideID"))
-        candidate = explicit or infer_fide_id(person, names)
+        raw_explicit = clean(person.get("fideID"))
+        if raw_explicit == "0":
+            raw_explicit = ""
+        # R52: Non-registry explicit FIDE ID must NEVER fall back to name matching.
+        non_registry_explicit = bool(raw_explicit and registry and raw_explicit not in registry)
+        explicit = raw_explicit if not non_registry_explicit else ""
+        candidate = explicit or ("" if non_registry_explicit else infer_fide_id(person, names))
         if candidate and slot:
             slots[candidate].add(slot)
             if explicit:
                 explicit_slots[candidate].add(slot)
-        candidates.append((person, candidate, slot, bool(explicit)))
-    for person, candidate, slot, explicit in candidates:
+        candidates.append((person, candidate, slot, bool(explicit), non_registry_explicit))
+    for person, candidate, slot, explicit, non_registry_explicit in candidates:
+        if non_registry_explicit:
+            person["fideIdSource"] = "blocked-non-registry-explicit-id"
+            minimize_public_location(person)
+            continue
         confirmed = explicit_slots.get(candidate, set())
         reg_row = registry.get(candidate, {}) if candidate else {}
         src_fed = clean(person.get("federation")).upper()
         reg_fed = clean(reg_row.get("federation")).upper()
         fed_conflict = bool(not explicit and src_fed and reg_fed and src_fed != reg_fed)
+        in_reviewed = bool(reviewed_links and candidate and tid and (candidate, tid) in reviewed_links)
+        in_legacy_a = bool(legacy_name_keys is not None and candidate and tid and (tid, slot, candidate) in legacy_name_keys)
+        name_allowed = (legacy_name_keys is None) or in_reviewed or in_legacy_a
         inferred_safe = (
             not fed_conflict
+            and name_allowed
             and (
                 len(slots.get(candidate, set())) <= 1
                 or (len(confirmed) == 1 and slot in confirmed)
             )
         )
         if explicit:
+            explicit_fed_conflict = bool(src_fed and reg_fed and src_fed != reg_fed)
+            in_legacy_s = bool(explicit_s_keys is not None and tid and (tid, slot, candidate) in explicit_s_keys)
+            if explicit_s_keys is not None and explicit_fed_conflict and not in_legacy_s and not in_reviewed:
+                person["fideIdSource"] = "blocked-explicit-federation-conflict"
+                person.pop("fideID", None)
+                minimize_public_location(person)
+                continue
             person["fideIdSource"] = "source-explicit"
+        elif candidate and not name_allowed:
+            person["fideIdSource"] = "blocked-unconfirmed-name-match"
         elif candidate and inferred_safe:
             person["fideID"] = candidate
-            person["fideIdSource"] = "inferred-unique-name"
+            person["fideIdSource"] = "reviewed-link" if in_reviewed else "inferred-unique-name"
         elif candidate and fed_conflict:
             person["fideIdSource"] = "blocked-federation-conflict"
         apply_registry_identity(person, registry)
@@ -331,6 +359,17 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
     mappings = mapping_index()
     names = name_index()
     registry = registry_index()
+    from build_player_facts import load_legacy_identity_baseline
+    legacy_name_keys, explicit_s_keys = load_legacy_identity_baseline(required=True)
+    reviewed_links: set[tuple[str, str]] = set()
+    links_path = ROOT / "data" / "manual" / "player-identity-links.csv"
+    if links_path.is_file():
+        with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
+            for lrow in csv.DictReader(lh):
+                lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
+                ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
+                if lfid and ltid and clean(lrow.get("status") or "confirmed").lower() in {"confirmed", "approved", "verified"}:
+                    reviewed_links.add((lfid, ltid))
     games, archive_games, game_fact_input = game_fact_lookups()
     completeness = completeness_index()
     manifest_events: list[dict[str, Any]] = []
@@ -364,7 +403,15 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
             payload["withheldRounds"] = len(payload.get("rounds", []))
             payload["rounds"] = []
             totals["withheldRoundEvents"] = totals.get("withheldRoundEvents", 0) + 1
-        prepare_event_people(payload, names, registry)
+        prepare_event_people(
+            payload,
+            names,
+            registry,
+            tournament_id=tid,
+            legacy_name_keys=legacy_name_keys,
+            explicit_s_keys=explicit_s_keys,
+            reviewed_links=reviewed_links,
+        )
         for round_row in payload.get("rounds", []):
             round_id = round_number(round_row.get("round"))
             for pairing in round_row.get("pairings", []):

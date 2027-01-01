@@ -422,6 +422,25 @@ def build_mapping_only_event(
         event["detailPath"] = detail.get("path")
         event["coverageScope"] = "domestic-full"
         event["standingCount"] = detail.get("standingCount")
+        if detail.get("roundsPendingVerification"):
+            event["roundsPendingVerification"] = True
+        if detail.get("pgnAvailability"):
+            event["pgnAvailability"] = detail.get("pgnAvailability")
+        if detail.get("pgnSourceStatus"):
+            event["pgnSourceStatus"] = detail.get("pgnSourceStatus")
+        if detail.get("eventComplete"):
+            event["eventComplete"] = True
+        event["replayCoverage"] = detail.get("replayCoverage")
+        if detail.get("eventStatus"):
+            event["eventStatus"] = detail.get("eventStatus")
+        if detail.get("standingsFinal") is False:
+            event["standingsFinal"] = False
+        if detail.get("standingsLagging"):
+            event["standingsLagging"] = True
+        if detail.get("standingsThroughRound") is not None:
+            event["standingsThroughRound"] = detail.get("standingsThroughRound")
+        if detail.get("playableComplete"):
+            event["playableComplete"] = True
     return event
 
 
@@ -913,6 +932,22 @@ def public_event(event: dict[str, Any], series: str, master_group: dict[str, str
         "eventComplete": event.get("eventComplete") or None,
         "playableComplete": event.get("playableComplete") or None,
         "replayCoverage": event.get("replayCoverage"),
+        "eventStatus": event.get("eventStatus") if event.get("detailPath") else None,
+        "standingsFinal": (
+            (False if event.get("standingsFinal") is False or (event.get("eventStatus") or {}).get("standingsFinal") is False else True)
+            if event.get("detailPath")
+            else None
+        ),
+        "standingsLagging": (
+            bool(event.get("standingsLagging") or (event.get("eventStatus") or {}).get("standingsCoverage") == "lagging")
+            if event.get("detailPath")
+            else None
+        ),
+        "standingsThroughRound": (
+            event.get("standingsThroughRound")
+            if event.get("standingsThroughRound") is not None
+            else (event.get("eventStatus") or {}).get("standingsThroughRound")
+        ) if event.get("detailPath") else None,
         "canonicalEventID": event.get("canonicalEventID"),
         "nameTranslationPending": not has_chinese_text(display_name) or None,
         "attribution": event.get("attribution"),

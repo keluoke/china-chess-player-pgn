@@ -72,7 +72,9 @@ def _validate_opening_snapshot(
             errors.append("blank-tid-in-poolPendingTids")
     if expected_snapshot_id:
         op_snap = op.get("liveSnapshotId") or op.get("snapshotId")
-        if op_snap and str(op_snap) != str(expected_snapshot_id):
+        if not op_snap or not str(op_snap).strip():
+            errors.append("missing-snapshotId")
+        elif str(op_snap).strip() != str(expected_snapshot_id).strip():
             errors.append(f"snapshot-mismatch:{op_snap}!={expected_snapshot_id}")
     return len(errors) == 0, errors, cap_dt, tids_list
 
@@ -250,11 +252,9 @@ def compute_throughput_baseline(
                 set_entered = sorted(cur_pending_tids - op_pending_tids)
                 set_removed = sorted(op_pending_tids - cur_pending_tids)
                 if transition_log_path and transition_log_path.is_file():
-                    tx_entered: set[str] = set()
-                    tx_redue: set[str] = set()
-                    tx_completed: set[str] = set()
-                    tx_removed: set[str] = set()
+                    raw_events: list[tuple[dt.datetime, int, int, dict[str, Any]]] = []
                     tx_errors: list[str] = []
+                    tx_anomalies: list[str] = []
                     for lineno, line in enumerate(transition_log_path.read_text(encoding="utf-8").splitlines(), 1):
                         s = line.strip()
                         if not s:
@@ -265,44 +265,106 @@ def compute_throughput_baseline(
                             tx_errors.append(f"bad-jsonl-line:{lineno}")
                             continue
                         ev_ts = _parse_iso(ev.get("ts"))
-                        if ev_ts is None or (cap_dt and ev_ts < cap_dt) or ev_ts > now:
+                        if ev_ts is None:
+                            tx_errors.append(f"invalid-ts-line:{lineno}")
                             continue
-                        tid_s = str(ev.get("tid") or "")
-                        kind = str(ev.get("kind") or "")
+                        if (cap_dt and ev_ts < cap_dt) or ev_ts > now:
+                            continue
+                        tid_s = str(ev.get("tid") or "").strip()
+                        kind = str(ev.get("kind") or "").strip()
                         if not tid_s:
                             tx_errors.append(f"missing-tid-line:{lineno}")
                             continue
-                        if kind == "first-eligible-entry":
-                            tx_entered.add(tid_s)
-                        elif kind == "re-due":
-                            tx_redue.add(tid_s)
-                        elif kind == "effective-completion":
-                            tx_completed.add(tid_s)
-                        elif kind == "quarantined-or-removed":
-                            tx_removed.add(tid_s)
-                        else:
+                        if kind not in {"first-eligible-entry", "re-due", "effective-completion", "quarantined-or-removed"}:
                             tx_errors.append(f"unknown-kind:{kind}")
-                    expected_closing = len(op_pending_tids) + len(tx_entered) + len(tx_redue) - len(tx_completed) - len(tx_removed)
-                    expected_set = (op_pending_tids | tx_entered | tx_redue) - tx_completed - tx_removed
-                    unexplained_entered = sorted(cur_pending_tids - expected_set)
-                    unexplained_exited = sorted(expected_set - cur_pending_tids)
+                            continue
+                        raw_cycle = ev.get("cycle", 1)
+                        try:
+                            cycle_int = int(raw_cycle)
+                        except (TypeError, ValueError):
+                            cycle_int = 1
+                        raw_events.append((ev_ts, cycle_int, lineno, ev))
+
+                    # R54: Sort chronologically by (ts, cycle, lineno), deduplicate identical
+                    # business events, and replay active-set state transitions step-by-step.
+                    raw_events.sort(key=lambda item: (item[0], item[1], item[2]))
+                    seen_event_ids: set[str] = set()
+                    deduped_count = 0
+                    active_set: set[str] = set(op_pending_tids)
+                    first_entries = 0
+                    re_dues = 0
+                    completions = 0
+                    removals = 0
+                    by_task_type: Counter[str] = Counter()
+                    by_trigger: Counter[str] = Counter()
+                    for ev_ts, cycle_int, _lineno, ev in raw_events:
+                        tid_s = str(ev.get("tid")).strip()
+                        kind = str(ev.get("kind")).strip()
+                        run_id_s = str(ev.get("runId") or "")
+                        event_id = str(ev.get("eventId") or f"{tid_s}|{cycle_int}|{kind}|{run_id_s}|{ev_ts.isoformat()}")
+                        if event_id in seen_event_ids:
+                            deduped_count += 1
+                            continue
+                        seen_event_ids.add(event_id)
+                        by_task_type[str(ev.get("taskType") or "unspecified")] += 1
+                        by_trigger[str(ev.get("trigger") or "unspecified")] += 1
+                        if kind == "first-eligible-entry":
+                            if tid_s in active_set:
+                                tx_anomalies.append(f"duplicate-active-entry:{tid_s}@cycle{cycle_int}")
+                            else:
+                                active_set.add(tid_s)
+                                first_entries += 1
+                        elif kind == "re-due":
+                            if tid_s in active_set:
+                                tx_anomalies.append(f"duplicate-active-redue:{tid_s}@cycle{cycle_int}")
+                            else:
+                                active_set.add(tid_s)
+                                re_dues += 1
+                        elif kind == "effective-completion":
+                            if tid_s not in active_set:
+                                tx_anomalies.append(f"exit-not-active-completion:{tid_s}@cycle{cycle_int}")
+                            else:
+                                active_set.remove(tid_s)
+                                completions += 1
+                        elif kind == "quarantined-or-removed":
+                            if tid_s not in active_set:
+                                tx_anomalies.append(f"exit-not-active-removed:{tid_s}@cycle{cycle_int}")
+                            else:
+                                active_set.remove(tid_s)
+                                removals += 1
+
+                    expected_closing = len(op_pending_tids) + first_entries + re_dues - completions - removals
+                    unexplained_entered = sorted(cur_pending_tids - active_set)
+                    unexplained_exited = sorted(active_set - cur_pending_tids)
                     unexplained_delta = closing_pending - expected_closing
-                    conserved = (not tx_errors) and unexplained_delta == 0 and not unexplained_entered and not unexplained_exited
+                    conserved = (
+                        (not tx_errors)
+                        and (not tx_anomalies)
+                        and len(active_set) == expected_closing == closing_pending
+                        and not unexplained_entered
+                        and not unexplained_exited
+                    )
                     opening_info = {
                         "openingStatus": "verified",
-                        "conservationBasis": "transition-log-verified",
+                        "conservationBasis": "chronological-cycle-replay-verified",
+                        "snapshotId": op.get("liveSnapshotId") or op.get("snapshotId"),
                         "capturedAt": op.get("capturedAt"),
                         "openingPending": len(op_pending_tids),
-                        "firstEligibleEntry": len(tx_entered),
-                        "reDue": len(tx_redue),
-                        "effectiveCompletion": len(tx_completed),
-                        "removedOrExited": len(tx_removed),
+                        "firstEligibleEntry": first_entries,
+                        "reDue": re_dues,
+                        "effectiveCompletion": completions,
+                        "removedOrExited": removals,
+                        "dedupedDuplicateEvents": deduped_count,
                         "expectedClosingPending": expected_closing,
+                        "replayedActiveClosing": len(active_set),
                         "closingPending": closing_pending,
                         "unexplainedDelta": unexplained_delta,
                         "unexplainedEnteredTids": unexplained_entered[:20],
                         "unexplainedExitedTids": unexplained_exited[:20],
                         "transitionErrors": tx_errors,
+                        "transitionAnomalies": tx_anomalies,
+                        "byTaskType": dict(by_task_type),
+                        "byTrigger": dict(by_trigger),
                         "conserved": conserved,
                     }
                 else:

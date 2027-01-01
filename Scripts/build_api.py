@@ -160,11 +160,13 @@ def main() -> int:
         catalog_event = public_catalog.get(tid)
         if not fide_id or not catalog_event:
             continue
+        standings_pending = bool(fact.get("standingsPending"))
         event_facts_by_player.setdefault(fide_id, []).append({
             "tournamentID": tid,
             "name": catalog_event.get("chineseName") or catalog_event.get("displayName") or catalog_event.get("name"),
             "date": catalog_event.get("date") or fact.get("date"),
-            "rank": fact.get("rank"),
+            "rank": None if standings_pending else fact.get("rank"),
+            **({"standingsPending": True, **({"standingsThroughRound": fact["standingsThroughRound"]} if fact.get("standingsThroughRound") is not None else {})} if standings_pending else {}),
         })
     game_counts: dict[str, int] = {}
     for fact in game_facts:

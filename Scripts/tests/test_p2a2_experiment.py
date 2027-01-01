@@ -25,20 +25,20 @@ class P2A2ExperimentTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("EXPERIMENT_NOT_AUTHORIZED", proc.stderr)
 
-    def test_isolated_verify_passes_all_r47_r49_assertions(self) -> None:
+    def test_isolated_verify_passes_all_r55_r57_assertions(self) -> None:
         rep = exp.run_isolated_verify()
         self.assertFalse(rep["liveAuthorized"])
         self.assertEqual(rep["networkRequests"], 0)
         self.assertEqual(rep["productionWrites"], 0)
-        self.assertTrue(rep["r47DoubleSendCharges2"])
-        self.assertTrue(rep["r47PreSendCacheReuseVerified"])
-        self.assertTrue(rep["r47MissingHistoryZeroCharge"])
-        self.assertTrue(rep["r47FailedResponseNotReused"])
-        self.assertTrue(rep["r48BorrowedReceiptRejected"])
-        self.assertTrue(rep["r48ControlledSReceiptAccepted"])
-        self.assertTrue(rep["r48ConfigDriftRaisesOnMissingMeta"])
-        self.assertTrue(rep["r48MonitoringUnavailableBlocks"])
-        self.assertTrue(rep["r48PersistentStopAndRecoveryAudit"])
+        self.assertTrue(rep["r55DoubleSendCharges2"])
+        self.assertTrue(rep["r55OrderInvariantCacheReuseWithObs"])
+        self.assertTrue(rep["r55ReservedUncertainNotCountedAsSent"])
+        self.assertTrue(rep["r55MonotonicFinalizeRejectsOverwrite"])
+        self.assertTrue(rep["r55Empty200NotCached"])
+        self.assertTrue(rep["r56FullFieldForgedReceiptRejected"])
+        self.assertTrue(rep["r56BaselinePairsPersistAcrossRestart"])
+        self.assertTrue(rep["r56OnTimeVsLateDistinguished"])
+        self.assertTrue(rep["r56ConfigDriftRaisesOnMissingMeta"])
         self.assertGreaterEqual(rep["networkGuardBlockedProbes"], 1)
 
     def test_shared_page_single_charge_refetch_circuit_budget_and_restart(self) -> None:
@@ -68,12 +68,19 @@ class P2A2ExperimentTests(unittest.TestCase):
             r5 = led2.record_request(batch_id="b3", arm="treatment", window_id="w4", page_key="p3", validity_bucket="d01", event_ts="2027-01-01T09:01:00+00:00")
             self.assertTrue(r5["blocked"])
             self.assertEqual(r5["reason"], "VISIT_BUDGET_EXHAUSTED")
-            # Duplicate receipt does NOT double-count; real physical sends charge 3 (R47)!
+            # Duplicate receipt does NOT double-count; real physical sends charge 3 (R55/R56)!
             led2.record_observation(tid="500", arm="treatment", window_id="w4", event_ts="2027-01-01T09:00:00+00:00", category="other", source_name="turnier")
+            verifier = exp.ReceiptVerifier(
+                deliveries={"run1": {
+                    "targetTids": ["500"], "snapshotId": "snap1",
+                    "ingestRunId": "i1", "rebuildRunId": "b1", "deployRunId": "d1",
+                    "onlineVerified": True, "dualDomainVerified": True,
+                }},
+                target_facts={"snap1": {("tnr:500", "8600001"): {"identityTier": "S", "identityEvidenceRef": "review:r56"}}},
+            )
             rcpt_kw = dict(
-                tid="500", fide_id="8600001", identity_tier="S", identity_evidence_ref="review:r48",
-                delivery_run_id="run1", target_tids=["500"], ingest_run_id="i1", rebuild_run_id="b1", deploy_run_id="d1",
-                snapshot_id="snap1", online_verified=True, dual_domain_verified=True, fact_delta_verified=True,
+                tid="500", fide_id="8600001", delivery_run_id="run1",
+                snapshot_id="snap1", verifier=verifier,
             )
             self.assertTrue(led2.record_verified_receipt(received_ts="2027-01-01T10:00:00+00:00", **rcpt_kw)["accepted"])
             self.assertFalse(led2.record_verified_receipt(received_ts="2027-01-01T10:05:00+00:00", **rcpt_kw)["accepted"])

@@ -165,7 +165,7 @@ class PublicNavigationTests(unittest.TestCase):
         self.assertIn('/data/index/event-details/*\n  Cache-Control: no-cache', headers)
         entry = (ROOT / "docs" / "archive-entry.js").read_text(encoding="utf-8")
         self.assertRegex(index, r'src="/archive-entry\.js\?v=[\w-]+"')
-        self.assertRegex(entry, r'/app\.js\?v=\d{8}[-\w]*')
+        self.assertRegex(entry, r'/app\.js\?v=(?:\d{8}[-\w]*|[0-9a-f]{10})')
         self.assertRegex(entry, r'import\("\./archive\.js\?v=[\w-]+"\)')
         self.assertIn('/archive-data/manifest.json\n  Cache-Control: no-cache', headers)
         self.assertIn('/archive-data/v/*\n  Cache-Control: public, max-age=31536000, immutable', headers)

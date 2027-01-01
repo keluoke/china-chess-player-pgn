@@ -400,11 +400,16 @@ def select_event_queue(
         else:
             reason = "ordinary-due"
         skipped["reasons"][tid] = reason
-        # Lower rank = higher priority; master=0, starved pgn-retry=0.5 (R45 anti-starvation,
-        # still obeys 2h ordinary cadence!), normal/ongoing/fresh pgn-retry=1, backfill=2.
+        # Lower rank = higher priority; R53 fixes priority inversion so active ongoing
+        # 6h events (0.25) are NEVER starved by overdue pgn-retry (0.5).
+        # Master stays 0, normal/fresh pgn-retry/recheck/round-gap stay 1, backfill stays 2.
+        # All non-master tiers still share the single 2h ordinary cadence.
         if is_master:
             tier = 0
             sort_key = -date
+        elif is_active_ongoing:
+            tier = 0.25
+            sort_key = float(last_source_check_ts) if last_source_check_ts else -1e18
         elif reason == "pgn-retry":
             ref_ts = next_retry_ts or cap_updated_ts or now_ts
             overdue_secs = max(0.0, float(now_ts - ref_ts))
@@ -432,13 +437,21 @@ def reconcile_player_window_state(
     runs_dir,
     max_per_window=25,
     player_history=None,
+    evidence_db_path=None,
+    cur_player_win_end=None,
 ):
-    """R45: Reconstruct exact queried player IDs & offsets (0/10/20) for the active window.
+    """R53: Reconstruct exact queried player IDs, frozen batch, and offsets for the active window.
 
-    Never relies solely on counting ``result='ok'`` rows: inspects actual queried
-    IDs from ``runs/<run_id>/result.json`` (falling back to player history timestamps
-    when a run manifest lacks explicit targets). Guarantees <= ``max_per_window``
-    unique players and zero double-query across missing state / upgrade / restart.
+    Uses real fields in priority order:
+    1. Existing persisted ``window-state.json`` frozen ``batch`` & ``queriedPlayers``.
+    2. ``runs/<run_id>/result.json`` (``queriedPlayers``, ``attemptedPlayers``, ``players``, ``targets``).
+    3. ``runs/<run_id>/raw/chess-results/player-search/fide*.html.gz``.
+    4. ``evidence-store/index.sqlite`` (``source_type='chess-results-player-search'``, ``page_kind='search-result'``, ``run_id``).
+    5. ``player_history`` timestamps (``checkedAt``, ``lastCheckedAt``, ``lastAttemptedAt``, ``updatedAt``) inside ``>= cur_player_win``.
+
+    If a run in the current window has NO recoverable per-player IDs (pruned dir +
+    missing evidence), freezes an uncertain quota deduction instead of treating the
+    missing evidence as a fresh 0/25 window. Guarantees ``queried + remaining <= max_per_window``.
     """
     pw = dict((win_state or {}).get("players") or {})
     if pw.get("window") != cur_player_win:
@@ -451,51 +464,118 @@ def reconcile_player_window_state(
             "window": cur_player_win,
             "completedOffsets": [],
             "queriedPlayers": [],
-            "batch": list(candidate_players[:max_per_window]),
+            "batch": [],
+            "uncertainQuotaUsed": 0,
         }
     queried = {str(p) for p in (pw.get("queriedPlayers") or []) if p}
-    for row in (db_runs_rows or []):
-        rid = str(row[0] or "") if isinstance(row, (list, tuple)) else str(row or "")
-        if not rid:
-            continue
-        res_path = Path(runs_dir) / rid / "result.json"
-        if not res_path.is_file():
-            continue
+    ev_conn = None
+    if evidence_db_path and Path(evidence_db_path).is_file():
         try:
-            rj = json.loads(res_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        for key in ("players", "targets", "queriedPlayers"):
-            val = rj.get(key)
-            if isinstance(val, dict):
-                queried.update(str(k) for k in val.keys() if k)
-            elif isinstance(val, list):
-                queried.update(str(x) for x in val if x)
-    # Also incorporate discovery-state timestamps inside current window.
+            ev_conn = sqlite3.connect(f"file:{evidence_db_path}?mode=ro", uri=True)
+        except sqlite3.Error:
+            ev_conn = None
+    uncertain_quota = 0
+    seen_run_ids = []
+    try:
+        for row in (db_runs_rows or []):
+            if isinstance(row, (list, tuple)):
+                rid = str(row[0] or "")
+                row_res = str(row[1] or "") if len(row) > 1 else "ok"
+                row_detail = str(row[2] or "") if len(row) > 2 else ""
+            else:
+                rid = str(row or "")
+                row_res, row_detail = "ok", ""
+            # Lock-busy deferred runs never consume window quota!
+            if row_res == "deferred" or row_detail == "COLLECTOR_BUSY" or not rid:
+                continue
+            seen_run_ids.append(rid)
+            run_found = set()
+            rdir = Path(runs_dir) / rid
+            res_path = rdir / "result.json"
+            players_checked_hint = 0
+            if res_path.is_file():
+                try:
+                    rj = json.loads(res_path.read_text(encoding="utf-8"))
+                    players_checked_hint = int(rj.get("playersChecked") or 0) if str(rj.get("playersChecked") or "").isdigit() else 0
+                    for key in ("queriedPlayers", "players", "targets"):
+                        val = rj.get(key)
+                        if isinstance(val, dict):
+                            run_found.update(str(k) for k in val.keys() if k)
+                        elif isinstance(val, list):
+                            run_found.update(str(x) for x in val if x)
+                    att = rj.get("attemptedPlayers")
+                    if isinstance(att, list):
+                        for item in att:
+                            if isinstance(item, dict) and item.get("fideID"):
+                                run_found.add(str(item["fideID"]))
+                except (OSError, json.JSONDecodeError):
+                    pass
+            raw_dir = rdir / "raw" / "chess-results" / "player-search"
+            if raw_dir.is_dir():
+                for gp in raw_dir.glob("fide*.html.gz"):
+                    m = re.match(r"fide(\d+)\.html\.gz$", gp.name)
+                    if m:
+                        run_found.add(m.group(1))
+            if ev_conn is not None:
+                try:
+                    for (tid_val,) in ev_conn.execute(
+                        "SELECT DISTINCT target_id FROM records "
+                        "WHERE source_type='chess-results-player-search' AND page_kind='search-result' AND run_id=?",
+                        (rid,),
+                    ).fetchall():
+                        if tid_val:
+                            run_found.add(str(tid_val))
+                except sqlite3.Error:
+                    pass
+            if run_found:
+                queried.update(run_found)
+            else:
+                # Evidence missing for a real non-deferred run: freeze uncertain quota!
+                uncertain_quota += players_checked_hint if players_checked_hint > 0 else 10
+    finally:
+        if ev_conn is not None:
+            ev_conn.close()
+
+    # R53: Incorporate real discovery-state ``checkedAt`` (plus legacy field names).
     for fid, info in (player_history or {}).items():
         if not isinstance(info, dict):
             continue
-        ts_val = epoch(info.get("lastCheckedAt") or info.get("lastAttemptedAt") or info.get("updatedAt"))
-        if ts_val and ts_val >= cur_player_win:
+        ts_val = epoch(
+            info.get("checkedAt")
+            or info.get("lastCheckedAt")
+            or info.get("lastAttemptedAt")
+            or info.get("updatedAt")
+        )
+        if ts_val and ts_val >= cur_player_win and (cur_player_win_end is None or ts_val < cur_player_win_end):
             queried.add(str(fid))
-    batch_pool = list(pw.get("batch") or candidate_players[:max_per_window])[:max_per_window]
+
+    # Preserve frozen ordered batch; prepend already-queried IDs so ranking shifts
+    # after checkedAt updates can NEVER expand total window queries past max_per_window.
+    existing_batch = [str(p) for p in (pw.get("batch") or []) if p]
+    remaining_budget = max(0, int(max_per_window) - len(queried) - int(uncertain_quota))
+    if existing_batch:
+        merged_batch = list(dict.fromkeys([*sorted(queried), *existing_batch]))
+        # Keep queried + at most remaining_budget unqueried from existing frozen batch
+        unqueried_keep = [p for p in merged_batch if p not in queried][:remaining_budget]
+        batch_pool = [*sorted(queried), *unqueried_keep][:max_per_window]
+    else:
+        unqueried_new = [str(p) for p in candidate_players if str(p) not in queried][:remaining_budget]
+        batch_pool = [*sorted(queried), *unqueried_new][:max_per_window]
+
+    # When uncertain quota covers the remaining slots and queried is empty, cap offsets.
     pw["batch"] = batch_pool
     pw["queriedPlayers"] = sorted(queried)
-    done_offsets = set(pw.get("completedOffsets") or [])
-    for offset in (0, 10, 20):
-        slice_ids = [str(p) for p in batch_pool[offset:min(max_per_window, offset + 10)]]
-        if not slice_ids or all(fid in queried for fid in slice_ids):
-            done_offsets.add(offset)
-    # Fallback ONLY when zero run result files carry player lists and DB has ok rows
-    if not queried and db_runs_rows:
-        has_any_result_file = any(
-            (Path(runs_dir) / str(r[0] if isinstance(r, (list, tuple)) else r) / "result.json").is_file()
-            for r in db_runs_rows if (r[0] if isinstance(r, (list, tuple)) else r)
-        )
-        if not has_any_result_file:
-            for idx, off in enumerate((0, 10, 20)):
-                if idx < len(db_runs_rows):
-                    done_offsets.add(off)
+    pw["uncertainQuotaUsed"] = int(uncertain_quota)
+    pw["recoveredRunIds"] = seen_run_ids
+    done_offsets = set()
+    if len(queried) + uncertain_quota >= max_per_window:
+        done_offsets = {0, 10, 20}
+    else:
+        # Derive completion strictly from exact slice membership (never count-only guesses).
+        for offset in (0, 10, 20):
+            slice_ids = [str(p) for p in batch_pool[offset:min(max_per_window, offset + 10)]]
+            if not slice_ids or all(fid in queried for fid in slice_ids):
+                done_offsets.add(offset)
     pw["completedOffsets"] = sorted(done_offsets)
     win_state["players"] = pw
     return win_state, pw
@@ -597,6 +677,28 @@ def tick(collector):
                             target_id=target_id,
                             error_code=current.get("errorCode") or "" if fin_status != "ok" else "",
                         )
+                    # R54: Append-only backlog state transition event on real completion/quarantine.
+                    if cap_status in {"complete", "quarantined"} and not action[3:] == ["--pgn-only"]:
+                        tx_kind = "effective-completion" if cap_status == "complete" else "quarantined-or-removed"
+                        tx_path = BASE / "backlog-transitions.jsonl"
+                        try:
+                            with tx_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({
+                                    "ts": datetime.now(ZONE).replace(microsecond=0).isoformat(),
+                                    "tid": str(target_id),
+                                    "kind": tx_kind,
+                                    "cycle": 1,
+                                    "eventId": f"maint:{run_id}:{target_id}:{tx_kind}",
+                                    "runId": run_id,
+                                    "taskType": "scheduled-event",
+                                    "trigger": "scheduled",
+                                    "fromState": "pending",
+                                    "toState": cap_status,
+                                    "reason": target.get("errorCode") or cap_status,
+                                }, ensure_ascii=False) + "\n")
+                            os.chmod(tx_path, 0o600)
+                        except OSError:
+                            pass
         except Exception as exc:
             result, detail = "failed", type(exc).__name__
         db.execute("UPDATE runs SET finished=?,result=?,run_id=?,detail=? WHERE rowid=?",
@@ -656,7 +758,9 @@ def tick(collector):
     win_state_path = BASE / "window-state.json"
     win_state = read(win_state_path, {})
     ok_runs_in_win = db.execute(
-        "SELECT run_id FROM runs WHERE task='players' AND started>=? AND result='ok' ORDER BY started ASC",
+        "SELECT run_id, result, detail FROM runs "
+        "WHERE task='players' AND started>=? AND result!='deferred' AND run_id!='' "
+        "ORDER BY started ASC",
         (int(cur_player_win),),
     ).fetchall()
     win_state, pw = reconcile_player_window_state(
@@ -667,6 +771,7 @@ def tick(collector):
         ROOT / "runs",
         max_per_window=25,
         player_history=history,
+        evidence_db_path=ROOT / "evidence-store" / "index.sqlite",
     )
     save(win_state_path, win_state)
     lock_busy_deferred = 0

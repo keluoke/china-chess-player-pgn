@@ -36,6 +36,7 @@ LICHESS_EVENT_ROOT = ROOT / "docs/data/bulk/lichess-events"
 LICHESS_EVENT_MANIFEST = LICHESS_EVENT_ROOT / "manifest.json"
 BULK_YOUTH_MANIFEST = ROOT / "docs/data/bulk/youth/manifest.json"
 MAPPINGS = ROOT / "data/community/tournament-name-mappings.csv"
+LEGACY_IDENTITY_BASELINE = ROOT / "data/manual/legacy-identity-baseline.json"
 EVENT_FACT_ROOT = ROOT / "data/generated/player-event-facts"
 GAME_FACT_ROOT = ROOT / "data/generated/player-game-facts"
 
@@ -111,12 +112,122 @@ def registry_indexes() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     }
 
 
-def explicit_fide_id(person: dict[str, Any], registry: dict[str, Any]) -> str:
+def load_legacy_identity_baseline(
+    path: pathlib.Path = LEGACY_IDENTITY_BASELINE,
+    *,
+    required: bool = False,
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]]]:
+    """Load frozen exact legacy (tournamentID, playerNo, fideID) key sets (R52).
+
+    Returns ``(legacy_name_keys, explicit_s_keys)``. Fail-closed when
+    ``required=True`` and the baseline file is missing or malformed.
+    """
+    if not path.is_file():
+        if required:
+            raise RuntimeError(f"LEGACY_IDENTITY_BASELINE_MISSING: {path}")
+        return set(), set()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("legacyNameKeys"), list):
+            raise ValueError("invalid schema: missing legacyNameKeys list")
+        legacy_name_keys = {
+            (clean(row[0]), clean(row[1]), clean(row[2]))
+            for row in payload["legacyNameKeys"]
+            if isinstance(row, (list, tuple)) and len(row) == 3
+        }
+        explicit_s_keys = {
+            (clean(row[0]), clean(row[1]), clean(row[2]))
+            for row in (payload.get("explicitSKeys") or [])
+            if isinstance(row, (list, tuple)) and len(row) == 3
+        }
+        return legacy_name_keys, explicit_s_keys
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        if required:
+            raise RuntimeError(f"LEGACY_IDENTITY_BASELINE_INVALID: {path}: {exc}") from exc
+        return set(), set()
+
+
+def classify_raw_event_standings_status(
+    payload: dict[str, Any],
+    *,
+    reference_date: dt.date | None = None,
+) -> dict[str, Any]:
+    """Shared R51 raw-payload classifier for non-final standings suppression.
+
+    Runs strictly from ``tnr*.json`` so ``build_player_facts.py`` (which runs
+    before ``build_completeness_report.py``) enforces the exact same rule for
+    ``standings-lagging``, ``ongoing``, and ``unverified-final-round``.
+    """
+    re_ev = payload.get("roundEvidence") if isinstance(payload.get("roundEvidence"), dict) else {}
+    round_rows = payload.get("rounds") or []
+    max_rnd = max(
+        (int(r.get("round") or 0) for r in round_rows if str(r.get("round") or "").isdigit()),
+        default=0,
+    )
+    round_count = int(payload.get("roundCount") or 0) or max_rnd
+    st_through = re_ev.get("standingsThroughRound")
+    st_through_int = int(st_through) if (st_through is not None and str(st_through).isdigit()) else None
+    st_lagging = bool(
+        payload.get("standingsLagging")
+        or re_ev.get("standingsLagging")
+        or (st_through_int is not None and max_rnd > st_through_int)
+    )
+    ref_today = reference_date or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    ev_date_end_raw = clean(payload.get("dateEnd"))[:10]
+    try:
+        ev_date_end = dt.date.fromisoformat(ev_date_end_raw) if ev_date_end_raw else None
+    except ValueError:
+        ev_date_end = None
+    declared_raw = re_ev.get("sourceDeclaredRounds") or re_ev.get("poolPlannedRounds")
+    try:
+        planned_rds = int(declared_raw) if declared_raw is not None else round_count
+    except (TypeError, ValueError):
+        planned_rds = round_count
+    planned_rds = max(planned_rds, max_rnd)
+    empty_rds = [int(r) for r in (re_ev.get("emptyOrUnplayedRounds") or []) if str(r).isdigit()]
+    official_finished = re_ev.get("officialFinished")
+    is_ongoing = bool(
+        ev_date_end is not None
+        and (
+            ev_date_end > ref_today
+            or (ev_date_end == ref_today and official_finished is False and planned_rds > max_rnd)
+        )
+    )
+    missing_tail_rds = list(range(max_rnd + 1, planned_rds + 1)) if planned_rds > max_rnd else []
+    is_unverified_end = bool(
+        not is_ongoing
+        and missing_tail_rds
+        and empty_rds
+        and all(r in empty_rds for r in missing_tail_rds)
+        and not (re_ev.get("probeErrors") or [])
+    )
+    lifecycle = "ongoing" if is_ongoing else ("unverified-final-round" if is_unverified_end else "finished")
+    standings_final = not (st_lagging or is_ongoing or is_unverified_end)
+    display_through = st_through_int if st_through_int is not None else (max_rnd if max_rnd > 0 else None)
+    return {
+        "eventLifecycle": lifecycle,
+        "standingsLagging": st_lagging,
+        "standingsFinal": standings_final,
+        "standingsThroughRound": display_through,
+        "plannedRounds": planned_rds or None,
+        "maxCapturedRound": max_rnd,
+        "emptyOrUnplayedRounds": empty_rds,
+        "officialFinished": official_finished,
+    }
+
+
+def raw_explicit_fide_id(person: dict[str, Any]) -> str:
+    """Return raw explicit FIDE ID text BEFORE registry filtering (R52)."""
     for key in ("fideID", "fideId", "fide_id", "FIDEID"):
         value = clean(person.get(key))
-        if value in registry:
+        if value and value != "0":
             return value
     return ""
+
+
+def explicit_fide_id(person: dict[str, Any], registry: dict[str, Any]) -> str:
+    value = raw_explicit_fide_id(person)
+    return value if value in registry else ""
 
 
 def resolve_person(
@@ -124,9 +235,12 @@ def resolve_person(
     registry: dict[str, Any],
     names: dict[str, str],
 ) -> tuple[str, str]:
-    fide_id = explicit_fide_id(person, registry)
-    if fide_id:
-        return fide_id, "explicit-fide-id"
+    raw_explicit = raw_explicit_fide_id(person)
+    if raw_explicit:
+        # R52: A non-registry explicit FIDE ID must NEVER fall back to name matching.
+        if raw_explicit in registry:
+            return raw_explicit, "explicit-fide-id"
+        return "", "unresolved-non-registry-explicit-id"
     for value in (person.get("name"), person.get("chineseName"), person.get("displayName")):
         fide_id = names.get(pgn.normalize_key(value), "")
         if fide_id:
@@ -154,21 +268,33 @@ def detail_contexts(
     names: dict[str, str],
     *,
     reference_date: dt.date | None = None,
+    legacy_name_keys: set[tuple[str, str, str]] | None = None,
+    explicit_s_keys: set[tuple[str, str, str]] | None = None,
+    reviewed_links: set[tuple[str, str]] | None = None,
+    event_details_dir: pathlib.Path | None = None,
+    require_baseline: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     mappings = mapping_index()
-    reviewed_links: set[tuple[str, str]] = set()
-    links_path = ROOT / "data/manual/player-identity-links.csv"
-    if links_path.is_file():
-        with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
-            for lrow in csv.DictReader(lh):
-                lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
-                ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
-                if lfid and ltid and clean(lrow.get("status") or "confirmed").lower() in {"confirmed", "approved", "verified"}:
-                    reviewed_links.add((lfid, ltid))
-    ref_today = reference_date or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    if reviewed_links is None:
+        reviewed_links = set()
+        links_path = ROOT / "data/manual/player-identity-links.csv"
+        if links_path.is_file():
+            with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
+                for lrow in csv.DictReader(lh):
+                    lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
+                    ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
+                    if lfid and ltid and clean(lrow.get("status") or "confirmed").lower() in {"confirmed", "approved", "verified"}:
+                        reviewed_links.add((lfid, ltid))
+    if legacy_name_keys is None or explicit_s_keys is None:
+        loaded_legacy, loaded_s = load_legacy_identity_baseline(required=require_baseline)
+        if legacy_name_keys is None:
+            legacy_name_keys = loaded_legacy
+        if explicit_s_keys is None:
+            explicit_s_keys = loaded_s
+    details_root = event_details_dir or EVENT_DETAILS
     contexts: dict[str, dict[str, Any]] = {}
     facts: dict[tuple[str, str], dict[str, Any]] = {}
-    for path in sorted(EVENT_DETAILS.glob("tnr*.json")):
+    for path in sorted(details_root.glob("tnr*.json")):
         payload = read_json(path, required=True)
         tid = clean(payload.get("tournamentID"))
         if not tid:
@@ -200,54 +326,61 @@ def detail_contexts(
         event_name = clean(payload.get("sourceName") or payload.get("displayName"))
         mapping = mappings.get(tid, {})
         participant_count = len(roster)
-        re_ev = payload.get("roundEvidence") if isinstance(payload.get("roundEvidence"), dict) else {}
-        max_rnd = max((int(r.get("round") or 0) for r in (payload.get("rounds") or []) if str(r.get("round") or "").isdigit()), default=0)
-        st_through = re_ev.get("standingsThroughRound")
-        st_lagging = bool(
-            payload.get("standingsLagging")
-            or re_ev.get("standingsLagging")
-            or (st_through is not None and str(st_through).isdigit() and max_rnd > int(st_through))
-        )
-        # R43: Ongoing events must NOT emit provisional rank/score as final standings.
-        ev_date_end_raw = clean(payload.get("dateEnd"))[:10]
-        try:
-            ev_date_end = dt.date.fromisoformat(ev_date_end_raw) if ev_date_end_raw else None
-        except ValueError:
-            ev_date_end = None
-        ev_planned = re_ev.get("sourceDeclaredRounds") or re_ev.get("poolPlannedRounds") or payload.get("roundCount") or 0
-        try:
-            ev_planned_int = int(ev_planned)
-        except (TypeError, ValueError):
-            ev_planned_int = 0
-        is_ongoing = bool(
-            ev_date_end is not None
-            and (
-                ev_date_end > ref_today
-                or (ev_date_end == ref_today and re_ev.get("officialFinished") is False and ev_planned_int > max_rnd)
-            )
-        )
-        suppress_final = st_lagging or is_ongoing
-        pending_through = (
-            int(st_through) if (st_through is not None and str(st_through).isdigit())
-            else (max_rnd if max_rnd > 0 else None)
-        )
+        status_info = classify_raw_event_standings_status(payload, reference_date=reference_date)
+        suppress_final = not status_info["standingsFinal"]
+        pending_through = status_info["standingsThroughRound"]
+        # Track duplicate resolved FIDE IDs across distinct slots in this event (R52).
+        resolved_slots: dict[str, set[str]] = defaultdict(set)
+        slot_resolutions: list[tuple[str, dict[str, Any], str, str]] = []
         for player_no in sorted(set(roster) | set(standings), key=lambda value: (len(value), value)):
             merged = {**standings.get(player_no, {}), **roster.get(player_no, {})}
-            # Rank/score are result facts and therefore come from standings.
             merged.update({
                 key: value for key, value in standings.get(player_no, {}).items()
                 if value not in (None, "")
             })
             fide_id, basis = resolve_person(merged, registry, names)
+            if fide_id:
+                resolved_slots[fide_id].add(player_no)
+            slot_resolutions.append((player_no, merged, fide_id, basis))
+        for player_no, merged, fide_id, basis in slot_resolutions:
             if not fide_id:
                 continue
-            # R44: D4 identity tier annotation — NEVER promote name-only matches to S!
-            if basis == "explicit-fide-id" or (fide_id, tid) in reviewed_links:
+            key_triple = (tid, player_no, fide_id)
+            in_reviewed = (fide_id, tid) in reviewed_links
+            in_legacy_a = key_triple in legacy_name_keys
+            in_legacy_s = key_triple in explicit_s_keys
+            reg_row = registry.get(fide_id, {})
+            src_fed = clean(merged.get("federation")).upper()
+            reg_fed = clean(reg_row.get("federation")).upper()
+            fed_conflict = bool(src_fed and reg_fed and src_fed != reg_fed)
+            multi_slot_conflict = len(resolved_slots.get(fide_id, set())) > 1
+            # R52: Strict legacy vs new formal identity write gate.
+            if in_reviewed:
                 id_tier = "S"
                 legacy_retained = False
+            elif basis == "explicit-fide-id":
+                if in_legacy_s:
+                    # Preserve exact frozen baseline S row without silent deletion;
+                    # risk flags stay in read-only audit reports.
+                    id_tier = "S"
+                    legacy_retained = False
+                elif fed_conflict or multi_slot_conflict:
+                    # New explicit-ID row with federation or multi-slot conflict
+                    # requires independent evidence before entering formal S facts.
+                    continue
+                else:
+                    id_tier = "S"
+                    legacy_retained = False
+            elif basis == "unique-registry-name":
+                if in_legacy_a:
+                    # Exact frozen legacy match ONLY — never inherited by new events,
+                    # new/changed slots, homonyms, or non-registry explicit IDs.
+                    id_tier = "A"
+                    legacy_retained = True
+                else:
+                    continue
             else:
-                id_tier = "A"
-                legacy_retained = True
+                continue
             fact = {
                 "id": f"fide:{fide_id}|event:{tid}",
                 "fideID": fide_id,
@@ -647,6 +780,7 @@ def input_contract() -> list[dict[str, Any]]:
                 bulk_assets.append(path)
     return [
         tree_fact("registry", [REGISTRY]),
+        tree_fact("legacy-identity-baseline", [LEGACY_IDENTITY_BASELINE]),
         tree_fact("result-decisions", [ROOT / "data/community/game-result-decisions.csv", *sorted((ROOT / "data/manual/result-evidence").glob("**/*"))]),
         tree_fact("tournament-name-mappings", [MAPPINGS]),
         tree_fact("event-details", EVENT_DETAILS.glob("tnr*.json")),
@@ -697,7 +831,7 @@ def write_dataset(root: pathlib.Path, kind: str, facts: list[dict[str, Any]], in
 
 def build() -> tuple[dict[str, Any], dict[str, Any]]:
     registry, names = registry_indexes()
-    contexts, event_facts = detail_contexts(registry, names)
+    contexts, event_facts = detail_contexts(registry, names, require_baseline=True)
     games: dict[str, dict[str, Any]] = {}
     ingest_verified_event_archives(games, registry, names, contexts)
     ingest_verified_lichess_events(games, registry, names, contexts)

@@ -14,9 +14,9 @@ if (root && legacy) {
   const entry = document.createElement("script");
   entry.type = "module";
   entry.src = report
-    ? "/master-series.js?v=20260916-quality"
-    : "/app.js?v=20261227-rendered-data";
+    ? "/master-series.js?v=1903084603"
+    : "/app.js?v=565c6a5f58";
   document.body.append(entry);
 } else if (!legacy) {
-  import("./archive.js?v=3cp2").catch(console.error);
+  import("./archive.js?v=532b540510").catch(console.error);
 }

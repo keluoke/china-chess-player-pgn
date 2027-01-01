@@ -72,15 +72,17 @@ def build_rows(
         if TEST_NAME_RE.search(name) or not has_chinese_text(name):
             continue
         event_date = clean(catalog_event.get("date") or fact.get("date"))
+        standings_pending = bool(fact.get("standingsPending"))
         row = {
             **({"id": event_id} if event_id else {}),
             "tournamentID": tournament_id,
             "name": name,
             "date": event_date,
-            "rank": clean(fact.get("rank")),
+            "rank": "" if standings_pending else clean(fact.get("rank")),
+            **({"standingsPending": True, **({"standingsThroughRound": fact["standingsThroughRound"]} if fact.get("standingsThroughRound") is not None else {})} if standings_pending else {}),
             "rounds": clean(fact.get("rounds")),
             "participants": clean(fact.get("participants")),
-            "resultStatus": "scheduled" if event_date and event_date > today else "recorded",
+            "resultStatus": "pending" if standings_pending else ("scheduled" if event_date and event_date > today else "recorded"),
             "pgnStatus": "available" if game_count else "not-archived",
             "gameCount": game_count,
             "cataloged": bool(event_id),

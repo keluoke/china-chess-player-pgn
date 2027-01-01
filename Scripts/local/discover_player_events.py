@@ -79,6 +79,11 @@ def discover(
     raw_root.mkdir(parents=True, exist_ok=True)
     discovered: set[str] = set()
     failures: list[dict[str, str]] = []
+    attempted_players: list[dict[str, Any]] = []
+    prev_pending_tids = {
+        str(k) for k, v in candidates.items()
+        if isinstance(v, dict) and v.get("status") == "pending"
+    }
 
     ev_root = (
         None if pool_path.resolve() == DISCOVERY_POOL.resolve()
@@ -116,6 +121,13 @@ def discover(
                 "selectedCount": len(chosen),
                 "rawSha256": hashlib.sha256(raw).hexdigest(),
             }
+            attempted_players.append({
+                "fideID": fide_id,
+                "checkedAt": stamp,
+                "ok": True,
+                "resultCount": len(rows),
+                "error": None,
+            })
             for rank, row in enumerate(chosen):
                 tournament_id = re.sub(r"\D", "", str(row.get("tnrid") or ""))
                 if not tournament_id:
@@ -168,8 +180,16 @@ def discover(
                 else:
                     discovered.add(tournament_id)
         except Exception as exc:  # noqa: BLE001 - isolate one player lookup
+            err_stamp = now_iso()
             failures.append({"fideID": fide_id, "error": str(exc)[:300]})
-            player_state[fide_id] = {"checkedAt": now_iso(), "error": str(exc)[:300]}
+            player_state[fide_id] = {"checkedAt": err_stamp, "error": str(exc)[:300]}
+            attempted_players.append({
+                "fideID": fide_id,
+                "checkedAt": err_stamp,
+                "ok": False,
+                "resultCount": 0,
+                "error": str(exc)[:300],
+            })
         if delay and index + 1 < len(players):
             time.sleep(delay)
 
@@ -179,15 +199,45 @@ def discover(
     state["updatedAt"] = stamp
     atomic_json(pool_path, pool)
     atomic_json(state_path, state)
+    # R54: Emit append-only backlog transitions for newly entered pending candidates.
+    cur_pending_tids = {
+        str(k) for k, v in candidates.items()
+        if isinstance(v, dict) and v.get("status") == "pending"
+    }
+    newly_entered = sorted(cur_pending_tids - prev_pending_tids)
+    if newly_entered:
+        tx_path = (
+            pool_path.resolve().parents[1] / "maintenance" / "backlog-transitions.jsonl"
+            if pool_path.resolve() == DISCOVERY_POOL.resolve()
+            else pool_path.resolve().parent / "backlog-transitions.jsonl"
+        )
+        try:
+            tx_path.parent.mkdir(parents=True, exist_ok=True)
+            with tx_path.open("a", encoding="utf-8") as fh:
+                for n_tid in newly_entered:
+                    fh.write(json.dumps({
+                        "ts": stamp,
+                        "tid": n_tid,
+                        "kind": "first-eligible-entry",
+                        "cycle": 1,
+                        "eventId": f"disc-player:{private_root.name}:{n_tid}",
+                        "runId": private_root.name,
+                        "taskType": "player-discovery",
+                        "fromState": "absent",
+                        "toState": "pending",
+                        "reason": "discover-player-events",
+                    }, ensure_ascii=False) + "\n")
+            os.chmod(tx_path, 0o600)
+        except OSError:
+            pass
     return {
         "playersChecked": len(players),
+        "queriedPlayers": [str(p) for p in players],
+        "attemptedPlayers": attempted_players,
         "candidatesFound": len(discovered),
         "candidateTNRs": sorted(discovered),
         "failures": failures,
-        "poolSize": sum(
-            1 for item in candidates.values()
-            if isinstance(item, dict) and item.get("status", "pending") == "pending"
-        ),
+        "poolSize": len(cur_pending_tids),
     }
 
 
