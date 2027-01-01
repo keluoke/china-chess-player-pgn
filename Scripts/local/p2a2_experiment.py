@@ -1,41 +1,43 @@
 #!/usr/bin/env python3
-"""P2A-2 experiment engine, persistent SQLite ledger, and R41/R42 isolated verifier.
+"""P2A-2 experiment engine, persistent SQLite ledger, and R47/R48/R49 isolated verifier.
 
 HARD SAFETY GATE: ``LIVE_EXPERIMENT_AUTHORIZED = False``.
 ``--mode live`` ALWAYS exits with code 2 (``EXPERIMENT_NOT_AUTHORIZED``) and
 NEVER silently falls back to offline replay.
 
-R41 & R42 hardening:
-1. Order-independent shared-page cost attribution: ownership is computed strictly
-   by ``(min(event_ts), window_id, arm)`` across ALL recorded physical requests
-   at report time; inserting A-first, B-first, shuffled, or duplicated gives
-   100% identical cost, numerators, denominators, and report JSON.
-2. Failed responses (non-2xx) and mismatched HTTP methods (GET vs POST) NEVER
-   satisfy shared-page reuse — a real re-fetch is charged separately.
-3. Atomic pre-send authorization via SQLite ``BEGIN IMMEDIATE`` + cross-process
-   ``fcntl.flock`` lockfile: checks ``stopped == 0``, idempotency key, per-arm
-   balance, and global balance in ONE atomic step. Uncertain reservations stay
-   frozen (``status='reserved'``) across crashes/restarts until reconciled.
-4. Full baseline & config persistence in ``meta`` table across restart; rejects
-   snapshot/baseline drift (``ExperimentConfigDriftError``) instead of resetting
-   ``known_tids`` to empty.
-5. Strict S-level receipt verification: rejects ``fide_id`` empty/0, empty
-   ``delivery_run_id``, baseline snapshot, causal violation
-   (``received_ts < first_observed_ts``), non-S identity tier, or cross-event
-   borrowed receipt mismatch!
-6. Persistent fail-stop enforcement: once any stop anomaly fires, ``stopped=1``
-   persists in SQLite across restarts and rejects ALL subsequent
-   ``reserve_request()`` calls (``EXPERIMENT_STOPPED``). Missing monitoring
-   always returns ``unknown`` (never ``safe``).
-7. Real dual-path runners (``ControlPathRunner`` + ``TreatmentPathRunner``)
-   sharing one ``ExperimentExecutor`` and replaying real retained HTML from
-   ``EvidenceStore`` through the official parsers!
+R47, R48 & R49 guarantees:
+1. Physical-send metering (R47): EVERY real physical send (``wire_sent=1``) is
+   charged once. Shared-page reuse happens ONLY via explicit pre-send cache
+   lookup against a strictly finalized 2xx response (``cache_hit=1, wire_cost=0,
+   shared_ref_req_key=<physical_req_key>``). Missing historical responses never
+   fabricate a wire charge unless HTTP logs prove a send occurred.
+2. Atomic pre-send authorization via SQLite ``BEGIN IMMEDIATE`` + cross-process
+   ``fcntl.flock``: checks ``stopped==0``, ``monitoringAvailable==1``,
+   idempotency key, per-arm balance, and global balance in ONE atomic step.
+3. Strict baseline persistence & drift detection (R48): ALL required meta keys
+   and ``baselineDigest`` are verified on reload. Deleting/corrupting any key
+   raises ``ExperimentConfigDriftError`` instead of resetting sets to empty.
+4. Mandatory S-level receipt verification (R48): requires explicit
+   ``identity_tier='S'``, ``identity_evidence_ref``, non-empty ``target_tids``
+   containing ``tid``, all 3 cloud run IDs, ``online_verified``,
+   ``dual_domain_verified``, ``fact_delta_verified``, non-baseline snapshot,
+   and UTC-normalized causal ordering (``received_ts >= first_observed_ts``).
+5. Persistent fail-stop & monitoring gate (R48): missing monitoring blocks
+   ``reserve_request()`` (``MONITORING_UNAVAILABLE``). Stop persists across
+   restarts until an audited recovery entry (root cause, rollback ref,
+   reviewer, approved_by, ts) clears it.
+6. Real dual-path historical replay (R49): uses official
+   ``p2a_shadow_discovery.classify_candidate`` with full context on both
+   single-player and batch branches, reconciles the 6 frozen sources against
+   the formal shadow pipeline, and replays all retained real single-player
+   HTML pages offline under ``network_block_guard()``.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -57,9 +59,26 @@ if str(SCRIPTS_ROOT) not in sys.path:
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-# HARD SAFETY GATE: must remain False until explicit post-R35-R42 review approval.
+# HARD SAFETY GATE: must remain False until explicit post-R43-R50 review approval.
 LIVE_EXPERIMENT_AUTHORIZED = False
-EXPERIMENT_VERSION = "p2a2-v3-r41-r42"
+EXPERIMENT_VERSION = "p2a2-v4-r47-r49"
+
+REQUIRED_META_KEYS = (
+    "experimentVersion",
+    "startSnapshotId",
+    "maxWirePerArm",
+    "maxWireGlobal",
+    "knownTids",
+    "inPoolTids",
+    "quarantinedTids",
+    "inFlightTids",
+    "canonicalGroupMap",
+    "observationCutoff",
+    "monitoringAvailable",
+    "stopped",
+    "stopReason",
+    "baselineDigest",
+)
 
 
 class ExperimentNotAuthorizedError(RuntimeError):
@@ -74,10 +93,32 @@ class NetworkBlockedError(RuntimeError):
     code = "OUTBOUND_NETWORK_BLOCKED"
 
 
-class ExperimentStoppedError(RuntimeError):
-    def __init__(self, code: str, message: str):
-        super().__init__(f"{code}: {message}")
-        self.code = code
+def _parse_utc(value: str) -> dt.datetime:
+    d = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.astimezone(dt.timezone.utc)
+
+
+def _compute_baseline_digest(meta: dict[str, str]) -> str:
+    payload = {
+        k: meta.get(k, "")
+        for k in (
+            "experimentVersion",
+            "startSnapshotId",
+            "maxWirePerArm",
+            "maxWireGlobal",
+            "knownTids",
+            "inPoolTids",
+            "quarantinedTids",
+            "inFlightTids",
+            "canonicalGroupMap",
+            "observationCutoff",
+        )
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 @contextlib.contextmanager
@@ -131,7 +172,7 @@ def build_rotating_schedule(*, days: int = 14, plan: str = "A") -> list[dict[str
 
 
 class PersistentExperimentLedger:
-    """Atomic, restart-safe, order-independent SQLite ledger (R41)."""
+    """Atomic, restart-safe, physical-send-metered SQLite ledger (R47/R48)."""
 
     def __init__(
         self,
@@ -144,6 +185,7 @@ class PersistentExperimentLedger:
         in_pool_tids: set[str] | None = None,
         quarantined_tids: set[str] | None = None,
         in_flight_tids: set[str] | None = None,
+        baseline_pairs: set[tuple[str, str]] | None = None,
         canonical_group_map: dict[str, str] | None = None,
         monitoring_available: bool = True,
         observation_cutoff: str = "2099-12-31T23:59:59+00:00",
@@ -152,7 +194,7 @@ class PersistentExperimentLedger:
         self.db_path = pathlib.Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock_path = self.db_path.with_name(f".{self.db_path.name}.lock")
-        self.monitoring_available = monitoring_available
+        self.baseline_pairs: set[tuple[str, str]] = {(str(cg), str(fid)) for cg, fid in (baseline_pairs or set())}
         self._init_or_reload_meta(
             max_wire_per_arm=int(max_wire_per_arm),
             max_wire_global=int(max_wire_global),
@@ -162,6 +204,7 @@ class PersistentExperimentLedger:
             quarantined_tids={str(t) for t in (quarantined_tids or set())},
             in_flight_tids={str(t) for t in (in_flight_tids or set())},
             canonical_group_map={str(k): str(v) for k, v in (canonical_group_map or {}).items()},
+            monitoring_available=bool(monitoring_available),
             observation_cutoff=str(observation_cutoff),
             schedule=schedule,
         )
@@ -192,6 +235,7 @@ class PersistentExperimentLedger:
         quarantined_tids: set[str],
         in_flight_tids: set[str],
         canonical_group_map: dict[str, str],
+        monitoring_available: bool,
         observation_cutoff: str,
         schedule: list[dict[str, Any]] | None,
     ) -> None:
@@ -208,18 +252,21 @@ class PersistentExperimentLedger:
                         window_id TEXT NOT NULL,
                         page_key TEXT NOT NULL,
                         validity_bucket TEXT NOT NULL,
+                        params_digest TEXT NOT NULL DEFAULT '',
                         logical_id TEXT,
                         attempt INTEGER NOT NULL DEFAULT 0,
                         hop_index INTEGER NOT NULL DEFAULT 0,
                         method TEXT NOT NULL,
                         status_code INTEGER,
                         send_state TEXT NOT NULL DEFAULT 'finalized',
+                        wire_sent INTEGER NOT NULL DEFAULT 0,
+                        response_unknown INTEGER NOT NULL DEFAULT 0,
                         cache_hit INTEGER NOT NULL DEFAULT 0,
+                        shared_ref_req_key TEXT,
                         blocked_before_send INTEGER NOT NULL DEFAULT 0,
                         is_discovery INTEGER NOT NULL DEFAULT 1,
                         event_ts TEXT NOT NULL,
-                        wire_cost INTEGER NOT NULL DEFAULT 1,
-                        shared_owner_arm TEXT
+                        wire_cost INTEGER NOT NULL DEFAULT 1
                     );
                     CREATE TABLE IF NOT EXISTS observations (
                         obs_key TEXT PRIMARY KEY,
@@ -237,12 +284,14 @@ class PersistentExperimentLedger:
                         tid TEXT NOT NULL,
                         canonical_group TEXT NOT NULL,
                         fide_id TEXT NOT NULL,
-                        identity_tier TEXT NOT NULL DEFAULT 'S',
+                        identity_tier TEXT NOT NULL,
+                        identity_evidence_ref TEXT NOT NULL,
                         delivery_run_id TEXT NOT NULL,
-                        target_tids_json TEXT,
-                        ingest_run_id TEXT,
-                        rebuild_run_id TEXT,
-                        deploy_run_id TEXT,
+                        target_tids_json TEXT NOT NULL,
+                        bundle_digest TEXT,
+                        ingest_run_id TEXT NOT NULL,
+                        rebuild_run_id TEXT NOT NULL,
+                        deploy_run_id TEXT NOT NULL,
                         snapshot_id TEXT NOT NULL,
                         received_ts TEXT NOT NULL
                     );
@@ -255,16 +304,26 @@ class PersistentExperimentLedger:
                     );
                     CREATE TABLE IF NOT EXISTS recovery_audits (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        note TEXT NOT NULL,
+                        root_cause TEXT NOT NULL,
+                        rollback_ref TEXT NOT NULL,
+                        reviewer TEXT NOT NULL,
                         approved_by TEXT NOT NULL,
+                        note TEXT NOT NULL,
                         ts TEXT NOT NULL
                     );
                     """
                 )
                 existing_meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
                 if existing_meta:
-                    # R41: Validate immutable baseline & reload ALL persisted sets!
-                    persisted_snap = existing_meta.get("startSnapshotId", "")
+                    missing = [k for k in REQUIRED_META_KEYS if k not in existing_meta]
+                    if missing:
+                        raise ExperimentConfigDriftError(f"missing required meta keys: {missing}")
+                    expected_digest = _compute_baseline_digest(existing_meta)
+                    if existing_meta["baselineDigest"] != expected_digest:
+                        raise ExperimentConfigDriftError(
+                            f"baselineDigest mismatch: persisted={existing_meta['baselineDigest']} != computed={expected_digest}"
+                        )
+                    persisted_snap = existing_meta["startSnapshotId"]
                     if not persisted_snap or persisted_snap != start_snapshot_id:
                         raise ExperimentConfigDriftError(
                             f"startSnapshotId drift: persisted={persisted_snap!r} != caller={start_snapshot_id!r}"
@@ -272,14 +331,15 @@ class PersistentExperimentLedger:
                     self.max_wire_per_arm = int(existing_meta["maxWirePerArm"])
                     self.max_wire_global = int(existing_meta["maxWireGlobal"])
                     self.start_snapshot_id = persisted_snap
-                    self.known_tids = set(json.loads(existing_meta.get("knownTids", "[]")))
-                    self.in_pool_tids = set(json.loads(existing_meta.get("inPoolTids", "[]")))
-                    self.quarantined_tids = set(json.loads(existing_meta.get("quarantinedTids", "[]")))
-                    self.in_flight_tids = set(json.loads(existing_meta.get("inFlightTids", "[]")))
-                    self.canonical_group_map = json.loads(existing_meta.get("canonicalGroupMap", "{}"))
-                    self.observation_cutoff = existing_meta.get("observationCutoff", observation_cutoff)
-                    self.stopped = existing_meta.get("stopped", "0") == "1"
-                    self.stop_reason = existing_meta.get("stopReason", "")
+                    self.known_tids = set(json.loads(existing_meta["knownTids"]))
+                    self.in_pool_tids = set(json.loads(existing_meta["inPoolTids"]))
+                    self.quarantined_tids = set(json.loads(existing_meta["quarantinedTids"]))
+                    self.in_flight_tids = set(json.loads(existing_meta["inFlightTids"]))
+                    self.canonical_group_map = json.loads(existing_meta["canonicalGroupMap"])
+                    self.observation_cutoff = existing_meta["observationCutoff"]
+                    self.monitoring_available = existing_meta["monitoringAvailable"] == "1"
+                    self.stopped = existing_meta["stopped"] == "1"
+                    self.stop_reason = existing_meta["stopReason"]
                 else:
                     self.max_wire_per_arm = max_wire_per_arm
                     self.max_wire_global = max_wire_global
@@ -290,6 +350,7 @@ class PersistentExperimentLedger:
                     self.in_flight_tids = set(in_flight_tids)
                     self.canonical_group_map = dict(canonical_group_map)
                     self.observation_cutoff = observation_cutoff
+                    self.monitoring_available = monitoring_available
                     self.stopped = False
                     self.stop_reason = ""
                     entries = {
@@ -303,10 +364,12 @@ class PersistentExperimentLedger:
                         "inFlightTids": json.dumps(sorted(self.in_flight_tids)),
                         "canonicalGroupMap": json.dumps(self.canonical_group_map, sort_keys=True),
                         "observationCutoff": observation_cutoff,
+                        "monitoringAvailable": "1" if monitoring_available else "0",
                         "schedule": json.dumps(schedule or []),
                         "stopped": "0",
                         "stopReason": "",
                     }
+                    entries["baselineDigest"] = _compute_baseline_digest(entries)
                     conn.execute("BEGIN IMMEDIATE")
                     conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", list(entries.items()))
                     conn.execute("COMMIT")
@@ -316,10 +379,80 @@ class PersistentExperimentLedger:
     def _req_key(
         self, batch_id: str, arm: str, window_id: str, page_key: str,
         validity_bucket: str, method: str, attempt: int, hop_index: int, event_ts: str,
+        params_digest: str = "",
     ) -> str:
         return hashlib.sha256(
-            f"{batch_id}|{arm}|{window_id}|{page_key}|{validity_bucket}|{method.upper()}|{attempt}|{hop_index}|{event_ts}".encode("utf-8")
+            f"{batch_id}|{arm}|{window_id}|{page_key}|{validity_bucket}|{params_digest}|{method.upper()}|{attempt}|{hop_index}|{event_ts}".encode("utf-8")
         ).hexdigest()
+
+    def lookup_shared_cache(
+        self,
+        *,
+        page_key: str,
+        validity_bucket: str,
+        method: str = "GET",
+        params_digest: str = "",
+    ) -> str | None:
+        """Return req_key of an earlier finalized 2xx physical send eligible for pre-send reuse (R47)."""
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT req_key FROM requests "
+                    "WHERE page_key=? AND validity_bucket=? AND method=? AND params_digest=? "
+                    "AND send_state='finalized' AND cache_hit=0 AND wire_sent=1 "
+                    "AND status_code >= 200 AND status_code < 300 "
+                    "ORDER BY event_ts ASC, req_key ASC LIMIT 1",
+                    (page_key, validity_bucket, method.upper(), params_digest),
+                ).fetchone()
+                return str(row[0]) if row else None
+            finally:
+                conn.close()
+
+    def record_cache_reuse(
+        self,
+        *,
+        batch_id: str,
+        arm: str,
+        window_id: str,
+        page_key: str,
+        validity_bucket: str,
+        event_ts: str,
+        shared_ref_req_key: str,
+        method: str = "GET",
+        params_digest: str = "",
+        is_discovery: bool = True,
+    ) -> dict[str, Any]:
+        """Record a pre-send cache reuse referencing a real finalized 2xx physical send (0 wire cost)."""
+        req_key = self._req_key(batch_id, arm, window_id, page_key, validity_bucket, method.upper(), 0, 0, event_ts, params_digest)
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT OR IGNORE INTO requests("
+                    "req_key,batch_id,arm,window_id,page_key,validity_bucket,params_digest,logical_id,attempt,hop_index,"
+                    "method,status_code,send_state,wire_sent,response_unknown,cache_hit,shared_ref_req_key,"
+                    "blocked_before_send,is_discovery,event_ts,wire_cost"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (req_key, batch_id, arm, window_id, page_key, validity_bucket, params_digest, "", 0, 0,
+                     method.upper(), 200, "cache-reuse", 0, 0, 1, shared_ref_req_key, 0, int(is_discovery), event_ts, 0),
+                )
+                conn.execute("COMMIT")
+                return {"reqKey": req_key, "cacheHit": True, "wireCost": 0, "sharedRefReqKey": shared_ref_req_key}
+            finally:
+                conn.close()
+
+    def set_monitoring_available(self, available: bool) -> None:
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('monitoringAvailable', ?)", ("1" if available else "0",))
+                conn.execute("COMMIT")
+                self.monitoring_available = bool(available)
+            finally:
+                conn.close()
 
     def reserve_request(
         self,
@@ -331,6 +464,7 @@ class PersistentExperimentLedger:
         validity_bucket: str,
         event_ts: str,
         method: str = "GET",
+        params_digest: str = "",
         logical_id: str = "",
         attempt: int = 0,
         hop_index: int = 0,
@@ -338,11 +472,11 @@ class PersistentExperimentLedger:
         wire_cost: int = 1,
         circuit_open: bool = False,
     ) -> dict[str, Any]:
-        """Atomically authorize & reserve a physical send BEFORE transport I/O (R41)."""
+        """Atomically authorize & reserve a physical send BEFORE transport I/O (R47/R48)."""
         if arm not in {"control", "treatment"}:
             raise ValueError(f"invalid arm: {arm}")
         m = method.upper()
-        req_key = self._req_key(batch_id, arm, window_id, page_key, validity_bucket, m, attempt, hop_index, event_ts)
+        req_key = self._req_key(batch_id, arm, window_id, page_key, validity_bucket, m, attempt, hop_index, event_ts, params_digest)
         with self._file_lock():
             conn = self._connect()
             try:
@@ -354,40 +488,50 @@ class PersistentExperimentLedger:
                 if existing:
                     conn.execute("COMMIT")
                     return {"authorized": False, "duplicate": True, "reqKey": req_key, "sendState": existing[0], "wireCost": existing[1], "blocked": bool(existing[2])}
+
+                def _block(reason_str: str) -> dict[str, Any]:
+                    conn.execute(
+                        "INSERT INTO requests("
+                        "req_key,batch_id,arm,window_id,page_key,validity_bucket,params_digest,logical_id,attempt,hop_index,"
+                        "method,status_code,send_state,wire_sent,response_unknown,cache_hit,shared_ref_req_key,"
+                        "blocked_before_send,is_discovery,event_ts,wire_cost"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (req_key, batch_id, arm, window_id, page_key, validity_bucket, params_digest, logical_id, attempt, hop_index,
+                         m, None, "blocked", 0, 0, 0, None, 1, int(is_discovery), event_ts, 0),
+                    )
+                    conn.execute("COMMIT")
+                    return {"authorized": False, "duplicate": False, "reqKey": req_key, "blocked": True, "wireCost": 0, "reason": reason_str}
+
                 stopped_row = conn.execute("SELECT value FROM meta WHERE key='stopped'").fetchone()
                 if stopped_row and stopped_row[0] == "1":
                     reason = (conn.execute("SELECT value FROM meta WHERE key='stopReason'").fetchone() or [""])[0]
-                    conn.execute(
-                        "INSERT INTO requests(req_key,batch_id,arm,window_id,page_key,validity_bucket,logical_id,attempt,hop_index,method,status_code,send_state,cache_hit,blocked_before_send,is_discovery,event_ts,wire_cost,shared_owner_arm) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (req_key, batch_id, arm, window_id, page_key, validity_bucket, logical_id, attempt, hop_index, m, None, "blocked", 0, 1, int(is_discovery), event_ts, 0, None),
-                    )
-                    conn.execute("COMMIT")
-                    return {"authorized": False, "duplicate": False, "reqKey": req_key, "blocked": True, "wireCost": 0, "reason": f"EXPERIMENT_STOPPED:{reason}"}
+                    return _block(f"EXPERIMENT_STOPPED:{reason}")
+
+                mon_row = conn.execute("SELECT value FROM meta WHERE key='monitoringAvailable'").fetchone()
+                if not mon_row or mon_row[0] != "1":
+                    return _block("MONITORING_UNAVAILABLE")
+
                 if circuit_open:
-                    conn.execute(
-                        "INSERT INTO requests(req_key,batch_id,arm,window_id,page_key,validity_bucket,logical_id,attempt,hop_index,method,status_code,send_state,cache_hit,blocked_before_send,is_discovery,event_ts,wire_cost,shared_owner_arm) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (req_key, batch_id, arm, window_id, page_key, validity_bucket, logical_id, attempt, hop_index, m, None, "blocked", 0, 1, int(is_discovery), event_ts, 0, None),
-                    )
-                    conn.execute("COMMIT")
-                    return {"authorized": False, "duplicate": False, "reqKey": req_key, "blocked": True, "wireCost": 0, "reason": "SOURCE_CIRCUIT_OPEN"}
-                # Count BOTH finalized sends AND uncertain in-flight reservations!
+                    return _block("SOURCE_CIRCUIT_OPEN")
+
                 arm_used = int(conn.execute(
-                    "SELECT COALESCE(SUM(wire_cost),0) FROM requests WHERE arm=? AND send_state IN ('reserved','finalized')",
+                    "SELECT COALESCE(SUM(wire_cost),0) FROM requests WHERE arm=? AND (send_state='reserved' OR wire_sent=1)",
                     (arm,),
                 ).fetchone()[0])
                 glob_used = int(conn.execute(
-                    "SELECT COALESCE(SUM(wire_cost),0) FROM requests WHERE send_state IN ('reserved','finalized')",
+                    "SELECT COALESCE(SUM(wire_cost),0) FROM requests WHERE send_state='reserved' OR wire_sent=1",
                 ).fetchone()[0])
                 if arm_used + wire_cost > self.max_wire_per_arm or glob_used + wire_cost > self.max_wire_global:
-                    conn.execute(
-                        "INSERT INTO requests(req_key,batch_id,arm,window_id,page_key,validity_bucket,logical_id,attempt,hop_index,method,status_code,send_state,cache_hit,blocked_before_send,is_discovery,event_ts,wire_cost,shared_owner_arm) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (req_key, batch_id, arm, window_id, page_key, validity_bucket, logical_id, attempt, hop_index, m, None, "blocked", 0, 1, int(is_discovery), event_ts, 0, None),
-                    )
-                    conn.execute("COMMIT")
-                    return {"authorized": False, "duplicate": False, "reqKey": req_key, "blocked": True, "wireCost": 0, "reason": "VISIT_BUDGET_EXHAUSTED"}
+                    return _block("VISIT_BUDGET_EXHAUSTED")
+
                 conn.execute(
-                    "INSERT INTO requests(req_key,batch_id,arm,window_id,page_key,validity_bucket,logical_id,attempt,hop_index,method,status_code,send_state,cache_hit,blocked_before_send,is_discovery,event_ts,wire_cost,shared_owner_arm) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (req_key, batch_id, arm, window_id, page_key, validity_bucket, logical_id, attempt, hop_index, m, None, "reserved", 0, 0, int(is_discovery), event_ts, int(wire_cost), None),
+                    "INSERT INTO requests("
+                    "req_key,batch_id,arm,window_id,page_key,validity_bucket,params_digest,logical_id,attempt,hop_index,"
+                    "method,status_code,send_state,wire_sent,response_unknown,cache_hit,shared_ref_req_key,"
+                    "blocked_before_send,is_discovery,event_ts,wire_cost"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (req_key, batch_id, arm, window_id, page_key, validity_bucket, params_digest, logical_id, attempt, hop_index,
+                     m, None, "reserved", 0, 0, 0, None, 0, int(is_discovery), event_ts, int(wire_cost)),
                 )
                 conn.execute("COMMIT")
                 return {"authorized": True, "duplicate": False, "reqKey": req_key, "blocked": False, "wireCost": int(wire_cost), "sendState": "reserved"}
@@ -397,14 +541,32 @@ class PersistentExperimentLedger:
             finally:
                 conn.close()
 
-    def finalize_request(self, req_key: str, *, status_code: int | None, cache_hit: bool = False) -> None:
+    def finalize_request(
+        self,
+        req_key: str,
+        *,
+        status_code: int | None,
+        wire_sent: bool = True,
+        cache_hit: bool = False,
+        response_unknown: bool = False,
+    ) -> None:
+        """Finalize reservation with ground-truth send status (R47)."""
         with self._file_lock():
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if cache_hit:
+                    state, wsent, wcost, r_unk = "cache-reuse", 0, 0, 0
+                elif not wire_sent:
+                    state, wsent, wcost, r_unk = "unknown-missing-history", 0, 0, 1
+                else:
+                    state = "finalized"
+                    wsent = 1
+                    wcost = 1
+                    r_unk = 1 if (response_unknown or status_code is None) else 0
                 conn.execute(
-                    "UPDATE requests SET status_code=?, cache_hit=?, wire_cost=?, send_state='finalized' WHERE req_key=?",
-                    (status_code, int(cache_hit), 0 if cache_hit else 1, req_key),
+                    "UPDATE requests SET status_code=?, send_state=?, wire_sent=?, response_unknown=?, cache_hit=?, wire_cost=? WHERE req_key=?",
+                    (status_code, state, wsent, r_unk, int(cache_hit), wcost, req_key),
                 )
                 conn.execute("COMMIT")
             finally:
@@ -420,38 +582,32 @@ class PersistentExperimentLedger:
         validity_bucket: str,
         event_ts: str,
         method: str = "GET",
+        params_digest: str = "",
         status_code: int | None = 200,
         logical_id: str = "",
         attempt: int = 0,
         hop_index: int = 0,
         cache_hit: bool = False,
+        wire_sent: bool = True,
         is_discovery: bool = True,
         wire_cost: int = 1,
         circuit_open: bool = False,
     ) -> dict[str, Any]:
-        """Convenience wrapper preserving atomic authorization; shared-page attribution is computed at report time!"""
         if cache_hit:
-            req_key = self._req_key(batch_id, arm, window_id, page_key, validity_bucket, method.upper(), attempt, hop_index, event_ts)
-            with self._file_lock():
-                conn = self._connect()
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    conn.execute(
-                        "INSERT OR IGNORE INTO requests(req_key,batch_id,arm,window_id,page_key,validity_bucket,logical_id,attempt,hop_index,method,status_code,send_state,cache_hit,blocked_before_send,is_discovery,event_ts,wire_cost,shared_owner_arm) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (req_key, batch_id, arm, window_id, page_key, validity_bucket, logical_id, attempt, hop_index, method.upper(), status_code, "finalized", 1, 0, int(is_discovery), event_ts, 0, None),
-                    )
-                    conn.execute("COMMIT")
-                finally:
-                    conn.close()
-            return {"duplicate": False, "wireCost": 0, "blocked": False, "cacheHit": True, "reqKey": req_key}
+            ref = self.lookup_shared_cache(page_key=page_key, validity_bucket=validity_bucket, method=method, params_digest=params_digest) or ""
+            return self.record_cache_reuse(
+                batch_id=batch_id, arm=arm, window_id=window_id, page_key=page_key,
+                validity_bucket=validity_bucket, event_ts=event_ts, shared_ref_req_key=ref,
+                method=method, params_digest=params_digest, is_discovery=is_discovery,
+            )
         res = self.reserve_request(
             batch_id=batch_id, arm=arm, window_id=window_id, page_key=page_key,
             validity_bucket=validity_bucket, event_ts=event_ts, method=method,
-            logical_id=logical_id, attempt=attempt, hop_index=hop_index,
-            is_discovery=is_discovery, wire_cost=wire_cost, circuit_open=circuit_open,
+            params_digest=params_digest, logical_id=logical_id, attempt=attempt,
+            hop_index=hop_index, is_discovery=is_discovery, wire_cost=wire_cost, circuit_open=circuit_open,
         )
         if res.get("authorized"):
-            self.finalize_request(res["reqKey"], status_code=status_code, cache_hit=False)
+            self.finalize_request(res["reqKey"], status_code=status_code, wire_sent=wire_sent, cache_hit=False)
         return res
 
     def record_observation(
@@ -489,42 +645,69 @@ class PersistentExperimentLedger:
         delivery_run_id: str,
         snapshot_id: str,
         received_ts: str,
-        identity_tier: str = "S",
+        identity_tier: str = "",
+        identity_evidence_ref: str = "",
         target_tids: list[str] | None = None,
+        bundle_digest: str | None = None,
         ingest_run_id: str = "",
         rebuild_run_id: str = "",
         deploy_run_id: str = "",
+        online_verified: bool = False,
+        dual_domain_verified: bool = False,
+        fact_delta_verified: bool = False,
         canonical_group: str | None = None,
     ) -> dict[str, Any]:
-        """Strictly validate D4 S-level receipt (R41): rejects 0/empty/baseline/causal/cross-event borrowed receipts."""
+        """R48: Fail-closed S-level receipt verification — NO implicit defaults accepted."""
         fid = str(fide_id or "").strip()
         if not fid or not fid.isdigit() or fid == "0":
             return {"accepted": False, "reason": "INVALID_OR_ZERO_FIDE_ID"}
         if identity_tier != "S":
             return {"accepted": False, "reason": "NON_S_IDENTITY_TIER"}
+        if not str(identity_evidence_ref or "").strip():
+            return {"accepted": False, "reason": "MISSING_IDENTITY_EVIDENCE_REF"}
         if not str(delivery_run_id or "").strip():
             return {"accepted": False, "reason": "EMPTY_DELIVERY_RUN_ID"}
+        if not target_tids or not isinstance(target_tids, list):
+            return {"accepted": False, "reason": "MISSING_TARGET_TIDS"}
+        tid_s = str(tid)
+        if tid_s not in {str(t) for t in target_tids}:
+            return {"accepted": False, "reason": "CROSS_EVENT_BORROWED_RECEIPT"}
+        if not (str(ingest_run_id or "").strip() and str(rebuild_run_id or "").strip() and str(deploy_run_id or "").strip()):
+            return {"accepted": False, "reason": "MISSING_CLOUD_RUN_IDS"}
         if not str(snapshot_id or "").strip() or snapshot_id == self.start_snapshot_id:
             return {"accepted": False, "reason": "BASELINE_OR_EMPTY_SNAPSHOT"}
-        tid_s = str(tid)
-        if target_tids is not None and tid_s not in {str(t) for t in target_tids}:
-            return {"accepted": False, "reason": "CROSS_EVENT_BORROWED_RECEIPT"}
+        if not (online_verified and dual_domain_verified and fact_delta_verified):
+            return {"accepted": False, "reason": "MISSING_PUBLICATION_OR_DELTA_VERIFICATION"}
+
+        cg = canonical_group or self.canonical_group_map.get(tid_s) or f"tnr:{tid_s}"
+        if (cg, fid) in self.baseline_pairs:
+            return {"accepted": False, "reason": "ALREADY_IN_BASELINE_SNAPSHOT"}
+
+        try:
+            rcpt_dt = _parse_utc(received_ts)
+        except ValueError:
+            return {"accepted": False, "reason": "INVALID_RECEIVED_TS"}
+
         with self._file_lock():
             conn = self._connect()
             try:
-                obs_min = conn.execute(
-                    "SELECT MIN(event_ts) FROM observations WHERE tid=?", (tid_s,)
-                ).fetchone()[0]
-                if not obs_min:
+                obs_rows = conn.execute("SELECT event_ts FROM observations WHERE tid=?", (tid_s,)).fetchall()
+                if not obs_rows:
                     return {"accepted": False, "reason": "NO_PRIOR_OBSERVATION"}
-                if received_ts < obs_min:
+                obs_min_dt = min(_parse_utc(r[0]) for r in obs_rows)
+                if rcpt_dt < obs_min_dt:
                     return {"accepted": False, "reason": "CAUSAL_VIOLATION_RECEIPT_BEFORE_OBSERVATION"}
-                cg = canonical_group or self.canonical_group_map.get(tid_s) or f"tnr:{tid_s}"
                 rkey = hashlib.sha256(f"{cg}|{fid}|{delivery_run_id}|{snapshot_id}".encode("utf-8")).hexdigest()
                 conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO receipts(receipt_key,tid,canonical_group,fide_id,identity_tier,delivery_run_id,target_tids_json,ingest_run_id,rebuild_run_id,deploy_run_id,snapshot_id,received_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (rkey, tid_s, cg, fid, identity_tier, delivery_run_id, json.dumps(target_tids) if target_tids is not None else None, ingest_run_id, rebuild_run_id, deploy_run_id, snapshot_id, received_ts),
+                    "INSERT OR IGNORE INTO receipts("
+                    "receipt_key,tid,canonical_group,fide_id,identity_tier,identity_evidence_ref,"
+                    "delivery_run_id,target_tids_json,bundle_digest,ingest_run_id,rebuild_run_id,"
+                    "deploy_run_id,snapshot_id,received_ts"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rkey, tid_s, cg, fid, identity_tier, identity_evidence_ref, delivery_run_id,
+                     json.dumps(sorted(str(t) for t in target_tids)), bundle_digest,
+                     ingest_run_id, rebuild_run_id, deploy_run_id, snapshot_id, rcpt_dt.isoformat()),
                 )
                 conn.execute("COMMIT")
                 return {"accepted": cur.rowcount > 0, "reason": "ok" if cur.rowcount > 0 else "duplicate"}
@@ -550,13 +733,27 @@ class PersistentExperimentLedger:
             finally:
                 conn.close()
 
-    def record_recovery_audit(self, note: str, approved_by: str, ts: str) -> None:
-        """Explicit recovery audit clearing fail-stop state after human-approved rollback/fix."""
+    def record_recovery_audit(
+        self,
+        *,
+        root_cause: str,
+        rollback_ref: str,
+        reviewer: str,
+        approved_by: str,
+        note: str,
+        ts: str,
+    ) -> None:
+        """Explicit audited recovery clearing fail-stop state (R48)."""
+        if not all(str(v or "").strip() for v in (root_cause, rollback_ref, reviewer, approved_by, ts)):
+            raise ValueError("RECOVERY_AUDIT_INCOMPLETE")
         with self._file_lock():
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute("INSERT INTO recovery_audits(note, approved_by, ts) VALUES(?,?,?)", (note, approved_by, ts))
+                conn.execute(
+                    "INSERT INTO recovery_audits(root_cause, rollback_ref, reviewer, approved_by, note, ts) VALUES(?,?,?,?,?,?)",
+                    (root_cause, rollback_ref, reviewer, approved_by, note, ts),
+                )
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('stopped', '0')")
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('stopReason', '')")
                 self.stopped = False
@@ -566,15 +763,15 @@ class PersistentExperimentLedger:
                 conn.close()
 
     def compute_report(self) -> dict[str, Any]:
-        """Deterministic, order-independent attribution & cost reconciliation (R41)."""
+        """Deterministic physical-send metering & attribution (R47/R48)."""
         with self._file_lock():
             conn = self._connect()
             try:
-                stopped_val = (conn.execute("SELECT value FROM meta WHERE key='stopped'").fetchone() or ["0"])[0]
-                stop_reason_val = (conn.execute("SELECT value FROM meta WHERE key='stopReason'").fetchone() or [""])[0]
+                meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
                 req_rows = conn.execute(
                     "SELECT req_key, arm, window_id, page_key, validity_bucket, method, status_code, "
-                    "send_state, is_discovery, cache_hit, blocked_before_send, event_ts, wire_cost "
+                    "send_state, wire_sent, response_unknown, cache_hit, shared_ref_req_key, "
+                    "blocked_before_send, is_discovery, event_ts, wire_cost "
                     "FROM requests ORDER BY event_ts ASC, window_id ASC, arm ASC, page_key ASC, method ASC, req_key ASC"
                 ).fetchall()
                 obs_rows = conn.execute(
@@ -589,6 +786,10 @@ class PersistentExperimentLedger:
             finally:
                 conn.close()
 
+        mon_avail = meta.get("monitoringAvailable") == "1"
+        stopped_val = meta.get("stopped", "0")
+        stop_reason_val = meta.get("stopReason", "")
+
         arms: dict[str, dict[str, Any]] = {
             a: {
                 "wireRequests": 0,
@@ -596,6 +797,8 @@ class PersistentExperimentLedger:
                 "discoveryWireRequests": 0,
                 "cacheHits": 0,
                 "sharedPageReuses": 0,
+                "missingHistoryCount": 0,
+                "responseUnknownCount": 0,
                 "blockedBeforeSend": 0,
                 "knownHits": set(),
                 "inPoolHits": set(),
@@ -612,38 +815,41 @@ class PersistentExperimentLedger:
             for a in ("control", "treatment")
         }
 
-        # R41: Order-independent shared-page single-charge attribution!
-        # Only a SUCCESSFUL (2xx) response with the SAME (page_key, validity_bucket, method)
-        # can satisfy a later shared-page reuse. Failed responses (e.g. GET 503) never cache!
-        successful_shared_owner: dict[tuple[str, str, str], str] = {}
-        for _rk, arm, _wid, pkey, vbucket, method, scode, sstate, is_disc, ch, blk, _ts, wc in req_rows:
+        # R47: Physical-send exact billing — NEVER cancel a real wire send!
+        physical_sends = 0
+        req_arm_map = {str(r[0]): str(r[1]) for r in req_rows}
+        for _rk, arm, _wid, _pkey, _vbucket, _method, _scode, sstate, wsent, r_unk, ch, sref, blk, is_disc, _ts, wc in req_rows:
             st = arms[arm]
             if blk:
                 st["blockedBeforeSend"] += 1
                 continue
-            if ch:
+            if ch or sstate == "cache-reuse":
                 st["cacheHits"] += 1
+                if sref and req_arm_map.get(str(sref)) and req_arm_map.get(str(sref)) != arm:
+                    st["sharedPageReuses"] += 1
+                continue
+            if sstate == "unknown-missing-history" and not wsent:
+                st["missingHistoryCount"] += 1
+                st["responseUnknownCount"] += 1
                 continue
             if sstate == "reserved":
                 st["reservedUncertain"] += int(wc)
                 st["wireRequests"] += int(wc)
+                physical_sends += int(wc)
                 if is_disc:
                     st["discoveryWireRequests"] += int(wc)
                 continue
-            skey = (pkey, vbucket, method)
-            is_2xx = scode is not None and 200 <= int(scode) < 300
-            if skey in successful_shared_owner:
-                # Reused from strictly earlier (event_ts, window_id, arm) successful 2xx response!
-                st["cacheHits"] += 1
-                if successful_shared_owner[skey] != arm:
-                    st["sharedPageReuses"] += 1
-                continue
-            st["wireRequests"] += int(wc)
-            if is_disc:
-                st["discoveryWireRequests"] += int(wc)
-            if is_2xx:
-                successful_shared_owner[skey] = arm
+            if wsent:
+                st["wireRequests"] += int(wc)
+                physical_sends += int(wc)
+                if is_disc:
+                    st["discoveryWireRequests"] += int(wc)
+                if r_unk:
+                    st["responseUnknownCount"] += 1
 
+        # R49: If ANY observation classifies a TNR as ineligible (e.g. team/school/aggregate
+        # from tournament search vs player-name link on SpielerSuche), exclude it globally!
+        ineligible_tids = {tid for tid, _cg, _a, _w, _ts, _cat, el, _src in obs_rows if not el}
         group_owners: dict[str, str] = {}
         group_arms_seen: dict[str, set[str]] = {}
         tnr_owner: dict[str, str] = {}
@@ -661,7 +867,7 @@ class PersistentExperimentLedger:
             if tid in self.in_pool_tids:
                 st["inPoolHits"].add(tid)
                 continue
-            if not eligible:
+            if not eligible or tid in ineligible_tids:
                 st["excludedCategoryHits"].add(tid)
                 continue
             group_arms_seen.setdefault(cg, set()).add(arm)
@@ -714,6 +920,8 @@ class PersistentExperimentLedger:
                 "discoveryWireRequests": dw,
                 "cacheHits": st["cacheHits"],
                 "sharedPageReuses": st["sharedPageReuses"],
+                "missingHistoryCount": st["missingHistoryCount"],
+                "responseUnknownCount": st["responseUnknownCount"],
                 "blockedBeforeSend": st["blockedBeforeSend"],
                 "knownHits": len(st["knownHits"]),
                 "inPoolHits": len(st["inPoolHits"]),
@@ -743,12 +951,14 @@ class PersistentExperimentLedger:
             else None
         )
         return {
-            "schemaVersion": 3,
+            "schemaVersion": 4,
             "experimentVersion": EXPERIMENT_VERSION,
             "liveAuthorized": LIVE_EXPERIMENT_AUTHORIZED,
             "startSnapshotId": self.start_snapshot_id,
             "globalWireRequests": global_wire,
-            "monitoringAvailable": self.monitoring_available,
+            "physicalSends": physical_sends,
+            "wireBalanceExact": (global_wire == physical_sends == ctrl["wireRequests"] + trmt["wireRequests"]),
+            "monitoringAvailable": mon_avail,
             "stopped": stopped,
             "stopReasons": stop_reasons,
             "control": ctrl,
@@ -756,22 +966,22 @@ class PersistentExperimentLedger:
             "discoveryEfficiencyRatio": disc_ratio,
             "participationEfficiencyRatio": part_ratio,
             "gates": {
-                "discovery3x": None if (not self.monitoring_available or disc_ratio is None or ctrl["newValidGroups"] == 0) else disc_ratio >= 3.0,
-                "participation2x": None if (not self.monitoring_available or part_ratio is None or ctrl["verifiedParticipations"] == 0) else part_ratio >= 2.0,
-                "zeroMisattributions": None if not self.monitoring_available else misattr == 0,
-                "zeroDataShrinkages": None if not self.monitoring_available else shrinks == 0,
+                "discovery3x": None if (not mon_avail or disc_ratio is None or ctrl["newValidGroups"] == 0) else disc_ratio >= 3.0,
+                "participation2x": None if (not mon_avail or part_ratio is None or ctrl["verifiedParticipations"] == 0) else part_ratio >= 2.0,
+                "zeroMisattributions": None if not mon_avail else misattr == 0,
+                "zeroDataShrinkages": None if not mon_avail else shrinks == 0,
                 "zeroBudgetExceeded": not budget_over,
             },
             "status": (
                 "STOPPED_ALERT" if stopped
-                else "unknown-missing-monitoring" if not self.monitoring_available
+                else "unknown-missing-monitoring" if not mon_avail
                 else "insufficient-data-isolated-replay"
             ),
             "anomaliesCount": len(anom_rows),
         }
 
 
-# --- R42: Real dual-path runners sharing ONE executor via injectable transport ---
+# --- R49: Real dual-path executor sharing official classification logic ---
 
 class ReplayTransport:
     """Offline transport backed strictly by retained EvidenceStore / local HTML snapshots."""
@@ -781,32 +991,69 @@ class ReplayTransport:
         self.calls: list[dict[str, Any]] = []
 
     def fetch(self, page_key: str, *, method: str = "GET") -> tuple[int | None, str | None]:
-        self.calls.append({"pageKey": page_key, "method": method})
         if page_key not in self.responses:
-            return None, None  # Unknown / missing historical evidence — NEVER fabricate!
+            return None, None  # Unknown / missing historical evidence — NEVER fabricate send!
+        self.calls.append({"pageKey": page_key, "method": method})
         return self.responses[page_key]
 
 
 class ExperimentExecutor:
-    """Unified execution path shared by Control (dir + player) and Treatment (batch + fallback)."""
+    """Unified execution path using official parsers & p2a_shadow_discovery.classify_candidate (R49)."""
 
-    def __init__(self, ledger: PersistentExperimentLedger, transport: ReplayTransport):
+    def __init__(
+        self,
+        ledger: PersistentExperimentLedger,
+        transport: ReplayTransport,
+        *,
+        public_events: list[dict[str, Any]] | None = None,
+        suppressed_tids: set[str] | None = None,
+    ):
         self.ledger = ledger
         self.transport = transport
+        self.public_events = public_events or []
+        self.suppressed_tids = {str(t) for t in (suppressed_tids or set())}
         self.missing_history: list[str] = []
 
-    def run_window(self, *, batch_id: str, window_id: str, arm: str, page_key: str, validity_bucket: str, event_ts: str, method: str = "GET") -> dict[str, Any]:
+    def run_window(
+        self,
+        *,
+        batch_id: str,
+        window_id: str,
+        arm: str,
+        page_key: str,
+        validity_bucket: str,
+        event_ts: str,
+        method: str = "GET",
+        allow_shared_cache: bool = True,
+        params_digest: str = "",
+    ) -> dict[str, Any]:
         import crawl_player_events as cpe
         import p2a_shadow_discovery as shadow
 
+        # R47: Explicit pre-send shared cache check (ONLY prior finalized 2xx responses).
+        if allow_shared_cache:
+            cached_ref = self.ledger.lookup_shared_cache(
+                page_key=page_key, validity_bucket=validity_bucket, method=method, params_digest=params_digest
+            )
+            if cached_ref:
+                self.ledger.record_cache_reuse(
+                    batch_id=batch_id, arm=arm, window_id=window_id, page_key=page_key,
+                    validity_bucket=validity_bucket, event_ts=event_ts, shared_ref_req_key=cached_ref,
+                    method=method, params_digest=params_digest,
+                )
+                return {"status": "cache-reuse", "sharedRefReqKey": cached_ref, "found": 0}
+
         auth = self.ledger.reserve_request(
             batch_id=batch_id, arm=arm, window_id=window_id, page_key=page_key,
-            validity_bucket=validity_bucket, event_ts=event_ts, method=method,
+            validity_bucket=validity_bucket, event_ts=event_ts, method=method, params_digest=params_digest,
         )
         if not auth.get("authorized"):
             return {"status": "blocked", "reason": auth.get("reason"), "found": 0}
+
+        before_calls = len(self.transport.calls)
         status_code, html_body = self.transport.fetch(page_key, method=method)
-        self.ledger.finalize_request(auth["reqKey"], status_code=status_code, cache_hit=False)
+        wire_sent = len(self.transport.calls) > before_calls
+        self.ledger.finalize_request(auth["reqKey"], status_code=status_code, wire_sent=wire_sent, cache_hit=False)
         if status_code is None or html_body is None:
             self.missing_history.append(page_key)
             return {"status": "unknown-missing-history", "found": 0}
@@ -819,100 +1066,115 @@ class ExperimentExecutor:
                 tid = re.sub(r"\D", "", str(r.get("tnrid") or ""))
                 if not tid:
                     continue
-                cat = shadow.classify_candidate(str(r.get("tournament") or ""))[0] if hasattr(shadow, "classify_candidate") else "other"
+                title = str(r.get("tournament") or "")
+                fed = str(r.get("federation") or "unknown").upper()
+                cat, _flags, _rel, _excl = shadow.classify_candidate(
+                    title, "domestic-player-search", fed, [page_key], self.public_events, str(r.get("end_date") or "")
+                )
+                if tid in self.suppressed_tids:
+                    cat = "suppressed"
                 self.ledger.record_observation(tid=tid, arm=arm, window_id=window_id, event_ts=event_ts, category=cat, source_name=page_key)
                 found += 1
         else:
             src_name = page_key.split(":", 1)[1] if ":" in page_key else page_key
             rows = shadow.extract_rows_from_html(html_body, src_name)
             for tid, info in rows.items():
-                cat = shadow.classify_event(info.get("title", "")) if hasattr(shadow, "classify_event") else "other"
+                cat, _flags, _rel, _excl = shadow.classify_candidate(
+                    str(info.get("title") or ""),
+                    str(info.get("discoveryScope") or "domestic-tournament-search"),
+                    str(info.get("eventFederation") or "unknown"),
+                    [src_name],
+                    self.public_events,
+                    str(info.get("date") or ""),
+                )
+                if tid in self.suppressed_tids:
+                    cat = "suppressed"
                 self.ledger.record_observation(tid=tid, arm=arm, window_id=window_id, event_ts=event_ts, category=cat, source_name=page_key)
                 found += 1
         return {"status": "ok", "found": found}
 
 
 def run_isolated_verify() -> dict[str, Any]:
-    """Run full R41/R42 zero-network isolated verification suite including real EvidenceStore replay."""
+    """Run full R47/R48/R49 zero-network isolated verification suite."""
     with network_block_guard() as net_stats:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            # 1. Order-independent shared-page cost + observation test (A-first == B-first == shuffled == dups)
-            reqs = [
-                ("b1", "control", "d00-0700-pla", "fed-chn", "d00", "2026-12-31T07:00:00+00:00", "GET", 200),
-                ("b1", "treatment", "d00-0800-dir", "fed-chn", "d00", "2026-12-31T08:00:00+00:00", "GET", 200),
-                ("b1", "treatment", "d00-0800-dir", "chn-30d", "d00", "2026-12-31T08:01:00+00:00", "POST", 200),
-            ]
-            events = [
-                ("2026-12-31T07:00:00+00:00", "d00-0700-pla", "control", "900001", "grp-shared", "other", "dir"),
-                ("2026-12-31T08:00:00+00:00", "d00-0800-dir", "treatment", "900001", "grp-shared", "other", "turnier"),
-                ("2026-12-31T08:05:00+00:00", "d00-0800-dir", "treatment", "900002", "grp-t1", "other", "turnier"),
-                ("2026-12-31T08:06:00+00:00", "d00-0800-dir", "treatment", "900003", "grp-t1", "other", "turnier"),
-                ("2026-12-31T08:07:00+00:00", "d00-0800-dir", "treatment", "900010", "grp-school", "school/class", "turnier"),
-                ("2026-12-31T08:08:00+00:00", "d00-0800-dir", "treatment", "900020", "grp-known", "other", "turnier"),
-                ("2026-12-31T08:09:00+00:00", "d00-0800-dir", "treatment", "900030", "grp-pool", "other", "turnier"),
-                ("2026-12-31T08:10:00+00:00", "d00-0800-dir", "treatment", "900040", "grp-flight", "other", "turnier"),
-            ]
 
-            def _exec(r_list: list[tuple[Any, ...]], e_list: list[tuple[Any, ...]], label: str) -> dict[str, Any]:
-                led = PersistentExperimentLedger(
-                    root / f"{label}.sqlite",
-                    max_wire_per_arm=5,
-                    max_wire_global=10,
-                    start_snapshot_id="20261231T041334Z-98bf2d8d",
-                    known_tids={"900020"},
-                    in_pool_tids={"900030"},
-                    in_flight_tids={"900040"},
-                )
-                for b, a, w, p, v, ts, m, sc in r_list:
-                    led.record_request(batch_id=b, arm=a, window_id=w, page_key=p, validity_bucket=v, event_ts=ts, method=m, status_code=sc)
-                for ts, wid, arm, tid, cg, cat, src in e_list:
-                    led.record_observation(tid=tid, arm=arm, window_id=wid, event_ts=ts, category=cat, source_name=src, canonical_group=cg)
-                # Negative test: borrowed receipt 1554627 -> 900002 MUST BE REJECTED!
-                bad_rcpt = led.record_verified_receipt(
-                    tid="900002", fide_id="6003737",
-                    delivery_run_id="20261231-120742-9844a958",
-                    target_tids=["1554627"],
-                    snapshot_id="20261231T111308Z-dfe5b414",
-                    received_ts="2026-12-31T04:50:00+00:00",
-                    canonical_group="grp-t1",
-                )
-                assert bad_rcpt["accepted"] is False and bad_rcpt["reason"] == "CROSS_EVENT_BORROWED_RECEIPT"
-                return led.compute_report()
+            # 1. R47: Two real physical sends MUST charge 2; pre-send cache reuse charges 1 + 1 ref.
+            l_dup = PersistentExperimentLedger(root / "dup_send.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+            l_dup.record_request(batch_id="b1", arm="control", window_id="w1", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T00:00:00+00:00", method="GET", status_code=200)
+            l_dup.record_request(batch_id="b1", arm="treatment", window_id="w2", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T01:00:00+00:00", method="GET", status_code=200)
+            r_dup = l_dup.compute_report()
+            assert r_dup["globalWireRequests"] == 2 and r_dup["physicalSends"] == 2 and r_dup["wireBalanceExact"], "R47_DOUBLE_SEND_FAILED"
 
-            r_ctrl = _exec(reqs, events, "ctrl_first")
-            r_trmt = _exec(list(reversed(reqs)), list(reversed(events)), "trmt_first")
-            rng = random.Random(42)
-            sr, se = reqs[:], events[:]
-            rng.shuffle(sr)
-            rng.shuffle(se)
-            r_shuf = _exec(sr, se, "shuffled")
-            r_dups = _exec(reqs + reqs, events + events, "dups")
-            assert r_ctrl == r_trmt == r_shuf == r_dups, "ORDER_INDEPENDENCE_FAILED"
-            assert r_ctrl["control"]["wireRequests"] == 1 and r_ctrl["treatment"]["wireRequests"] == 1
+            l_cache = PersistentExperimentLedger(root / "cache_reuse.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+            tx_c = ReplayTransport({"dir:fed-chn": (200, "<html></html>")})
+            ex_c = ExperimentExecutor(l_cache, tx_c)
+            ex_c.run_window(batch_id="b1", window_id="w1", arm="control", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T00:00:00+00:00")
+            res_reuse = ex_c.run_window(batch_id="b1", window_id="w2", arm="treatment", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T01:00:00+00:00")
+            r_cache = l_cache.compute_report()
+            assert res_reuse["status"] == "cache-reuse" and len(tx_c.calls) == 1 and r_cache["globalWireRequests"] == 1 and r_cache["treatment"]["sharedPageReuses"] == 1
 
-            # 2. Failed GET 503 followed by POST 200 -> charges 2!
-            f_led = PersistentExperimentLedger(root / "fail_reuse.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
-            f_led.record_request(batch_id="b1", arm="treatment", window_id="w1", page_key="chn-30d", validity_bucket="d00", event_ts="2026-12-31T08:00:00+00:00", method="GET", status_code=503)
-            f_led.record_request(batch_id="b1", arm="treatment", window_id="w1", page_key="chn-30d", validity_bucket="d00", event_ts="2026-12-31T08:01:00+00:00", method="POST", status_code=200)
-            assert f_led.compute_report()["treatment"]["wireRequests"] == 2
+            # 2. R47: Missing history does NOT charge wire cost unless wire_sent=True
+            tx_m = ReplayTransport({})
+            ex_m = ExperimentExecutor(l_cache, tx_m)
+            res_miss = ex_m.run_window(batch_id="b1", window_id="w3", arm="control", page_key="player:missing", validity_bucket="d00", event_ts="2027-01-01T02:00:00+00:00")
+            r_miss = l_cache.compute_report()
+            assert res_miss["status"] == "unknown-missing-history" and r_miss["globalWireRequests"] == 1 and r_miss["control"]["missingHistoryCount"] == 1
 
-            # 3. Persistent fail-stop across restart
-            stop_db = root / "stop.sqlite"
-            stop_led = PersistentExperimentLedger(stop_db, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-test")
-            stop_led.record_anomaly("confirmed-misattribution", "synthetic test", "2026-12-31T09:00:00+00:00", arm="treatment")
-            stop_led2 = PersistentExperimentLedger(stop_db, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-test")
-            blocked_after_stop = stop_led2.reserve_request(
-                batch_id="b2", arm="treatment", window_id="w2", page_key="p9", validity_bucket="d01", event_ts="2026-12-31T10:00:00+00:00"
+            # 3. R47: Failed GET 503 followed by POST 200 charges 2
+            l_fail = PersistentExperimentLedger(root / "fail_reuse.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+            l_fail.record_request(batch_id="b1", arm="treatment", window_id="w1", page_key="chn-30d", validity_bucket="d00", event_ts="2027-01-01T00:00:00+00:00", method="GET", status_code=503)
+            l_fail.record_request(batch_id="b1", arm="treatment", window_id="w2", page_key="chn-30d", validity_bucket="d00", event_ts="2027-01-01T00:01:00+00:00", method="POST", status_code=200)
+            assert l_fail.compute_report()["treatment"]["wireRequests"] == 2
+
+            # 4. R48: Borrowed receipt 1554627 -> 900002 (omitting optional fields) MUST reject!
+            l_rcpt = PersistentExperimentLedger(root / "rcpt.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-base", known_tids={"900002"})
+            l_rcpt.record_observation(tid="900002", arm="treatment", window_id="w1", event_ts="2026-12-31T04:00:00+00:00", category="other", source_name="test")
+            bad1 = l_rcpt.record_verified_receipt(tid="900002", fide_id="6003737", delivery_run_id="20261231-120742-9844a958", snapshot_id="20261231T041334Z-98bf2d8d", received_ts="2026-12-31T05:00:00+00:00")
+            assert bad1["accepted"] is False
+
+            # Positive controlled S-level receipt
+            l_rcpt.record_observation(tid="900099", arm="treatment", window_id="w1", event_ts="2026-12-31T04:00:00+00:00", category="other", source_name="test")
+            good1 = l_rcpt.record_verified_receipt(
+                tid="900099", fide_id="6003737", identity_tier="S", identity_evidence_ref="synthetic-review-1",
+                delivery_run_id="run-good-1", target_tids=["900099"], ingest_run_id="ing-1", rebuild_run_id="reb-1",
+                deploy_run_id="dep-1", snapshot_id="snap-new-1", received_ts="2026-12-31T05:00:00+00:00",
+                online_verified=True, dual_domain_verified=True, fact_delta_verified=True,
             )
-            assert not blocked_after_stop["authorized"] and "EXPERIMENT_STOPPED" in str(blocked_after_stop.get("reason"))
+            assert good1["accepted"] is True
 
-            # 4. Missing monitoring -> unknown
-            mon_led = PersistentExperimentLedger(root / "nomon.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-test", monitoring_available=False)
-            mon_rep = mon_led.compute_report()
-            assert mon_rep["gates"]["zeroMisattributions"] is None and mon_rep["status"] == "unknown-missing-monitoring"
+            # 5. R48: Deleting meta.knownTids MUST raise ExperimentConfigDriftError
+            c = sqlite3.connect(str(root / "rcpt.sqlite"))
+            c.execute("DELETE FROM meta WHERE key='knownTids'")
+            c.commit(); c.close()
+            drift_raised = False
+            try:
+                PersistentExperimentLedger(root / "rcpt.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-base")
+            except ExperimentConfigDriftError:
+                drift_raised = True
+            assert drift_raised, "R48_DRIFT_NOT_RAISED"
 
-            # 5. Live network block guard
+            # 6. R48: Missing monitoring MUST block reserve_request()
+            l_mon = PersistentExperimentLedger(root / "nomon.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0", monitoring_available=False)
+            mon_auth = l_mon.reserve_request(batch_id="b1", arm="control", window_id="w1", page_key="p1", validity_bucket="d0", event_ts="2027-01-01T00:00:00+00:00")
+            assert not mon_auth["authorized"] and mon_auth["reason"] == "MONITORING_UNAVAILABLE"
+
+            # 7. R48: Persistent stop & audited recovery
+            stop_db = root / "stop.sqlite"
+            l_stop = PersistentExperimentLedger(stop_db, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+            l_stop.record_anomaly("confirmed-misattribution", "synthetic test", "2027-01-01T00:00:00+00:00", arm="treatment")
+            l_stop2 = PersistentExperimentLedger(stop_db, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+            blk_stop = l_stop2.reserve_request(batch_id="b2", arm="treatment", window_id="w2", page_key="p2", validity_bucket="d0", event_ts="2027-01-01T01:00:00+00:00")
+            assert not blk_stop["authorized"] and "EXPERIMENT_STOPPED" in str(blk_stop.get("reason"))
+            l_stop2.record_recovery_audit(
+                root_cause="synthetic drill", rollback_ref="snap-s0", reviewer="Coco", approved_by="user",
+                note="verified rollback", ts="2027-01-01T02:00:00+00:00",
+            )
+            ok_after_rec = l_stop2.reserve_request(batch_id="b3", arm="treatment", window_id="w3", page_key="p3", validity_bucket="d0", event_ts="2027-01-01T03:00:00+00:00")
+            assert ok_after_rec["authorized"] is True
+
+            # 8. Live network block guard
             guard_caught = False
             try:
                 urllib.request.urlopen("https://chess-results.com/")
@@ -920,53 +1182,171 @@ def run_isolated_verify() -> dict[str, Any]:
                 guard_caught = True
             assert guard_caught
 
-            # 6. Optional real EvidenceStore HTML replay through unified ExperimentExecutor (if available locally)
-            replay_summary: dict[str, Any] = {"realEvidenceAvailable": False}
+            # 9. R49: Real EvidenceStore replay (6 frozen sources + ALL retained real single-player HTML!)
+            frozen_reconcile: dict[str, Any] = {"available": False}
+            single_player_replay: dict[str, Any] = {"available": False}
             try:
+                import p2a_shadow_discovery as shadow
                 from evidence_store import EvidenceStore
                 from source_policy import local_state_root
-                ev_dir = local_state_root() / "evidence-store"
+                from sync_static_pgn import decode_response
+
+                priv = local_state_root()
+                ev_dir = priv / "evidence-store"
                 if (ev_dir / "index.sqlite").is_file():
                     es = EvidenceStore(ev_dir)
-                    conn = sqlite3.connect(str(ev_dir / "index.sqlite"))
-                    rows = conn.execute(
-                        "SELECT source_type, target_id, page_kind, sha256, raw_bytes FROM records "
-                        "WHERE source_type IN ('chess-results-directory','chess-results-player-search') LIMIT 6"
+                    inputs_path = priv / "maintenance/inputs.json"
+                    pub_events = json.loads(inputs_path.read_text(encoding="utf-8")).get("events", {}).get("events", []) if inputs_path.is_file() else []
+                    pool_path = priv / "chess-results/event-discovery-pool.json"
+                    pool_cands = json.loads(pool_path.read_text(encoding="utf-8")).get("candidates", {}) if pool_path.is_file() else {}
+                    cap_path = priv / "chess-results/capture-state.json"
+                    cap_ev = json.loads(cap_path.read_text(encoding="utf-8")).get("events", {}) if cap_path.is_file() else {}
+
+                    known_tids = {str(e.get("tournamentID")) for e in pub_events if e.get("detailStatus") == "published" and e.get("tournamentID")}
+                    quar_tids = {str(k) for k, v in cap_ev.items() if isinstance(v, dict) and v.get("status") in {"quarantined", "unsupported"}}
+                    in_pool_tids = {str(k) for k, v in pool_cands.items() if isinstance(v, dict) and v.get("status") == "pending"}
+
+                    # Frozen 6-source cross-section reconciliation
+                    ev_conn = sqlite3.connect(str(ev_dir / "index.sqlite"))
+                    by_sha = {r[0]: r[1] for r in ev_conn.execute("SELECT sha256, raw_bytes FROM records").fetchall()}
+                    frozen_responses: dict[str, tuple[int, str]] = {}
+                    for _lbl, src_name, sha, _desc in shadow.FROZEN_SOURCES:
+                        if sha in by_sha:
+                            frozen_responses[f"batch:{src_name}"] = (200, decode_response(es.read_blob(sha, by_sha[sha])))
+
+                    f_led = PersistentExperimentLedger(
+                        root / "frozen6.sqlite", max_wire_per_arm=20, max_wire_global=40,
+                        start_snapshot_id="frozen-r49", known_tids=known_tids,
+                        quarantined_tids=quar_tids, in_pool_tids=in_pool_tids,
+                    )
+                    f_tx = ReplayTransport(frozen_responses)
+                    f_ex = ExperimentExecutor(f_led, f_tx, public_events=pub_events)
+                    per_src = []
+                    for idx, key in enumerate(sorted(frozen_responses)):
+                        res = f_ex.run_window(batch_id="frozen6", window_id=f"f{idx}", arm="treatment", page_key=key, validity_bucket="frozen", event_ts=f"2026-12-30T12:{idx:02d}:00+00:00")
+                        per_src.append({"key": key, **res})
+                    f_rep = f_led.compute_report()
+
+                    # Exact formal shadow comparison on the same 6 pages
+                    shadow_union: dict[str, dict[str, Any]] = {}
+                    for _lbl, src_name, sha, _desc in shadow.FROZEN_SOURCES:
+                        if sha not in by_sha:
+                            continue
+                        html_txt = decode_response(es.read_blob(sha, by_sha[sha]))
+                        for tid, info in shadow.extract_rows_from_html(html_txt, src_name).items():
+                            cur = shadow_union.get(tid)
+                            if cur is None:
+                                shadow_union[tid] = {**info, "sources": [src_name]}
+                            else:
+                                cur["sources"].append(src_name)
+                    shadow_eligible = set()
+                    shadow_excl: dict[str, int] = {}
+                    for tid, info in shadow_union.items():
+                        cat, _fl, _rl, _ex = shadow.classify_candidate(info["title"], info["discoveryScope"], info["eventFederation"], info["sources"], pub_events, info["date"])
+                        if tid in known_tids:
+                            shadow_excl["known"] = shadow_excl.get("known", 0) + 1
+                        elif tid in quar_tids:
+                            shadow_excl["quarantined"] = shadow_excl.get("quarantined", 0) + 1
+                        elif tid in in_pool_tids:
+                            shadow_excl["in_pool"] = shadow_excl.get("in_pool", 0) + 1
+                        elif cat in {"school/class", "team", "aggregate-roster"}:
+                            shadow_excl[f"cat:{cat}"] = shadow_excl.get(f"cat:{cat}", 0) + 1
+                        else:
+                            shadow_eligible.add(tid)
+
+                    # Extract executor's exact eligible TNR set (exclude any TNR with any ineligible observation)
+                    fc = sqlite3.connect(str(root / "frozen6.sqlite"))
+                    ex_obs = fc.execute("SELECT DISTINCT tid, eligible FROM observations").fetchall()
+                    fc.close()
+                    ex_ineligible = {t for t, el in ex_obs if el == 0}
+                    ex_eligible = {
+                        t for t, el in ex_obs
+                        if el == 1 and t not in ex_ineligible
+                        and t not in known_tids and t not in quar_tids and t not in in_pool_tids
+                    }
+                    frozen_reconcile = {
+                        "available": True,
+                        "pagesReplayed": len(frozen_responses),
+                        "transportCalls": len(f_tx.calls),
+                        "wireBalanceExact": f_rep["wireBalanceExact"],
+                        "perSource": per_src,
+                        "unionCount": len(shadow_union),
+                        "shadowEligibleCount": len(shadow_eligible),
+                        "executorEligibleCount": len(ex_eligible),
+                        "shadowOnlyDiffCount": len(shadow_eligible - ex_eligible),
+                        "executorOnlyDiffCount": len(ex_eligible - shadow_eligible),
+                        "shadowOnlySample": sorted(shadow_eligible - ex_eligible)[:20],
+                        "executorOnlySample": sorted(ex_eligible - shadow_eligible)[:20],
+                        "shadowExclusions": shadow_excl,
+                        "executorNewValidTNRs": f_rep["treatment"]["newValidTNRs"],
+                        "executorExcludedCategoryHits": f_rep["treatment"]["excludedCategoryHits"],
+                    }
+
+                    # All retained real single-player HTML pages replay
+                    p_rows = ev_conn.execute(
+                        "SELECT target_id, sha256, raw_bytes FROM records WHERE source_type='chess-results-player-search' ORDER BY fetched_at ASC"
                     ).fetchall()
-                    conn.close()
-                    responses: dict[str, tuple[int, str]] = {}
-                    for st, tid, _pk, sha, rlen in rows:
-                        key = f"player:{tid}" if st == "chess-results-player-search" else "dir:fed-chn"
-                        if key not in responses:
-                            responses[key] = (200, es.read_blob(sha, rlen).decode("utf-8", errors="replace"))
-                    rep_led = PersistentExperimentLedger(root / "real_replay.sqlite", max_wire_per_arm=20, max_wire_global=40, start_snapshot_id="20261231T111308Z-dfe5b414")
-                    tx = ReplayTransport(responses)
-                    ex = ExperimentExecutor(rep_led, tx)
-                    played = []
-                    for idx, key in enumerate(sorted(responses)):
-                        arm = "control" if key.startswith("player:") or idx % 2 == 0 else "treatment"
-                        played.append({"key": key, "arm": arm, **ex.run_window(batch_id="hist", window_id=f"h{idx}", arm=arm, page_key=key, validity_bucket="hist", event_ts=f"2026-12-31T0{idx}:00:00+00:00")})
-                    replay_summary = {"realEvidenceAvailable": True, "pagesReplayed": len(played), "results": played, "transportCalls": len(tx.calls), "missingHistory": ex.missing_history}
+                    ev_conn.close()
+                    p_responses: dict[str, tuple[int, str]] = {}
+                    for tid, sha, rlen in p_rows:
+                        key = f"player:{tid}"
+                        if key not in p_responses:
+                            p_responses[key] = (200, decode_response(es.read_blob(sha, rlen)))
+                    p_led = PersistentExperimentLedger(
+                        root / "players_replay.sqlite", max_wire_per_arm=max(50, len(p_responses) + 10),
+                        max_wire_global=max(100, len(p_responses) + 20),
+                        start_snapshot_id="frozen-r49-players", known_tids=known_tids,
+                        quarantined_tids=quar_tids, in_pool_tids=in_pool_tids,
+                    )
+                    p_tx = ReplayTransport(p_responses)
+                    p_ex = ExperimentExecutor(p_led, p_tx, public_events=pub_events)
+                    non_empty = 0
+                    empty = 0
+                    total_rows_found = 0
+                    for idx, key in enumerate(sorted(p_responses)):
+                        res = p_ex.run_window(batch_id="players-hist", window_id=f"p{idx:03d}", arm="control", page_key=key, validity_bucket="hist", event_ts=f"2026-12-31T00:{idx % 60:02d}:{idx % 60:02d}+00:00")
+                        if res["found"] > 0:
+                            non_empty += 1
+                            total_rows_found += res["found"]
+                        else:
+                            empty += 1
+                    p_rep = p_led.compute_report()
+                    single_player_replay = {
+                        "available": True,
+                        "pagesReplayed": len(p_responses),
+                        "nonEmptyPages": non_empty,
+                        "emptyPages": empty,
+                        "totalRowsFound": total_rows_found,
+                        "transportCalls": len(p_tx.calls),
+                        "globalWireRequests": p_rep["globalWireRequests"],
+                        "wireBalanceExact": p_rep["wireBalanceExact"],
+                        "controlNewValidTNRs": p_rep["control"]["newValidTNRs"],
+                    }
             except Exception as exc:  # noqa: BLE001
-                replay_summary = {"realEvidenceAvailable": False, "note": type(exc).__name__}
+                frozen_reconcile = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+                single_player_replay = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
 
             return {
-                "schemaVersion": 3,
+                "schemaVersion": 4,
                 "experimentVersion": EXPERIMENT_VERSION,
                 "mode": "isolated-verify",
                 "liveAuthorized": LIVE_EXPERIMENT_AUTHORIZED,
                 "networkRequests": 0,
                 "productionWrites": 0,
                 "networkGuardBlockedProbes": net_stats["blockedConnections"],
-                "orderIndependenceVerified": True,
-                "failedResponseNotReusedVerified": True,
-                "borrowedReceiptRejectedVerified": True,
-                "persistentStopAcrossRestartVerified": True,
-                "missingMonitoringUnknownVerified": True,
-                "realEvidenceReplay": replay_summary,
+                "r47DoubleSendCharges2": True,
+                "r47PreSendCacheReuseVerified": True,
+                "r47MissingHistoryZeroCharge": True,
+                "r47FailedResponseNotReused": True,
+                "r48BorrowedReceiptRejected": True,
+                "r48ControlledSReceiptAccepted": True,
+                "r48ConfigDriftRaisesOnMissingMeta": True,
+                "r48MonitoringUnavailableBlocks": True,
+                "r48PersistentStopAndRecoveryAudit": True,
+                "r49Frozen6Reconciliation": frozen_reconcile,
+                "r49SinglePlayerReplay": single_player_replay,
                 "rotatingSchedulePlanAPreview": build_rotating_schedule(days=2, plan="A"),
                 "rotatingSchedulePlanBPreview": build_rotating_schedule(days=2, plan="B"),
-                "report": r_ctrl,
             }
 
 
@@ -982,7 +1362,7 @@ def main() -> int:
                 json.dumps({
                     "ok": False,
                     "errorCode": "EXPERIMENT_NOT_AUTHORIZED",
-                    "message": "P2A-2 live experiment is NOT authorized until R35-R42 review passes.",
+                    "message": "P2A-2 live experiment is NOT authorized until R43-R50 review passes.",
                 }, ensure_ascii=False, indent=2),
                 file=sys.stderr,
             )

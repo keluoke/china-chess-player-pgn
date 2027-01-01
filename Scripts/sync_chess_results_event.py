@@ -1312,6 +1312,15 @@ class EventCollector:
         if cached is not None:
             body, url = cached
             self.pages_cached += 1
+            body_bytes = body.encode("utf-8")
+            if not any(s.get("kind") == kind for s in self.snapshots):
+                self.snapshots.append({
+                    "kind": kind, "url": url,
+                    "sha256": hashlib.sha256(body_bytes).hexdigest(),
+                    "bytes": len(body_bytes),
+                    "cached": True,
+                    "localPrivatePath": f"raw/chess-results/tnr{self.tid}/{kind}.html.gz",
+                })
         elif self.options.offline:
             raise EventCaptureError(
                 "PAGE_CACHE_MISS",
@@ -1815,10 +1824,26 @@ def _merge_comparable(payload: dict[str, Any]) -> dict[str, Any]:
                 for ref in v
             ]
         elif k == "rounds" and isinstance(v, list):
-            comp[k] = [
-                {**rnd, "sourceURL": _normalize_comparable_url(rnd.get("sourceURL"))} if isinstance(rnd, dict) else rnd
-                for rnd in v
-            ]
+            norm_rounds = []
+            for rnd in v:
+                if isinstance(rnd, dict):
+                    nr = {**rnd, "sourceURL": _normalize_comparable_url(rnd.get("sourceURL"))}
+                    if isinstance(rnd.get("pairings"), list):
+                        nr["pairings"] = [
+                            {**pr, "pgnURL": _normalize_comparable_url(pr.get("pgnURL"))}
+                            if isinstance(pr, dict) and pr.get("pgnURL")
+                            else pr
+                            for pr in rnd["pairings"]
+                        ]
+                    norm_rounds.append(nr)
+                else:
+                    norm_rounds.append(rnd)
+            comp[k] = norm_rounds
+        elif k == "evidence" and isinstance(v, dict):
+            comp[k] = {
+                ek: _normalize_comparable_url(ev) if ek.endswith("URL") else ev
+                for ek, ev in v.items()
+            }
         elif k == "roundEvidence" and isinstance(v, dict):
             # R36: Exclude ONLY volatile observation metadata (observedAt, evidenceSha256, pageKinds);
             # ALL business round/standings/conflict fields remain strictly compared!

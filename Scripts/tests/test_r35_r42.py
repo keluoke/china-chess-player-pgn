@@ -65,7 +65,7 @@ class R35StandingsCoverageTests(unittest.TestCase):
         rep = audit_round_gaps.audit_round_gaps(pub, pool, cap)
         by_tid = {g["tournamentID"]: g["classification"] for g in rep["gaps"]}
         self.assertEqual(by_tid["101"], "standings-lagging")
-        self.assertEqual(by_tid["102"], "paired-no-public-results")
+        self.assertEqual(by_tid["102"], "verified-paired-no-public-results")
 
 
 class R36EvidenceAndNoOpTests(unittest.TestCase):
@@ -229,7 +229,14 @@ class R41CounterexampleTests(unittest.TestCase):
             self.assertFalse(led.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="r1", snapshot_id="snap0", received_ts="2026-12-31T09:00:00+00:00")["accepted"])
             self.assertFalse(led.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="r1", snapshot_id="snap1", received_ts="2026-12-31T07:00:00+00:00")["accepted"])
             self.assertFalse(led.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="r1", snapshot_id="snap1", received_ts="2026-12-31T09:00:00+00:00", identity_tier="A")["accepted"])
-            self.assertTrue(led.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="r1", snapshot_id="snap1", received_ts="2026-12-31T09:00:00+00:00")["accepted"])
+            # Missing mandatory evidence/cloud/verification fields MUST reject (R48)!
+            self.assertFalse(led.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="r1", snapshot_id="snap1", received_ts="2026-12-31T09:00:00+00:00")["accepted"])
+            self.assertTrue(led.record_verified_receipt(
+                tid="500", fide_id="8600001", identity_tier="S", identity_evidence_ref="review:r48",
+                delivery_run_id="r1", target_tids=["500"], ingest_run_id="i1", rebuild_run_id="b1", deploy_run_id="d1",
+                snapshot_id="snap1", received_ts="2026-12-31T09:00:00+00:00",
+                online_verified=True, dual_domain_verified=True, fact_delta_verified=True,
+            )["accepted"])
 
 
 if __name__ == "__main__":

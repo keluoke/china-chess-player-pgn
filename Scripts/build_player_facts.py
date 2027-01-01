@@ -152,8 +152,20 @@ def mapping_index() -> dict[str, dict[str, str]]:
 def detail_contexts(
     registry: dict[str, dict[str, Any]],
     names: dict[str, str],
+    *,
+    reference_date: dt.date | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     mappings = mapping_index()
+    reviewed_links: set[tuple[str, str]] = set()
+    links_path = ROOT / "data/manual/player-identity-links.csv"
+    if links_path.is_file():
+        with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
+            for lrow in csv.DictReader(lh):
+                lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
+                ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
+                if lfid and ltid and clean(lrow.get("status") or "confirmed").lower() in {"confirmed", "approved", "verified"}:
+                    reviewed_links.add((lfid, ltid))
+    ref_today = reference_date or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
     contexts: dict[str, dict[str, Any]] = {}
     facts: dict[tuple[str, str], dict[str, Any]] = {}
     for path in sorted(EVENT_DETAILS.glob("tnr*.json")):
@@ -196,6 +208,29 @@ def detail_contexts(
             or re_ev.get("standingsLagging")
             or (st_through is not None and str(st_through).isdigit() and max_rnd > int(st_through))
         )
+        # R43: Ongoing events must NOT emit provisional rank/score as final standings.
+        ev_date_end_raw = clean(payload.get("dateEnd"))[:10]
+        try:
+            ev_date_end = dt.date.fromisoformat(ev_date_end_raw) if ev_date_end_raw else None
+        except ValueError:
+            ev_date_end = None
+        ev_planned = re_ev.get("sourceDeclaredRounds") or re_ev.get("poolPlannedRounds") or payload.get("roundCount") or 0
+        try:
+            ev_planned_int = int(ev_planned)
+        except (TypeError, ValueError):
+            ev_planned_int = 0
+        is_ongoing = bool(
+            ev_date_end is not None
+            and (
+                ev_date_end > ref_today
+                or (ev_date_end == ref_today and re_ev.get("officialFinished") is False and ev_planned_int > max_rnd)
+            )
+        )
+        suppress_final = st_lagging or is_ongoing
+        pending_through = (
+            int(st_through) if (st_through is not None and str(st_through).isdigit())
+            else (max_rnd if max_rnd > 0 else None)
+        )
         for player_no in sorted(set(roster) | set(standings), key=lambda value: (len(value), value)):
             merged = {**standings.get(player_no, {}), **roster.get(player_no, {})}
             # Rank/score are result facts and therefore come from standings.
@@ -206,6 +241,13 @@ def detail_contexts(
             fide_id, basis = resolve_person(merged, registry, names)
             if not fide_id:
                 continue
+            # R44: D4 identity tier annotation — NEVER promote name-only matches to S!
+            if basis == "explicit-fide-id" or (fide_id, tid) in reviewed_links:
+                id_tier = "S"
+                legacy_retained = False
+            else:
+                id_tier = "A"
+                legacy_retained = True
             fact = {
                 "id": f"fide:{fide_id}|event:{tid}",
                 "fideID": fide_id,
@@ -216,12 +258,14 @@ def detail_contexts(
                 "canonicalEventID": mapping.get("canonicalEventID") or None,
                 "date": clean(payload.get("dateEnd") or payload.get("dateBegin")) or None,
                 "playerNo": player_no,
-                "rank": None if st_lagging else (clean(standings.get(player_no, {}).get("rank")) or None),
-                "score": None if st_lagging else (clean(standings.get(player_no, {}).get("score")) or None),
-                **({"standingsPending": True, **({"standingsThroughRound": int(st_through)} if st_through is not None and str(st_through).isdigit() else {})} if st_lagging else {}),
+                "rank": None if suppress_final else (clean(standings.get(player_no, {}).get("rank")) or None),
+                "score": None if suppress_final else (clean(standings.get(player_no, {}).get("score")) or None),
+                **({"standingsPending": True, **({"standingsThroughRound": pending_through} if pending_through is not None else {})} if suppress_final else {}),
                 "rounds": payload.get("roundCount") or None,
                 "participants": participant_count or None,
                 "identityBasis": basis,
+                "identityTier": id_tier,
+                **({"legacyRetained": True} if legacy_retained else {}),
             }
             facts[(fide_id, tid)] = {key: value for key, value in fact.items() if value is not None}
     return contexts, sorted(

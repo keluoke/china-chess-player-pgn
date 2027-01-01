@@ -355,6 +355,14 @@ def build_upstream_event(
         if detail.get("eventComplete"):
             event["eventComplete"] = True
         event["replayCoverage"] = detail.get("replayCoverage")
+        if detail.get("eventStatus"):
+            event["eventStatus"] = detail.get("eventStatus")
+        if detail.get("standingsFinal") is False:
+            event["standingsFinal"] = False
+        if detail.get("standingsLagging"):
+            event["standingsLagging"] = True
+        if detail.get("standingsThroughRound") is not None:
+            event["standingsThroughRound"] = detail.get("standingsThroughRound")
         if detail.get("playableComplete"):
             event["playableComplete"] = True
     if canonical_event_id:
@@ -471,6 +479,10 @@ def build_detail_only_event(
         **({"pgnSourceStatus": detail.get("pgnSourceStatus")} if detail.get("pgnSourceStatus") else {}),
         **({"eventComplete": True} if detail.get("eventComplete") else {}),
         "replayCoverage": detail.get("replayCoverage"),
+        **({"eventStatus": detail.get("eventStatus")} if detail.get("eventStatus") else {}),
+        **({"standingsFinal": False} if detail.get("standingsFinal") is False else {}),
+        **({"standingsLagging": True} if detail.get("standingsLagging") else {}),
+        **({"standingsThroughRound": detail.get("standingsThroughRound")} if detail.get("standingsThroughRound") is not None else {}),
         **({"playableComplete": True} if detail.get("playableComplete") else {}),
     }
 

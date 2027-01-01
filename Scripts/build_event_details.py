@@ -160,7 +160,7 @@ def prepare_event_people(
     names: dict[str, str],
     registry: dict[str, dict[str, Any]],
 ) -> None:
-    """A name-only match must never assign one FIDE ID to two roster slots."""
+    """A name-only match must never assign one FIDE ID to two roster slots or override federation conflicts (R44)."""
     people = [
         person for collection in ("players", "standings")
         for person in payload.get(collection, [])
@@ -185,11 +185,24 @@ def prepare_event_people(
         candidates.append((person, candidate, slot, bool(explicit)))
     for person, candidate, slot, explicit in candidates:
         confirmed = explicit_slots.get(candidate, set())
-        inferred_safe = len(slots.get(candidate, set())) <= 1 or (
-            len(confirmed) == 1 and slot in confirmed
+        reg_row = registry.get(candidate, {}) if candidate else {}
+        src_fed = clean(person.get("federation")).upper()
+        reg_fed = clean(reg_row.get("federation")).upper()
+        fed_conflict = bool(not explicit and src_fed and reg_fed and src_fed != reg_fed)
+        inferred_safe = (
+            not fed_conflict
+            and (
+                len(slots.get(candidate, set())) <= 1
+                or (len(confirmed) == 1 and slot in confirmed)
+            )
         )
-        if candidate and not explicit and inferred_safe:
+        if explicit:
+            person["fideIdSource"] = "source-explicit"
+        elif candidate and inferred_safe:
             person["fideID"] = candidate
+            person["fideIdSource"] = "inferred-unique-name"
+        elif candidate and fed_conflict:
+            person["fideIdSource"] = "blocked-federation-conflict"
         apply_registry_identity(person, registry)
         minimize_public_location(person)
 
@@ -294,6 +307,7 @@ def public_completeness(report: dict[str, Any]) -> dict[str, Any]:
     counts = report.get("counts") or {}
     return {
         "replayCoverage": report.get("replayCoverage"),
+        **({"eventStatus": report.get("eventStatus")} if report.get("eventStatus") else {}),
         "counts": counts,
         "resultsStatus": report.get("resultsStatus"),
         "pgnAvailability": report.get("pgnAvailability"),
@@ -383,6 +397,12 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
                 totals["pairings"] += 1
         if report:
             payload["completeness"] = public_completeness(report)
+            ev_status = report.get("eventStatus") if isinstance(report.get("eventStatus"), dict) else {}
+            if ev_status:
+                payload["eventStatus"] = ev_status
+                payload["standingsFinal"] = bool(ev_status.get("standingsFinal", True))
+                if ev_status.get("standingsThroughRound") is not None:
+                    payload["standingsThroughRound"] = ev_status["standingsThroughRound"]
             if report.get("resultsStatus") == "results-complete":
                 totals["resultsComplete"] += 1
             elif report.get("resultsStatus") == "standings-lagging":
@@ -402,6 +422,7 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
         strip_private_fields(payload)
         output_path = OUTPUT / f"tnr{tid}.json"
         write_json(output_path, stamp(payload), ensure_ascii=False, indent=2)
+        ev_status_m = report.get("eventStatus") if (report and isinstance(report.get("eventStatus"), dict)) else {}
         manifest_events.append({
             "tournamentID": tid,
             "path": f"data/index/event-details/tnr{tid}.json",
@@ -415,6 +436,10 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
             **({"pgnSourceStatus": report.get("pgnSourceStatus")} if report else {}),
             **({"eventComplete": True} if report.get("eventComplete") else {}),
             "replayCoverage": report.get("replayCoverage"),
+            **({"eventStatus": ev_status_m} if ev_status_m else {}),
+            **({"standingsFinal": False} if ev_status_m.get("standingsFinal") is False else {}),
+            **({"standingsLagging": True} if payload.get("standingsLagging") else {}),
+            **({"standingsThroughRound": payload.get("standingsThroughRound")} if payload.get("standingsThroughRound") is not None else {}),
             **({"playableComplete": True} if report.get("playableComplete") else {}),
         })
         totals["events"] += 1

@@ -181,6 +181,7 @@ def select_event_queue(
     partial_tids=None,
     conflict_tids=None,
     parser_backfill_used_today=False,
+    pgn_retry_starvation_hours=12.0,
 ):
     """Select due event targets with R19/R30/R31 ongoing, 4-bucket replay/backfill, and backoff guards."""
     parser_ver = current_parser_version or _load_parser_version()
@@ -399,10 +400,105 @@ def select_event_queue(
         else:
             reason = "ordinary-due"
         skipped["reasons"][tid] = reason
-        # Lower rank = higher priority; live/recheck/gap ahead of parser backfill
-        tier = 0 if is_master else (2 if reason in {"parser-upgrade-backfill", "parser-upgrade-partial"} else 1)
-        queue.append((tier, -date, tid))
+        # Lower rank = higher priority; master=0, starved pgn-retry=0.5 (R45 anti-starvation,
+        # still obeys 2h ordinary cadence!), normal/ongoing/fresh pgn-retry=1, backfill=2.
+        if is_master:
+            tier = 0
+            sort_key = -date
+        elif reason == "pgn-retry":
+            ref_ts = next_retry_ts or cap_updated_ts or now_ts
+            overdue_secs = max(0.0, float(now_ts - ref_ts))
+            if overdue_secs >= float(pgn_retry_starvation_hours) * 3600.0:
+                tier = 0.5
+                sort_key = -overdue_secs
+            else:
+                tier = 1
+                sort_key = -date
+        elif reason in {"parser-upgrade-backfill", "parser-upgrade-partial"}:
+            tier = 2
+            sort_key = -date
+        else:
+            tier = 1
+            sort_key = -date
+        queue.append((tier, sort_key, tid))
     return queue, skipped
+
+
+def reconcile_player_window_state(
+    win_state,
+    cur_player_win,
+    candidate_players,
+    db_runs_rows,
+    runs_dir,
+    max_per_window=25,
+    player_history=None,
+):
+    """R45: Reconstruct exact queried player IDs & offsets (0/10/20) for the active window.
+
+    Never relies solely on counting ``result='ok'`` rows: inspects actual queried
+    IDs from ``runs/<run_id>/result.json`` (falling back to player history timestamps
+    when a run manifest lacks explicit targets). Guarantees <= ``max_per_window``
+    unique players and zero double-query across missing state / upgrade / restart.
+    """
+    pw = dict((win_state or {}).get("players") or {})
+    if pw.get("window") != cur_player_win:
+        if pw.get("window") and pw.get("completedOffsets") and len(pw.get("completedOffsets")) < 3:
+            win_state["lastMissedPlayerWindow"] = {
+                "window": pw.get("window"),
+                "completedOffsets": list(pw.get("completedOffsets")),
+            }
+        pw = {
+            "window": cur_player_win,
+            "completedOffsets": [],
+            "queriedPlayers": [],
+            "batch": list(candidate_players[:max_per_window]),
+        }
+    queried = {str(p) for p in (pw.get("queriedPlayers") or []) if p}
+    for row in (db_runs_rows or []):
+        rid = str(row[0] or "") if isinstance(row, (list, tuple)) else str(row or "")
+        if not rid:
+            continue
+        res_path = Path(runs_dir) / rid / "result.json"
+        if not res_path.is_file():
+            continue
+        try:
+            rj = json.loads(res_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for key in ("players", "targets", "queriedPlayers"):
+            val = rj.get(key)
+            if isinstance(val, dict):
+                queried.update(str(k) for k in val.keys() if k)
+            elif isinstance(val, list):
+                queried.update(str(x) for x in val if x)
+    # Also incorporate discovery-state timestamps inside current window.
+    for fid, info in (player_history or {}).items():
+        if not isinstance(info, dict):
+            continue
+        ts_val = epoch(info.get("lastCheckedAt") or info.get("lastAttemptedAt") or info.get("updatedAt"))
+        if ts_val and ts_val >= cur_player_win:
+            queried.add(str(fid))
+    batch_pool = list(pw.get("batch") or candidate_players[:max_per_window])[:max_per_window]
+    pw["batch"] = batch_pool
+    pw["queriedPlayers"] = sorted(queried)
+    done_offsets = set(pw.get("completedOffsets") or [])
+    for offset in (0, 10, 20):
+        slice_ids = [str(p) for p in batch_pool[offset:min(max_per_window, offset + 10)]]
+        if not slice_ids or all(fid in queried for fid in slice_ids):
+            done_offsets.add(offset)
+    # Fallback ONLY when zero run result files carry player lists and DB has ok rows
+    if not queried and db_runs_rows:
+        has_any_result_file = any(
+            (Path(runs_dir) / str(r[0] if isinstance(r, (list, tuple)) else r) / "result.json").is_file()
+            for r in db_runs_rows if (r[0] if isinstance(r, (list, tuple)) else r)
+        )
+        if not has_any_result_file:
+            for idx, off in enumerate((0, 10, 20)):
+                if idx < len(db_runs_rows):
+                    done_offsets.add(off)
+    pw["completedOffsets"] = sorted(done_offsets)
+    win_state["players"] = pw
+    return win_state, pw
 
 
 def tick(collector):
@@ -559,35 +655,33 @@ def tick(collector):
     cur_player_win = window(now, [7, 12, 18, 23])
     win_state_path = BASE / "window-state.json"
     win_state = read(win_state_path, {})
-    pw = win_state.get("players") or {}
-    if pw.get("window") != cur_player_win:
-        if pw.get("window") and pw.get("completedOffsets") and len(pw.get("completedOffsets")) < 3:
-            win_state["lastMissedPlayerWindow"] = {"window": pw.get("window"), "completedOffsets": pw.get("completedOffsets")}
-        pw = {"window": cur_player_win, "completedOffsets": [], "batch": players[:25]}
-        win_state["players"] = pw
-    # R38: Reconcile completed offsets from authoritative maintenance.sqlite runs
-    # so missing/reset window-state.json (first install, upgrade, restart) NEVER double-runs a window!
     ok_runs_in_win = db.execute(
         "SELECT run_id FROM runs WHERE task='players' AND started>=? AND result='ok' ORDER BY started ASC",
         (int(cur_player_win),),
     ).fetchall()
-    if ok_runs_in_win:
-        done_offsets = list(pw.get("completedOffsets") or [])
-        for idx, off in enumerate((0, 10, 20)):
-            if idx < len(ok_runs_in_win) and off not in done_offsets:
-                done_offsets.append(off)
-        pw["completedOffsets"] = sorted(done_offsets)
-        win_state["players"] = pw
+    win_state, pw = reconcile_player_window_state(
+        win_state,
+        cur_player_win,
+        players,
+        ok_runs_in_win,
+        ROOT / "runs",
+        max_per_window=25,
+        player_history=history,
+    )
     save(win_state_path, win_state)
     lock_busy_deferred = 0
     if players and len(pw.get("completedOffsets") or []) < 3:
         batch_pool = pw.get("batch") or players[:25]
+        already_queried = {str(p) for p in (pw.get("queriedPlayers") or [])}
         for offset in (0, 10, 20):
             if offset in (pw.get("completedOffsets") or []):
                 continue
-            batch = batch_pool[offset:min(25, offset + 10)]
+            batch = [p for p in batch_pool[offset:min(25, offset + 10)] if str(p) not in already_queried]
             if not batch:
                 pw.setdefault("completedOffsets", []).append(offset)
+                pw["completedOffsets"] = sorted(set(pw["completedOffsets"]))
+                win_state["players"] = pw
+                save(win_state_path, win_state)
                 continue
             outcome = perform("players", ["discover-events", "--", *batch])
             if outcome == "deferred":
@@ -595,7 +689,10 @@ def tick(collector):
                 break
             if not outcome:
                 break
+            already_queried.update(str(p) for p in batch)
+            pw["queriedPlayers"] = sorted(already_queried)
             pw.setdefault("completedOffsets", []).append(offset)
+            pw["completedOffsets"] = sorted(set(pw["completedOffsets"]))
             win_state["players"] = pw
             save(win_state_path, win_state)
     capture = read(POOL/"capture-state.json", {}).get("events", {})

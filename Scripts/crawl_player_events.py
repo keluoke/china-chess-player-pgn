@@ -673,6 +673,23 @@ def crawl(args: argparse.Namespace) -> dict[str, Any]:
         if rows:
             stats["withEvents"] += 1
         for r in rows:
+            # R44 D4 write guard: unresolved or mismatched FideID rows are kept ONLY
+            # as clues and NEVER written into formal player_events or name_map!
+            row_fid = re.sub(r"\D", "", str(r.get("fide_id_seen") or ""))
+            row_status = str(r.get("fide_id_status") or "")
+            if (
+                r.get("identity_unresolved")
+                or (row_status and row_status != "parsed")
+                or (row_fid and row_fid != fide_id)
+                or (row_status == "parsed" and not row_fid)
+            ):
+                stats.setdefault("unresolvedClues", []).append({
+                    "queryFideId": fide_id,
+                    "tnrid": r.get("tnrid"),
+                    "fideIdSeen": row_fid or None,
+                    "fideIdStatus": row_status or "unresolved",
+                })
+                continue
             key = (fide_id, r["tnrid"])
             events[key] = {
                 "fide_id": fide_id,

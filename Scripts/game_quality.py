@@ -54,10 +54,31 @@ def coverage_contract(report: dict) -> dict:
     """One serialized coverage vocabulary for catalog, details and series UI."""
     status = report.get('pgnIngestStatus', '')
     counts = report.get('counts') or {}
+    ev_status = report.get('eventStatus') if isinstance(report.get('eventStatus'), dict) else {}
+    lifecycle = ev_status.get('eventLifecycle') or 'finished'
+    captured = ev_status.get('capturedRounds') or counts.get('roundsCaptured') or 0
+    empty_rds = ev_status.get('emptyOrUnplayedRounds') or []
     if report.get('resultsStatus') == 'standings-lagging':
         code, label = 'unknown', '赛果待核验（排名滞后）'
     elif report.get('resultsStatus') != 'results-complete' or 'unresolved' in status:
         code, label = 'unknown', '棋谱覆盖待核验'
+    elif lifecycle == 'ongoing':
+        if report.get('playableComplete') and status == 'full-board-complete':
+            code, label = 'full', f'进行中 · 已收录至第 {captured} 轮 · 全台棋谱可复盘'
+        elif status in {'not-published', 'not-applicable'}:
+            code, label = 'none', f'进行中 · 已收录至第 {captured} 轮 · 来源未公开棋谱'
+        elif counts.get('archivedGames', 0):
+            code, label = 'partial', f'进行中 · 已收录至第 {captured} 轮 · 部分棋谱可复盘'
+        else:
+            code, label = 'unknown', f'进行中 · 已收录至第 {captured} 轮 · 棋谱待更新'
+    elif lifecycle == 'unverified-final-round':
+        empty_txt = '、'.join(str(r) for r in empty_rds) if empty_rds else '末'
+        if status in {'not-published', 'not-applicable'}:
+            code, label = 'unknown', f'已收录至第 {captured} 轮 · 第 {empty_txt} 轮待核验 · 来源未公开棋谱'
+        elif counts.get('archivedGames', 0):
+            code, label = 'partial', f'已收录至第 {captured} 轮 · 第 {empty_txt} 轮待核验 · 部分棋谱可复盘'
+        else:
+            code, label = 'unknown', f'已收录至第 {captured} 轮 · 第 {empty_txt} 轮待核验'
     elif report.get('playableComplete') and status == 'full-board-complete':
         code, label = 'full', '全台棋谱可复盘'
     elif report.get('playablePublishedComplete') and status == 'source-published-complete':

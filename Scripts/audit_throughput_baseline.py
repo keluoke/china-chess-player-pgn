@@ -44,6 +44,39 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return round(s[idx], 2)
 
 
+def _validate_opening_snapshot(
+    op: Any,
+    now_dt: dt.datetime,
+    *,
+    expected_snapshot_id: str | None = None,
+) -> tuple[bool, list[str], dt.datetime | None, list[str]]:
+    """R46: Strictly validate opening snapshot — NEVER treat ``{}`` or invalid data as verified."""
+    errors: list[str] = []
+    if not isinstance(op, dict):
+        return False, ["opening-snapshot-not-object"], None, []
+    raw_ts = op.get("capturedAt")
+    cap_dt = _parse_iso(raw_ts) if raw_ts else None
+    if not raw_ts or cap_dt is None:
+        errors.append("missing-or-invalid-capturedAt")
+    elif cap_dt > now_dt:
+        errors.append("capturedAt-in-future")
+    raw_tids = op.get("poolPendingTids")
+    if not isinstance(raw_tids, list):
+        errors.append("missing-or-invalid-poolPendingTids")
+        tids_list: list[str] = []
+    else:
+        tids_list = [str(t) for t in raw_tids]
+        if len(tids_list) != len(set(tids_list)):
+            errors.append("duplicate-poolPendingTids")
+        if any(not t.strip() for t in tids_list):
+            errors.append("blank-tid-in-poolPendingTids")
+    if expected_snapshot_id:
+        op_snap = op.get("liveSnapshotId") or op.get("snapshotId")
+        if op_snap and str(op_snap) != str(expected_snapshot_id):
+            errors.append(f"snapshot-mismatch:{op_snap}!={expected_snapshot_id}")
+    return len(errors) == 0, errors, cap_dt, tids_list
+
+
 def compute_throughput_baseline(
     *,
     maintenance_db: pathlib.Path,
@@ -52,6 +85,8 @@ def compute_throughput_baseline(
     capture_state_path: pathlib.Path,
     outbox_dir: pathlib.Path,
     opening_snapshot_path: pathlib.Path | None = None,
+    transition_log_path: pathlib.Path | None = None,
+    expected_snapshot_id: str | None = None,
     days: int = 7,
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -184,26 +219,107 @@ def compute_throughput_baseline(
             elif d.get("status") not in {"abandoned"}:
                 waiting_deliveries += 1
 
-    # 4b. Opening snapshot stock conservation (R40)
-    opening_info: dict[str, Any] = {"openingStatus": "unknown", "reason": "no-opening-snapshot"}
-    closing_pending = sum(1 for item in pool.values() if isinstance(item, dict) and item.get("status") == "pending")
+    # 4b. Opening snapshot strict validation & independent transition-log conservation (R46)
+    opening_info: dict[str, Any] = {"openingStatus": "unknown", "conserved": False, "reason": "no-opening-snapshot"}
+    cur_pending_tids = {str(k) for k, v in pool.items() if isinstance(v, dict) and v.get("status") == "pending"}
+    closing_pending = len(cur_pending_tids)
     if opening_snapshot_path and opening_snapshot_path.is_file():
-        op = json.loads(opening_snapshot_path.read_text(encoding="utf-8"))
-        op_pending_tids = set(str(t) for t in (op.get("poolPendingTids") or []))
-        cur_pending_tids = {str(k) for k, v in pool.items() if isinstance(v, dict) and v.get("status") == "pending"}
-        entered = sorted(cur_pending_tids - op_pending_tids)
-        removed = sorted(op_pending_tids - cur_pending_tids)
-        opening_info = {
-            "openingStatus": "verified",
-            "capturedAt": op.get("capturedAt"),
-            "openingPending": len(op_pending_tids),
-            "firstEligibleEntry": len(entered),
-            "removedOrExited": len(removed),
-            "closingPending": len(cur_pending_tids),
-            "conserved": (len(op_pending_tids) + len(entered) - len(removed)) == len(cur_pending_tids),
-            "enteredTidsSample": entered[:20],
-            "removedTidsSample": removed[:20],
-        }
+        try:
+            op = json.loads(opening_snapshot_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            op = None
+            opening_info = {
+                "openingStatus": "invalid",
+                "conserved": False,
+                "validationErrors": [f"unreadable-opening-json:{type(exc).__name__}"],
+            }
+        if op is not None:
+            ok, errs, cap_dt, op_tids_list = _validate_opening_snapshot(
+                op, now, expected_snapshot_id=expected_snapshot_id
+            )
+            if not ok:
+                opening_info = {
+                    "openingStatus": "invalid",
+                    "conserved": False,
+                    "validationErrors": errs,
+                    "capturedAt": op.get("capturedAt") if isinstance(op, dict) else None,
+                    "closingPending": closing_pending,
+                }
+            else:
+                op_pending_tids = set(op_tids_list)
+                set_entered = sorted(cur_pending_tids - op_pending_tids)
+                set_removed = sorted(op_pending_tids - cur_pending_tids)
+                if transition_log_path and transition_log_path.is_file():
+                    tx_entered: set[str] = set()
+                    tx_redue: set[str] = set()
+                    tx_completed: set[str] = set()
+                    tx_removed: set[str] = set()
+                    tx_errors: list[str] = []
+                    for lineno, line in enumerate(transition_log_path.read_text(encoding="utf-8").splitlines(), 1):
+                        s = line.strip()
+                        if not s:
+                            continue
+                        try:
+                            ev = json.loads(s)
+                        except json.JSONDecodeError:
+                            tx_errors.append(f"bad-jsonl-line:{lineno}")
+                            continue
+                        ev_ts = _parse_iso(ev.get("ts"))
+                        if ev_ts is None or (cap_dt and ev_ts < cap_dt) or ev_ts > now:
+                            continue
+                        tid_s = str(ev.get("tid") or "")
+                        kind = str(ev.get("kind") or "")
+                        if not tid_s:
+                            tx_errors.append(f"missing-tid-line:{lineno}")
+                            continue
+                        if kind == "first-eligible-entry":
+                            tx_entered.add(tid_s)
+                        elif kind == "re-due":
+                            tx_redue.add(tid_s)
+                        elif kind == "effective-completion":
+                            tx_completed.add(tid_s)
+                        elif kind == "quarantined-or-removed":
+                            tx_removed.add(tid_s)
+                        else:
+                            tx_errors.append(f"unknown-kind:{kind}")
+                    expected_closing = len(op_pending_tids) + len(tx_entered) + len(tx_redue) - len(tx_completed) - len(tx_removed)
+                    expected_set = (op_pending_tids | tx_entered | tx_redue) - tx_completed - tx_removed
+                    unexplained_entered = sorted(cur_pending_tids - expected_set)
+                    unexplained_exited = sorted(expected_set - cur_pending_tids)
+                    unexplained_delta = closing_pending - expected_closing
+                    conserved = (not tx_errors) and unexplained_delta == 0 and not unexplained_entered and not unexplained_exited
+                    opening_info = {
+                        "openingStatus": "verified",
+                        "conservationBasis": "transition-log-verified",
+                        "capturedAt": op.get("capturedAt"),
+                        "openingPending": len(op_pending_tids),
+                        "firstEligibleEntry": len(tx_entered),
+                        "reDue": len(tx_redue),
+                        "effectiveCompletion": len(tx_completed),
+                        "removedOrExited": len(tx_removed),
+                        "expectedClosingPending": expected_closing,
+                        "closingPending": closing_pending,
+                        "unexplainedDelta": unexplained_delta,
+                        "unexplainedEnteredTids": unexplained_entered[:20],
+                        "unexplainedExitedTids": unexplained_exited[:20],
+                        "transitionErrors": tx_errors,
+                        "conserved": conserved,
+                    }
+                else:
+                    opening_info = {
+                        "openingStatus": "verified-set-diff-only",
+                        "conservationBasis": "snapshot-set-diff-no-transition-log",
+                        "capturedAt": op.get("capturedAt"),
+                        "openingPending": len(op_pending_tids),
+                        "firstEligibleEntry": len(set_entered),
+                        "reDue": None,
+                        "effectiveCompletion": None,
+                        "removedOrExited": len(set_removed),
+                        "closingPending": closing_pending,
+                        "conserved": (len(op_pending_tids) + len(set_entered) - len(set_removed)) == closing_pending,
+                        "enteredTidsSample": set_entered[:20],
+                        "removedTidsSample": set_removed[:20],
+                    }
 
     # 4c. Historical formula error (control max(6, r*2+6) vs actual wire requests)
     formula_abs_errors: list[float] = []
@@ -380,6 +496,8 @@ def main() -> int:
     parser.add_argument("--capture-state", type=pathlib.Path, default=base / "chess-results" / "capture-state.json")
     parser.add_argument("--outbox", type=pathlib.Path, default=base / "outbox")
     parser.add_argument("--opening-snapshot", type=pathlib.Path)
+    parser.add_argument("--transition-log", type=pathlib.Path)
+    parser.add_argument("--expected-snapshot-id", type=str, default=None)
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--out", type=pathlib.Path)
     args = parser.parse_args()
@@ -391,6 +509,8 @@ def main() -> int:
         capture_state_path=args.capture_state,
         outbox_dir=args.outbox,
         opening_snapshot_path=args.opening_snapshot,
+        transition_log_path=args.transition_log,
+        expected_snapshot_id=args.expected_snapshot_id,
         days=args.days,
     )
     text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

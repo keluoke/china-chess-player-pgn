@@ -388,6 +388,15 @@ def build(root: Path, sid: str, now=None):
         if re.fullmatch(r'data/index/event-details/[A-Za-z0-9_-]+\.json',detail_path) and (docs/detail_path).is_file():
             detail=read(docs/detail_path)
             if detail.get('snapshotId')!=sid: raise ValueError('SEO_DETAIL_SNAPSHOT_MISMATCH')
+            ev_status=detail.get('eventStatus') if isinstance(detail.get('eventStatus'),dict) else {}
+            st_non_final=(detail.get('standingsFinal') is False) or bool(detail.get('standingsLagging')) or (ev_status.get('standingsFinal') is False)
+            st_through=detail.get('standingsThroughRound') if detail.get('standingsThroughRound') is not None else ev_status.get('standingsThroughRound')
+            st_heading_zh=ev_status.get('standingsHeading') or (f'暂列排名 · 截至第 {st_through} 轮' if (st_non_final and st_through is not None) else ('暂列排名' if st_non_final else '成绩摘要'))
+            st_heading_en=(f'Provisional Standings (through Round {st_through})' if (st_non_final and st_through is not None) else ('Provisional Standings' if st_non_final else 'Standings'))
+            notices=[str(x) for x in (detail.get('standingsNotice'), ev_status.get('roundStatusNote')) if x]
+            if notices:
+                body+='<p class="seo-status-notice">'+esc(' · '.join(notices))+'</p>'
+                body_en+='<p class="seo-status-notice">Standings are provisional or pending verification; see Chinese event details for notes.</p>'
             standings=detail.get('standings',[])[:15]
             roster={str(p.get('playerNo')):p for p in detail.get('players',[])}
             rows=[]
@@ -398,8 +407,8 @@ def build(root: Path, sid: str, now=None):
                 rows.append([esc(r.get('rank') or r.get('place') or '—'),player_link(players[ident]) if ident in players else esc(name),esc(r.get('points',r.get('score')) if r.get('points',r.get('score')) is not None else '—')])
                 label = anchor(english_routes[ident],english_name(players[ident])) if ident in players else esc(rp.get('name') or r.get('name') or '—')
                 rows_en.append([rows[-1][0],label,rows[-1][2]])
-            if rows_en: body_en += '<h2>Standings</h2>'+table(['Rank','Player','Points'],rows_en)
-            if rows:body+='<h2>成绩摘要</h2>'+table(['名次','棋手','积分'],rows)
+            if rows_en: body_en += f'<h2>{esc(st_heading_en)}</h2>'+table(['Rank','Player','Points'],rows_en)
+            if rows:body+=f'<h2>{esc(st_heading_zh)}</h2>'+table(['名次','棋手','积分'],rows)
         ev_matches = brilliancies_by_event.get(key) or brilliancies_by_event.get(e.get('id', '')) or brilliancies_by_event.get(e.get('name', '')) or []
         if ev_matches:
             b_links = [anchor(f'/brilliancies?id={bid}', f'{btitle}（{bmv} !!）') for bid, btitle, bmv in ev_matches]

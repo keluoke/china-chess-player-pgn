@@ -617,6 +617,7 @@ def event_report(
     public_archive_verified: bool = False,
     lichess_status: dict[str, Any] | None = None,
     offline_rematch_ids: set[str] | None = None,
+    reference_date: dt.date | None = None,
 ) -> dict[str, Any]:
     tid = clean(payload.get("tournamentID"))
     reviewed_rematch = tid in (
@@ -1030,6 +1031,87 @@ def event_report(
         "publishable": publishable,
     }
 
+    # R43: Four-dimension status contract separating lifecycle, captured rounds,
+    # standings coverage, and replay coverage (never conflate ongoing or unverified
+    # final rounds with finished "赛果完整").
+    ref_today = reference_date or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    date_end_raw = clean(payload.get("dateEnd"))[:10]
+    try:
+        date_end_obj = dt.date.fromisoformat(date_end_raw) if date_end_raw else None
+    except ValueError:
+        date_end_obj = None
+    declared_raw = re_ev.get("sourceDeclaredRounds") or re_ev.get("poolPlannedRounds")
+    try:
+        planned_rds = int(declared_raw) if declared_raw is not None else round_count
+    except (TypeError, ValueError):
+        planned_rds = round_count
+    planned_rds = max(planned_rds, max_captured_round)
+    empty_rds = [int(r) for r in (re_ev.get("emptyOrUnplayedRounds") or []) if str(r).isdigit()]
+    official_finished = re_ev.get("officialFinished")
+    unresolved_single_rds = [int(r) for r in (re_ev.get("unresolvedSinglePlayerRounds") or []) if str(r).isdigit()]
+    is_ongoing_event = bool(
+        date_end_obj is not None
+        and (
+            date_end_obj > ref_today
+            or (date_end_obj == ref_today and official_finished is False and planned_rds > max_captured_round)
+        )
+    )
+    missing_tail_rds = [r for r in range(max_captured_round + 1, planned_rds + 1)] if planned_rds > max_captured_round else []
+    if is_ongoing_event:
+        event_lifecycle = "ongoing"
+    elif (
+        missing_tail_rds
+        and empty_rds
+        and all(r in empty_rds for r in missing_tail_rds)
+        and not (re_ev.get("probeErrors") or [])
+    ):
+        event_lifecycle = "unverified-final-round"
+    else:
+        event_lifecycle = "finished"
+
+    display_through = st_through if st_through is not None else (max_captured_round or None)
+    if standings_lagging:
+        standings_cov = "lagging"
+        standings_final = False
+        standings_heading = f"暂列排名 · 截至第 {display_through} 轮" if display_through is not None else "暂列排名（待核验）"
+    elif event_lifecycle == "ongoing":
+        standings_cov = "interim"
+        standings_final = False
+        standings_heading = f"暂列排名 · 截至第 {display_through} 轮（进行中）" if display_through is not None else "暂列排名（进行中）"
+    elif event_lifecycle == "unverified-final-round":
+        standings_cov = "partial-unverified-end"
+        standings_final = False
+        standings_heading = f"已收录成绩排行 · 截至第 {display_through} 轮" if display_through is not None else "已收录成绩排行（末轮待核验）"
+    else:
+        standings_cov = "final"
+        standings_final = True
+        standings_heading = "最终成绩排行"
+
+    note_parts: list[str] = []
+    if standings_lagging:
+        if unresolved_single_rds:
+            note_parts.append(f"第 {'、'.join(str(r) for r in unresolved_single_rds)} 轮存在未决单人/轮空分值")
+        if score_mismatches:
+            note_parts.append(f"来源排名滞后，{score_mismatches} 人积分与已决对阵不符")
+    elif event_lifecycle == "ongoing":
+        note_parts.append(f"赛事进行中（计划 {planned_rds} 轮，已收录至第 {max_captured_round} 轮）")
+        if empty_rds:
+            note_parts.append(f"第 {'、'.join(str(r) for r in empty_rds)} 轮仅见编排尚无公开赛果")
+    elif event_lifecycle == "unverified-final-round":
+        note_parts.append(f"已收录至第 {max_captured_round} 轮；第 {'、'.join(str(r) for r in empty_rds)} 轮仅见编排无公开双人赛果（不推断取消或缩轮）")
+
+    report["eventStatus"] = {
+        "eventLifecycle": event_lifecycle,
+        "capturedRounds": max_captured_round,
+        "plannedRounds": planned_rds or None,
+        "emptyOrUnplayedRounds": empty_rds,
+        "standingsCoverage": standings_cov,
+        "standingsThroughRound": display_through,
+        "standingsFinal": standings_final,
+        "standingsHeading": standings_heading,
+        "officialFinished": official_finished,
+        "roundStatusNote": "；".join(note_parts) if note_parts else None,
+    }
     report["replayCoverage"] = coverage_contract(report)
     return report
 

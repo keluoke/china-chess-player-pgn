@@ -56,7 +56,7 @@ def _classify_gap(cap: dict[str, Any], pool_item: dict[str, Any], pr: int, dr: i
 
     if standings_lagging:
         return "standings-lagging", summary
-    if is_ongoing and not conflicts:
+    if is_ongoing and not re_ev.get("probeErrors"):
         return "ongoing-in-progress", summary
     if (
         empty_or_unplayed
@@ -65,8 +65,8 @@ def _classify_gap(cap: dict[str, Any], pool_item: dict[str, Any], pr: int, dr: i
         and not re_ev.get("probeErrors")
     ):
         # Bound to evidence SHA-256: paired on source with NO public decided results.
-        # Do NOT claim cancelled/shortened without independent confirmation (R35).
-        return "paired-no-public-results", summary
+        # Do NOT claim cancelled/shortened without independent confirmation (R35/R43).
+        return "verified-paired-no-public-results", summary
     return "needs-source-verification", summary
 
 

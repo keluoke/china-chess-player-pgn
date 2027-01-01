@@ -1057,7 +1057,7 @@ function renderEvent() {
     </div>
     ${sections.length ? `<nav class="event-section-nav" aria-label="赛事组别"><a class="action-link" href="?event=${encodeURIComponent(parent.id)}">全部组别</a>${sections.map(section=>`<a class="action-link" href="?event=${encodeURIComponent(section.tournamentID || section.id)}" aria-current="${section.id===(event.sectionID || event.id)?'page':'false'}">${escapeHTML(section.groupLabel || section.displayName)}${section.timeControl==='rapid'?' · 快棋':section.timeControl==='blitz'?' · 超快棋':''} · ${section.gameCount || 0} 局</a>`).join('')}</nav>` : ''}
     ${eventArchive ? pgnViewerBlock(eventViewerPlayer(event), {packages:[]}) : '<p class="event-empty">暂无可查看棋谱，可查阅本组逐轮对阵与成绩。</p>'}
-    ${eventDetail ? domesticEventData(event, eventDetail) : event.detailPath ? `<div class="event-loading">正在载入逐轮成绩与最终排名…</div>` : ""}
+    ${eventDetail ? domesticEventData(event, eventDetail) : event.detailPath ? `<div class="event-loading">正在载入逐轮成绩与排名…</div>` : ""}
     <p class="event-provenance">档案编号：${escapeHTML(event.tournamentID ?? event.id)}${event.evidenceURL ? " · 中文名已由社区核验" : ""}</p>
   `;
   const viewerPlayer = eventViewerPlayer(event);
@@ -1171,10 +1171,24 @@ function domesticEventData(event, detail) {
       </div>
       ${selectedRound ? `<div class="pairing-list">${(selectedRound.pairings ?? []).map(pairing => pairingRow(event, selectedRound.round, pairing)).join("") || `<div class="empty-state compact">该轮暂无对阵数据。</div>`}</div>` : `<div class="empty-state compact">暂无逐轮数据。</div>`}
     </details>`;
+  const evStatus = detail.eventStatus ?? event.eventStatus ?? {};
+  const standingsThrough = detail.standingsThroughRound ?? evStatus.standingsThroughRound ?? null;
+  const isStandingsNonFinal = detail.standingsFinal === false || Boolean(detail.standingsLagging) || evStatus.standingsFinal === false;
+  const standingsHeading = evStatus.standingsHeading
+    || (detail.standingsLagging
+      ? (standingsThrough != null ? `暂列排名 · 截至第 ${standingsThrough} 轮` : "暂列排名（待核验）")
+      : isStandingsNonFinal
+        ? (standingsThrough != null ? `暂列排名 · 截至第 ${standingsThrough} 轮` : "暂列排名")
+        : "最终成绩排行");
+  const statusNotices = [detail.standingsNotice, evStatus.roundStatusNote].filter(Boolean);
+  const noticeBanner = statusNotices.length
+    ? `<div class="event-status-notice empty-state compact" role="note"><strong>状态说明</strong><span>${statusNotices.map(item => escapeHTML(String(item))).join(" · ")}</span></div>`
+    : "";
   return `
+    ${noticeBanner}
     ${roundsSection}
     <details class="event-results-section event-fold"${foldOpen}>
-      <summary class="section-heading"><h3>最终成绩排行</h3><span>本组共 ${standings.length} 人</span></summary>
+      <summary class="section-heading"><h3>${escapeHTML(standingsHeading)}</h3><span>本组共 ${standings.length} 人</span></summary>
       <div class="standings-table-wrap"><table class="standings-table"><thead><tr><th>名次</th><th>棋手</th><th>FIDE ID</th><th>等级分</th><th>得分</th><th>单位</th></tr></thead><tbody>
         ${standings.map(row => `<tr><td>${escapeHTML(row.rank ?? "-")}</td><td>${eventSideControl(event, row, "")}</td><td>${escapeHTML(row.fideID || "无FIDE")}</td><td>${escapeHTML(row.rating || "-")}</td><td><strong>${escapeHTML(row.score || "-")}</strong></td><td>${escapeHTML(row.fideID ? (row.club || "-") : (publicLocationFromSighting(row) || "未公开"))}</td></tr>`).join("")}
       </tbody></table></div>
