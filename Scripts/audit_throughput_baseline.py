@@ -253,8 +253,19 @@ def compute_throughput_baseline(
                 set_removed = sorted(op_pending_tids - cur_pending_tids)
                 if transition_log_path and transition_log_path.is_file():
                     raw_events: list[tuple[dt.datetime, int, int, dict[str, Any]]] = []
+                    corrections_by_target: dict[str, dict[str, Any]] = {}
                     tx_errors: list[str] = []
                     tx_anomalies: list[str] = []
+                    retained_checks = 0
+                    applied_corrections: list[str] = []
+                    valid_kinds = {
+                        "first-eligible-entry",
+                        "re-due",
+                        "effective-completion",
+                        "quarantined-or-removed",
+                        "pool-retained-check",
+                        "correction",
+                    }
                     for lineno, line in enumerate(transition_log_path.read_text(encoding="utf-8").splitlines(), 1):
                         s = line.strip()
                         if not s:
@@ -268,15 +279,23 @@ def compute_throughput_baseline(
                         if ev_ts is None:
                             tx_errors.append(f"invalid-ts-line:{lineno}")
                             continue
+                        kind = str(ev.get("kind") or "").strip()
+                        if kind not in valid_kinds:
+                            tx_errors.append(f"unknown-kind:{kind}")
+                            continue
+                        if kind == "correction":
+                            target_eid = str(ev.get("targetEventId") or "").strip()
+                            corrected_kind = str(ev.get("correctedKind") or "").strip()
+                            if not target_eid or corrected_kind not in valid_kinds:
+                                tx_errors.append(f"invalid-correction-line:{lineno}")
+                                continue
+                            corrections_by_target[target_eid] = ev
+                            continue
                         if (cap_dt and ev_ts < cap_dt) or ev_ts > now:
                             continue
                         tid_s = str(ev.get("tid") or "").strip()
-                        kind = str(ev.get("kind") or "").strip()
                         if not tid_s:
                             tx_errors.append(f"missing-tid-line:{lineno}")
-                            continue
-                        if kind not in {"first-eligible-entry", "re-due", "effective-completion", "quarantined-or-removed"}:
-                            tx_errors.append(f"unknown-kind:{kind}")
                             continue
                         raw_cycle = ev.get("cycle", 1)
                         try:
@@ -285,8 +304,9 @@ def compute_throughput_baseline(
                             cycle_int = 1
                         raw_events.append((ev_ts, cycle_int, lineno, ev))
 
-                    # R54: Sort chronologically by (ts, cycle, lineno), deduplicate identical
-                    # business events, and replay active-set state transitions step-by-step.
+                    # R54/R61: Sort chronologically by (ts, cycle, lineno), apply explicit
+                    # auditable corrections without mutating source JSONL lines, deduplicate,
+                    # and replay active-set state transitions step-by-step.
                     raw_events.sort(key=lambda item: (item[0], item[1], item[2]))
                     seen_event_ids: set[str] = set()
                     deduped_count = 0
@@ -306,8 +326,14 @@ def compute_throughput_baseline(
                             deduped_count += 1
                             continue
                         seen_event_ids.add(event_id)
+                        if event_id in corrections_by_target:
+                            kind = str(corrections_by_target[event_id]["correctedKind"]).strip()
+                            applied_corrections.append(event_id)
                         by_task_type[str(ev.get("taskType") or "unspecified")] += 1
                         by_trigger[str(ev.get("trigger") or "unspecified")] += 1
+                        if kind == "pool-retained-check":
+                            retained_checks += 1
+                            continue
                         if kind == "first-eligible-entry":
                             if tid_s in active_set:
                                 tx_anomalies.append(f"duplicate-active-entry:{tid_s}@cycle{cycle_int}")
@@ -354,6 +380,8 @@ def compute_throughput_baseline(
                         "reDue": re_dues,
                         "effectiveCompletion": completions,
                         "removedOrExited": removals,
+                        "poolRetainedChecks": retained_checks,
+                        "appliedCorrections": applied_corrections,
                         "dedupedDuplicateEvents": deduped_count,
                         "expectedClosingPending": expected_closing,
                         "replayedActiveClosing": len(active_set),
@@ -482,6 +510,15 @@ def compute_throughput_baseline(
         and (dt_cap := _parse_iso(c.get("capturedAt"))) is not None
         and dt_cap.astimezone(ZONE).date() >= (now.date() - dt.timedelta(days=days - 1))
     )
+    # R61: Never equate eventOk (which includes ongoing checks & retries) with true pool drain!
+    if opening_info.get("openingStatus") == "verified" and opening_info.get("conserved"):
+        true_net_drain: int | None = int(opening_info["openingPending"]) - int(opening_info["closingPending"])
+        true_drain_basis = "verified-pool-conservation"
+        drain_status = "draining" if true_net_drain > 0 else ("growing" if true_net_drain < 0 else "flat")
+    else:
+        true_net_drain = None
+        true_drain_basis = "unknown-missing-verified-conservation"
+        drain_status = "unknown"
     return {
         "schemaVersion": 2,
         "networkRequests": 0,
@@ -502,11 +539,13 @@ def compute_throughput_baseline(
         },
         "windowSummary": {
             "dedupedNewTotal": total_new_window,
-            "eventCompletionsTotal": total_done_window,
+            "eventOkRunsTotal": total_done_window,
+            "effectivePoolCompletions": opening_info.get("effectiveCompletion") if opening_info.get("conserved") else None,
             "uniqueFirstCompletions": first_completions_in_win,
-            "netDrainTotal": total_done_window - total_new_window,
-            "drainStatus": "draining" if can_drain else ("cannot-drain" if total_new_window >= total_done_window and total_new_window > 0 else "unknown"),
-            "drainEta": None if not can_drain else "requires-multi-day-telemetry",
+            "netDrainTotal": true_net_drain,
+            "netDrainBasis": true_drain_basis,
+            "drainStatus": drain_status,
+            "drainEta": None if (true_net_drain is None or true_net_drain <= 0) else "requires-multi-day-telemetry",
             "telemetryCoverageNote": "Wire request telemetry begins 2026-12-30 evening; earlier days mark wire requests as incomplete/unknown.",
             "latencies": {
                 "sourceUpdateToQueryable": {"status": "unknown", "reason": "source-update-timestamp-unavailable"},

@@ -233,8 +233,10 @@ class R41CounterexampleTests(unittest.TestCase):
             self.assertFalse(led.record_verified_receipt(tid="500", fide_id="8600001", delivery_run_id="r1", snapshot_id="snap1", received_ts="2026-12-31T09:00:00+00:00")["accepted"])
             verifier = exp.ReceiptVerifier(
                 deliveries={"r1": {
+                    "manifestPresent": True, "bundleDigest": "sha-r1",
                     "targetTids": ["500"], "snapshotId": "snap1",
                     "ingestRunId": "i1", "rebuildRunId": "b1", "deployRunId": "d1",
+                    "ingestConclusion": "success", "rebuildConclusion": "success", "deployConclusion": "success",
                     "onlineVerified": True, "dualDomainVerified": True,
                 }},
                 target_facts={"snap1": {("tnr:500", "8600001"): {"identityTier": "S", "identityEvidenceRef": "review:r56"}}},

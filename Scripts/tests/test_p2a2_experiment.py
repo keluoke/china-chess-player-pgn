@@ -30,15 +30,18 @@ class P2A2ExperimentTests(unittest.TestCase):
         self.assertFalse(rep["liveAuthorized"])
         self.assertEqual(rep["networkRequests"], 0)
         self.assertEqual(rep["productionWrites"], 0)
-        self.assertTrue(rep["r55DoubleSendCharges2"])
-        self.assertTrue(rep["r55OrderInvariantCacheReuseWithObs"])
-        self.assertTrue(rep["r55ReservedUncertainNotCountedAsSent"])
-        self.assertTrue(rep["r55MonotonicFinalizeRejectsOverwrite"])
-        self.assertTrue(rep["r55Empty200NotCached"])
-        self.assertTrue(rep["r56FullFieldForgedReceiptRejected"])
-        self.assertTrue(rep["r56BaselinePairsPersistAcrossRestart"])
-        self.assertTrue(rep["r56OnTimeVsLateDistinguished"])
-        self.assertTrue(rep["r56ConfigDriftRaisesOnMissingMeta"])
+        self.assertTrue(rep["r62DoubleSendCharges2"])
+        self.assertTrue(rep["r62PersistedCacheAndScheduleBuffer47Invariant"])
+        self.assertTrue(rep["r62MissingTransportLogFailsExact"])
+        self.assertTrue(rep["r62ReservedUncertainNotCountedAsSent"])
+        self.assertTrue(rep["r62MonotonicFinalizeRejectsOverwrite"])
+        self.assertTrue(rep["r62Empty200NotCached"])
+        self.assertTrue(rep["r63CanonicalGroupOverrideForbidden"])
+        self.assertTrue(rep["r63FullFieldForgedReceiptRejected"])
+        self.assertTrue(rep["r63BaselinePairsPersistAcrossRestart"])
+        self.assertTrue(rep["r63ControlledPositiveSAcceptedOnce"])
+        self.assertTrue(rep["r63ConfigDriftRaisesOnMissingMeta"])
+        self.assertTrue(rep["r64StopRecoveryConsistentWithReserve"])
         self.assertGreaterEqual(rep["networkGuardBlockedProbes"], 1)
 
     def test_shared_page_single_charge_refetch_circuit_budget_and_restart(self) -> None:
@@ -72,8 +75,10 @@ class P2A2ExperimentTests(unittest.TestCase):
             led2.record_observation(tid="500", arm="treatment", window_id="w4", event_ts="2027-01-01T09:00:00+00:00", category="other", source_name="turnier")
             verifier = exp.ReceiptVerifier(
                 deliveries={"run1": {
+                    "manifestPresent": True, "bundleDigest": "sha-run1",
                     "targetTids": ["500"], "snapshotId": "snap1",
                     "ingestRunId": "i1", "rebuildRunId": "b1", "deployRunId": "d1",
+                    "ingestConclusion": "success", "rebuildConclusion": "success", "deployConclusion": "success",
                     "onlineVerified": True, "dualDomainVerified": True,
                 }},
                 target_facts={"snap1": {("tnr:500", "8600001"): {"identityTier": "S", "identityEvidenceRef": "review:r56"}}},
@@ -88,7 +93,9 @@ class P2A2ExperimentTests(unittest.TestCase):
             self.assertEqual(rep["treatment"]["verifiedParticipations"], 1)
             self.assertEqual(rep["globalWireRequests"], 3)
             self.assertEqual(rep["physicalSends"], 3)
-            self.assertTrue(rep["wireBalanceExact"])
+            # R62: Omitting independent TransportLog MUST keep wireBalanceExact=False
+            self.assertFalse(rep["wireBalanceExact"])
+            self.assertEqual(rep["transportVerificationStatus"], "unverified-missing-transport-log")
             self.assertTrue(rep["gates"]["zeroBudgetExceeded"])
 
     def test_order_independence_rotating_schedule_and_network_guard(self) -> None:

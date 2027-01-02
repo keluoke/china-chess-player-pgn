@@ -41,5 +41,9 @@ class EventRosterIdentityTest(unittest.TestCase):
         payload = self.roster([{"playerNo": "7", "name": "同名甲", "fideID": "123456"},
                                {"playerNo": "8", "name": "同名甲", "fideID": "123456"}])
         event.prepare_event_people(payload, {"同名甲": "123456"}, {})
-        self.assertEqual([x.get("fideID") for x in payload["players"]], ["123456"] * 2)
+        # R59: Conflicting explicit slots preserve raw sourceFideID separately and withhold formal fideID.
+        self.assertEqual([x.get("sourceFideID") for x in payload["players"]], ["123456"] * 2)
+        self.assertEqual([x.get("fideID") for x in payload["players"]], [None, None])
+        self.assertEqual([x.get("fideIdSource") for x in payload["players"]], ["blocked-explicit-multi-slot-conflict"] * 2)
+        self.assertEqual([x.get("formalPlayerLink") for x in payload["players"]], [False, False])
         self.assertEqual([x.get("fideID") for x in payload["standings"]], [None, None])

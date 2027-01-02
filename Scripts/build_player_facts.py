@@ -263,6 +263,43 @@ def mapping_index() -> dict[str, dict[str, str]]:
     return result
 
 
+def _parse_reviewed_links_csv(links_path: pathlib.Path) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
+    """Load event-level (fide_id, tid) and slot-level (fide_id, tid, player_no) confirmations (R59)."""
+    event_links: set[tuple[str, str]] = set()
+    slot_links: set[tuple[str, str, str]] = set()
+    if not links_path.is_file():
+        return event_links, slot_links
+    with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
+        for lrow in csv.DictReader(lh):
+            lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
+            ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
+            lslot = clean(lrow.get("player_no") or lrow.get("playerNo"))
+            status = clean(lrow.get("status") or "confirmed").lower()
+            if lfid and ltid and status in {"confirmed", "approved", "verified"}:
+                if lslot:
+                    slot_links.add((lfid, ltid, lslot))
+                else:
+                    event_links.add((lfid, ltid))
+    return event_links, slot_links
+
+
+def _split_reviewed_links(
+    reviewed_links: set[tuple[str, ...]] | None,
+) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
+    event_links: set[tuple[str, str]] = set()
+    slot_links: set[tuple[str, str, str]] = set()
+    for item in reviewed_links or set():
+        if len(item) == 3:
+            fid, tid, slot = clean(item[0]), clean(item[1]), clean(item[2])
+            if fid and tid and slot:
+                slot_links.add((fid, tid, slot))
+        elif len(item) == 2:
+            fid, tid = clean(item[0]), clean(item[1])
+            if fid and tid:
+                event_links.add((fid, tid))
+    return event_links, slot_links
+
+
 def detail_contexts(
     registry: dict[str, dict[str, Any]],
     names: dict[str, str],
@@ -270,21 +307,17 @@ def detail_contexts(
     reference_date: dt.date | None = None,
     legacy_name_keys: set[tuple[str, str, str]] | None = None,
     explicit_s_keys: set[tuple[str, str, str]] | None = None,
-    reviewed_links: set[tuple[str, str]] | None = None,
+    reviewed_links: set[tuple[str, ...]] | None = None,
     event_details_dir: pathlib.Path | None = None,
     require_baseline: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     mappings = mapping_index()
     if reviewed_links is None:
-        reviewed_links = set()
-        links_path = ROOT / "data/manual/player-identity-links.csv"
-        if links_path.is_file():
-            with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
-                for lrow in csv.DictReader(lh):
-                    lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
-                    ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
-                    if lfid and ltid and clean(lrow.get("status") or "confirmed").lower() in {"confirmed", "approved", "verified"}:
-                        reviewed_links.add((lfid, ltid))
+        event_reviewed_links, slot_reviewed_links = _parse_reviewed_links_csv(
+            ROOT / "data/manual/player-identity-links.csv"
+        )
+    else:
+        event_reviewed_links, slot_reviewed_links = _split_reviewed_links(reviewed_links)
     if legacy_name_keys is None or explicit_s_keys is None:
         loaded_legacy, loaded_s = load_legacy_identity_baseline(required=require_baseline)
         if legacy_name_keys is None:
@@ -329,24 +362,39 @@ def detail_contexts(
         status_info = classify_raw_event_standings_status(payload, reference_date=reference_date)
         suppress_final = not status_info["standingsFinal"]
         pending_through = status_info["standingsThroughRound"]
-        # Track duplicate resolved FIDE IDs across distinct slots in this event (R52).
+        # R52/R59: Track duplicate resolved FIDE IDs across distinct slots AND
+        # roster-vs-standings explicit ID disagreement within the same slot.
         resolved_slots: dict[str, set[str]] = defaultdict(set)
-        slot_resolutions: list[tuple[str, dict[str, Any], str, str]] = []
+        slot_resolutions: list[tuple[str, dict[str, Any], str, str, bool]] = []
         for player_no in sorted(set(roster) | set(standings), key=lambda value: (len(value), value)):
-            merged = {**standings.get(player_no, {}), **roster.get(player_no, {})}
+            r_row = roster.get(player_no, {})
+            s_row = standings.get(player_no, {})
+            r_fid = clean(r_row.get("fideID"))
+            s_fid = clean(s_row.get("fideID"))
+            if r_fid == "0":
+                r_fid = ""
+            if s_fid == "0":
+                s_fid = ""
+            slot_source_conflict = bool(r_fid and s_fid and r_fid != s_fid)
+            merged = {**s_row, **r_row}
             merged.update({
-                key: value for key, value in standings.get(player_no, {}).items()
+                key: value for key, value in s_row.items()
                 if value not in (None, "")
             })
-            fide_id, basis = resolve_person(merged, registry, names)
+            fide_id, basis = ("", "slot-source-conflict") if slot_source_conflict else resolve_person(merged, registry, names)
+            if r_fid:
+                resolved_slots[r_fid].add(player_no)
+            if s_fid:
+                resolved_slots[s_fid].add(player_no)
             if fide_id:
                 resolved_slots[fide_id].add(player_no)
-            slot_resolutions.append((player_no, merged, fide_id, basis))
-        for player_no, merged, fide_id, basis in slot_resolutions:
-            if not fide_id:
+            slot_resolutions.append((player_no, merged, fide_id, basis, slot_source_conflict))
+        for player_no, merged, fide_id, basis, slot_source_conflict in slot_resolutions:
+            if not fide_id or slot_source_conflict:
                 continue
             key_triple = (tid, player_no, fide_id)
-            in_reviewed = (fide_id, tid) in reviewed_links
+            in_slot_reviewed = (fide_id, tid, player_no) in slot_reviewed_links
+            in_event_reviewed = (fide_id, tid) in event_reviewed_links
             in_legacy_a = key_triple in legacy_name_keys
             in_legacy_s = key_triple in explicit_s_keys
             reg_row = registry.get(fide_id, {})
@@ -354,32 +402,38 @@ def detail_contexts(
             reg_fed = clean(reg_row.get("federation")).upper()
             fed_conflict = bool(src_fed and reg_fed and src_fed != reg_fed)
             multi_slot_conflict = len(resolved_slots.get(fide_id, set())) > 1
-            # R52: Strict legacy vs new formal identity write gate.
-            if in_reviewed:
+            # R59: Event-level confirmation can NEVER resolve multi-slot ambiguity
+            # or federation conflict; only an explicit slot-level confirmation can.
+            # Frozen legacy baseline rows (in_legacy_s / in_legacy_a) stay preserved
+            # untouched to guarantee zero unplanned stock drift.
+            if in_slot_reviewed and not fed_conflict:
+                id_tier = "S"
+                legacy_retained = False
+                basis = "reviewed-slot-link"
+            elif basis == "explicit-fide-id" and in_legacy_s:
+                id_tier = "S"
+                legacy_retained = False
+            elif basis == "unique-registry-name" and in_legacy_a:
+                id_tier = "A"
+                legacy_retained = True
+            elif multi_slot_conflict:
+                # Never allow last-write-wins or event-level confirmation on duplicate slots.
+                continue
+            elif in_event_reviewed and not fed_conflict:
                 id_tier = "S"
                 legacy_retained = False
             elif basis == "explicit-fide-id":
-                if in_legacy_s:
-                    # Preserve exact frozen baseline S row without silent deletion;
-                    # risk flags stay in read-only audit reports.
-                    id_tier = "S"
-                    legacy_retained = False
-                elif fed_conflict or multi_slot_conflict:
-                    # New explicit-ID row with federation or multi-slot conflict
-                    # requires independent evidence before entering formal S facts.
+                if fed_conflict:
+                    # New explicit-ID row with federation conflict requires
+                    # independent evidence before entering formal S facts.
                     continue
-                else:
-                    id_tier = "S"
-                    legacy_retained = False
-            elif basis == "unique-registry-name":
-                if in_legacy_a:
-                    # Exact frozen legacy match ONLY — never inherited by new events,
-                    # new/changed slots, homonyms, or non-registry explicit IDs.
-                    id_tier = "A"
-                    legacy_retained = True
-                else:
-                    continue
+                id_tier = "S"
+                legacy_retained = False
             else:
+                continue
+            if (fide_id, tid) in facts and facts[(fide_id, tid)].get("playerNo") != player_no:
+                # R59: Never overwrite an already-assigned slot via last-write-wins.
+                facts.pop((fide_id, tid), None)
                 continue
             fact = {
                 "id": f"fide:{fide_id}|event:{tid}",

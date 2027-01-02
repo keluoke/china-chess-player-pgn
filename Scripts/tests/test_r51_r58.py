@@ -151,8 +151,8 @@ class TestR52LegacyVsNewIdentityGate(unittest.TestCase):
             tp = pathlib.Path(tmp)
             players = [
                 {"playerNo": "1", "name": "Zhang San", "federation": "CHN"},
-                {"playerNo": "2", "name": "Zhang San", "federation": "CHN"},  # diff slot -> NOT inherited!
-                {"playerNo": "3", "name": "Li Si", "fideID": "8600002", "federation": "USA"},  # reviewed -> S!
+                {"playerNo": "2", "name": "Wang Wu", "federation": "CHN"},
+                {"playerNo": "3", "name": "Li Si", "fideID": "8600002", "federation": "CHN"},
             ]
             facts = self._build_fixture(
                 tp, players,
@@ -341,14 +341,18 @@ class TestR55R56LedgerAndVerifier(unittest.TestCase):
     def test_isolated_verify_passes_all_r55_r56_r57_gates(self) -> None:
         rep = exp.run_isolated_verify()
         self.assertFalse(rep["liveAuthorized"])
-        self.assertTrue(rep["r55OrderInvariantCacheReuseWithObs"])
-        self.assertTrue(rep["r55ReservedUncertainNotCountedAsSent"])
-        self.assertTrue(rep["r55MonotonicFinalizeRejectsOverwrite"])
-        self.assertTrue(rep["r55Empty200NotCached"])
-        self.assertTrue(rep["r56FullFieldForgedReceiptRejected"])
-        self.assertTrue(rep["r56BaselinePairsPersistAcrossRestart"])
-        self.assertTrue(rep["r56OnTimeVsLateDistinguished"])
-        self.assertTrue(rep["r56ConfigDriftRaisesOnMissingMeta"])
+        self.assertTrue(rep["r62DoubleSendCharges2"])
+        self.assertTrue(rep["r62PersistedCacheAndScheduleBuffer47Invariant"])
+        self.assertTrue(rep["r62MissingTransportLogFailsExact"])
+        self.assertTrue(rep["r62ReservedUncertainNotCountedAsSent"])
+        self.assertTrue(rep["r62MonotonicFinalizeRejectsOverwrite"])
+        self.assertTrue(rep["r62Empty200NotCached"])
+        self.assertTrue(rep["r63CanonicalGroupOverrideForbidden"])
+        self.assertTrue(rep["r63FullFieldForgedReceiptRejected"])
+        self.assertTrue(rep["r63BaselinePairsPersistAcrossRestart"])
+        self.assertTrue(rep["r63ControlledPositiveSAcceptedOnce"])
+        self.assertTrue(rep["r63ConfigDriftRaisesOnMissingMeta"])
+        self.assertTrue(rep["r64StopRecoveryConsistentWithReserve"])
 
 
 if __name__ == "__main__":

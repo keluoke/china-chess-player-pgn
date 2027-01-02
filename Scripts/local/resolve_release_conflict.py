@@ -241,6 +241,110 @@ def write_bundle(
     return entry
 
 
+def github_content_at_commit(
+    repository: str,
+    commit: str,
+    path: str,
+) -> tuple[str | None, bytes | None]:
+    """R60: Fetch a single blob at a pinned commit without recursive tree listing.
+
+    Handles large blobs (>1MB) where the Contents API returns empty ``content``
+    and requires a follow-up ``/git/blobs/{sha}`` read. Returns ``(None, None)``
+    only when the path genuinely returns HTTP 404 at that commit.
+    """
+    encoded_path = "/".join(re.sub(r"^/+", "", path).split("/"))
+    api_path = f"/contents/{encoded_path}?ref={commit}"
+    try:
+        payload = publish_data_via_api.api(repository, "GET", api_path)
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or b"").decode("utf-8", errors="replace")
+        if "404" in detail or "Not Found" in detail:
+            return None, None
+        raise SuccessorError(f"GITHUB_API_READ_FAILED: {detail.strip() or api_path}") from error
+    if not isinstance(payload, dict) or payload.get("type") != "file":
+        raise SuccessorError(f"PRODUCTION_BASE_NOT_A_FILE: {path}")
+    oid = str(payload.get("sha") or "")
+    if not oid:
+        raise SuccessorError(f"PRODUCTION_BASE_OID_MISSING: {path}")
+    raw_content = payload.get("content")
+    if raw_content and payload.get("encoding") == "base64":
+        data = base64.b64decode(str(raw_content).encode("ascii"), validate=False)
+    else:
+        data = github_blob_bytes(repository, oid)
+    actual_oid = publish_data_via_api.git_blob_oid_for_bytes(data)
+    if actual_oid != oid:
+        raise SuccessorError(f"PRODUCTION_BASE_OID_MISMATCH: {path}")
+    return oid, data
+
+
+def reject_shrinking_event_candidates(
+    selected: dict[str, tuple[str, pathlib.Path, dict[str, Any]]],
+    production_contents: dict[str, bytes],
+) -> None:
+    """R60: Block candidate event JSON that shrinks players/standings/pairings/pgnURLs vs production."""
+    prefix = "data/generated/chess-results-event-details/"
+    for path, (_run_id, entry, item) in selected.items():
+        if not path.startswith(prefix) or item["operation"] != "upsert":
+            continue
+        base_bytes = production_contents.get(path)
+        if not base_bytes:
+            continue
+        cand_bytes = candidate_content(entry, item) or b"{}"
+        try:
+            base_doc = json.loads(base_bytes)
+            cand_doc = json.loads(cand_bytes)
+        except json.JSONDecodeError as error:
+            raise SuccessorError(f"EVENT_DETAIL_JSON_INVALID: {path}") from error
+        base_players = len(base_doc.get("players") or [])
+        cand_players = len(cand_doc.get("players") or [])
+        base_standings = len(base_doc.get("standings") or [])
+        cand_standings = len(cand_doc.get("standings") or [])
+        base_rounds = len(base_doc.get("rounds") or [])
+        cand_rounds = len(cand_doc.get("rounds") or [])
+        base_pairs = sum(len(r.get("pairings") or []) for r in base_doc.get("rounds") or [])
+        cand_pairs = sum(len(r.get("pairings") or []) for r in cand_doc.get("rounds") or [])
+        base_pgn = sum(
+            1 for r in base_doc.get("rounds") or [] for p in r.get("pairings") or [] if p.get("pgnURL")
+        )
+        cand_pgn = sum(
+            1 for r in cand_doc.get("rounds") or [] for p in r.get("pairings") or [] if p.get("pgnURL")
+        )
+        if (
+            cand_players < base_players
+            or cand_standings < base_standings
+            or cand_rounds < base_rounds
+            or cand_pairs < base_pairs
+            or cand_pgn < base_pgn
+        ):
+            raise SuccessorError(
+                f"EVENT_CANDIDATE_SHRINKAGE_FORBIDDEN: {path} "
+                f"(players {base_players}->{cand_players}, standings {base_standings}->{cand_standings}, "
+                f"rounds {base_rounds}->{cand_rounds}, pairings {base_pairs}->{cand_pairs}, "
+                f"pgnURL {base_pgn}->{cand_pgn})"
+            )
+
+
+def fetch_production_bases(
+    repository: str,
+    production_commit: str,
+    selected: dict[str, tuple[str, pathlib.Path, dict[str, Any]]],
+    *,
+    allow_missing_base: bool = True,
+) -> tuple[dict[str, str], dict[str, bytes]]:
+    """R60: Read exact base blob OIDs and contents per manifest path at pinned commit."""
+    production_oids: dict[str, str] = {}
+    production_contents: dict[str, bytes] = {}
+    for path in sorted(selected):
+        oid, data = github_content_at_commit(repository, production_commit, path)
+        if oid is None or data is None:
+            if not allow_missing_base:
+                raise SuccessorError(f"PRODUCTION_BASE_CONTENT_MISSING: {path}")
+            continue
+        production_oids[path] = oid
+        production_contents[path] = data
+    return production_oids, production_contents
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-run", action="append", required=True)
@@ -262,26 +366,12 @@ def main() -> int:
 
         repository = publish_data_via_api.repository_name()
         production_commit = github_get(repository, "/git/ref/heads/main")["object"]["sha"]
-        tree_sha = github_get(repository, f"/git/commits/{production_commit}")["tree"]["sha"]
-        tree_payload = github_get(repository, f"/git/trees/{tree_sha}?recursive=1")
-        if tree_payload.get("truncated"):
-            raise SuccessorError("API_DELIVERY_TREE_TRUNCATED")
-        production_oids = {
-            str(item["path"]): str(item["sha"])
-            for item in (tree_payload.get("tree") or [])
-            if item.get("type") == "blob" and item.get("path") and item.get("sha")
-        }
-        production_contents: dict[str, bytes] = {}
-        for path in selected:
-            oid = production_oids.get(path)
-            if not oid:
-                continue
-            source_item = selected[path][2]
-            content = candidate_content(selected[path][1], source_item)
-            if content is not None and publish_data_via_api.git_blob_oid_for_bytes(content) == oid:
-                production_contents[path] = content
-            else:
-                production_contents[path] = github_blob_bytes(repository, oid)
+        production_oids, production_contents = fetch_production_bases(
+            repository,
+            str(production_commit),
+            selected,
+        )
+        reject_shrinking_event_candidates(selected, production_contents)
 
         manifest, contents = build_manifest(
             run_id=args.run_id,

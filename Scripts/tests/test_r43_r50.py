@@ -253,12 +253,16 @@ class TestR47R48R49ExperimentHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tp = pathlib.Path(tmp)
             l1 = p2a2.PersistentExperimentLedger(tp / "a.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
-            l1.record_request(batch_id="b1", arm="control", window_id="w1", page_key="dir:fed-chn", validity_bucket="d0", event_ts="2027-01-01T00:00:00+00:00", status_code=200)
-            l1.record_request(batch_id="b1", arm="treatment", window_id="w2", page_key="dir:fed-chn", validity_bucket="d0", event_ts="2027-01-01T01:00:00+00:00", status_code=200)
-            rep = l1.compute_report()
+            tl = p2a2.TransportLog()
+            tx = p2a2.ReplayTransport({"dir:fed-chn": (200, "<html></html>")}, transport_log=tl)
+            ex = p2a2.ExperimentExecutor(l1, tx)
+            ex.run_window(batch_id="b1", arm="control", window_id="w1", page_key="dir:fed-chn", validity_bucket="d0", event_ts="2027-01-01T00:00:00+00:00", allow_shared_cache=False)
+            ex.run_window(batch_id="b1", arm="treatment", window_id="w2", page_key="dir:fed-chn", validity_bucket="d0", event_ts="2027-01-01T01:00:00+00:00", allow_shared_cache=False)
+            rep = l1.compute_report(transport_log=tl)
             self.assertEqual(rep["globalWireRequests"], 2)
             self.assertEqual(rep["physicalSends"], 2)
             self.assertTrue(rep["wireBalanceExact"])
+            self.assertFalse(l1.compute_report(transport_log=None)["wireBalanceExact"])
 
     def test_r48_borrowed_receipt_drift_and_monitoring_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

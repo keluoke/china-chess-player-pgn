@@ -163,9 +163,11 @@ def prepare_event_people(
     tournament_id: str = "",
     legacy_name_keys: set[tuple[str, str, str]] | None = None,
     explicit_s_keys: set[tuple[str, str, str]] | None = None,
-    reviewed_links: set[tuple[str, str]] | None = None,
+    reviewed_links: set[tuple[str, ...]] | None = None,
 ) -> None:
-    """A name-only match must never assign one FIDE ID to two roster slots, override federation conflicts, or bind new unconfirmed names (R44/R52)."""
+    """A name-only or event-level confirmation must never assign one FIDE ID to two roster slots, override federation conflicts, or bind new unconfirmed names (R44/R52/R59)."""
+    from build_player_facts import _split_reviewed_links
+    event_reviewed_links, slot_reviewed_links = _split_reviewed_links(reviewed_links)
     tid = clean(tournament_id or payload.get("tournamentID"))
     people = [
         person for collection in ("players", "standings")
@@ -177,9 +179,17 @@ def prepare_event_people(
         for key in ("white", "black")
         if isinstance(side := pairing.get(key), dict)
     )
-    candidates: list[tuple[dict[str, Any], str, str, bool, bool]] = []
+    candidates: list[tuple[dict[str, Any], str, str, bool, bool, str]] = []
     slots: dict[str, set[str]] = defaultdict(set)
     explicit_slots: dict[str, set[str]] = defaultdict(set)
+    roster_vs_standings_explicit: dict[str, set[str]] = defaultdict(set)
+    for collection in ("players", "standings"):
+        for person in payload.get(collection, []):
+            slot = clean(person.get("playerNo"))
+            raw_fid = clean(person.get("fideID"))
+            if raw_fid and raw_fid != "0" and slot:
+                roster_vs_standings_explicit[slot].add(raw_fid)
+    conflicted_slots = {slot for slot, fids in roster_vs_standings_explicit.items() if len(fids) > 1}
     for person in people:
         slot = clean(person.get("playerNo"))
         raw_explicit = clean(person.get("fideID"))
@@ -193,44 +203,86 @@ def prepare_event_people(
             slots[candidate].add(slot)
             if explicit:
                 explicit_slots[candidate].add(slot)
-        candidates.append((person, candidate, slot, bool(explicit), non_registry_explicit))
-    for person, candidate, slot, explicit, non_registry_explicit in candidates:
+        candidates.append((person, candidate, slot, bool(explicit), non_registry_explicit, raw_explicit))
+    for person, candidate, slot, explicit, non_registry_explicit, raw_explicit in candidates:
+        if slot in conflicted_slots:
+            if raw_explicit:
+                person["sourceFideID"] = raw_explicit
+            person.pop("fideID", None)
+            person["fideIdSource"] = "blocked-slot-source-conflict"
+            person["formalPlayerLink"] = False
+            minimize_public_location(person)
+            continue
         if non_registry_explicit:
+            person["sourceFideID"] = raw_explicit
             person["fideIdSource"] = "blocked-non-registry-explicit-id"
+            person["formalPlayerLink"] = False
             minimize_public_location(person)
             continue
         confirmed = explicit_slots.get(candidate, set())
         reg_row = registry.get(candidate, {}) if candidate else {}
         src_fed = clean(person.get("federation")).upper()
         reg_fed = clean(reg_row.get("federation")).upper()
-        fed_conflict = bool(not explicit and src_fed and reg_fed and src_fed != reg_fed)
-        in_reviewed = bool(reviewed_links and candidate and tid and (candidate, tid) in reviewed_links)
+        fed_conflict = bool(src_fed and reg_fed and src_fed != reg_fed)
+        in_slot_reviewed = bool(candidate and tid and slot and (candidate, tid, slot) in slot_reviewed_links)
+        in_event_reviewed = bool(candidate and tid and (candidate, tid) in event_reviewed_links)
         in_legacy_a = bool(legacy_name_keys is not None and candidate and tid and (tid, slot, candidate) in legacy_name_keys)
-        name_allowed = (legacy_name_keys is None) or in_reviewed or in_legacy_a
+        in_legacy_s = bool(explicit_s_keys is not None and candidate and tid and (tid, slot, candidate) in explicit_s_keys)
+        name_allowed = (legacy_name_keys is None) or in_slot_reviewed or in_event_reviewed or in_legacy_a
+        multi_slot_conflict = len(slots.get(candidate, set())) > 1
+        explicit_multi_slot = len(explicit_slots.get(candidate, set())) > 1
         inferred_safe = (
-            not fed_conflict
-            and name_allowed
-            and (
-                len(slots.get(candidate, set())) <= 1
-                or (len(confirmed) == 1 and slot in confirmed)
+            in_legacy_a
+            or (
+                not fed_conflict
+                and name_allowed
+                and (
+                    not multi_slot_conflict
+                    or in_slot_reviewed
+                    or (len(confirmed) == 1 and slot in confirmed)
+                )
             )
         )
         if explicit:
-            explicit_fed_conflict = bool(src_fed and reg_fed and src_fed != reg_fed)
-            in_legacy_s = bool(explicit_s_keys is not None and tid and (tid, slot, candidate) in explicit_s_keys)
-            if explicit_s_keys is not None and explicit_fed_conflict and not in_legacy_s and not in_reviewed:
-                person["fideIdSource"] = "blocked-explicit-federation-conflict"
+            if in_slot_reviewed and not fed_conflict:
+                person["sourceFideID"] = raw_explicit
+                person["fideIdSource"] = "reviewed-slot-link"
+                person["formalPlayerLink"] = True
+            elif in_legacy_s:
+                person["fideIdSource"] = "source-explicit"
+                person["formalPlayerLink"] = True
+            elif explicit_multi_slot:
+                # R59: Symmetric with build_player_facts — event-level confirmation
+                # cannot resolve duplicate explicit slots; keep raw source ID separate.
+                person["sourceFideID"] = raw_explicit
                 person.pop("fideID", None)
+                person["fideIdSource"] = "blocked-explicit-multi-slot-conflict"
+                person["formalPlayerLink"] = False
                 minimize_public_location(person)
                 continue
-            person["fideIdSource"] = "source-explicit"
+            elif explicit_s_keys is not None and fed_conflict:
+                person["sourceFideID"] = raw_explicit
+                person["fideIdSource"] = "blocked-explicit-federation-conflict"
+                person.pop("fideID", None)
+                person["formalPlayerLink"] = False
+                minimize_public_location(person)
+                continue
+            else:
+                person["fideIdSource"] = "source-explicit"
+                person["formalPlayerLink"] = True
         elif candidate and not name_allowed:
             person["fideIdSource"] = "blocked-unconfirmed-name-match"
+            person["formalPlayerLink"] = False
         elif candidate and inferred_safe:
             person["fideID"] = candidate
-            person["fideIdSource"] = "reviewed-link" if in_reviewed else "inferred-unique-name"
+            person["fideIdSource"] = "reviewed-slot-link" if in_slot_reviewed else ("reviewed-link" if in_event_reviewed else "inferred-unique-name")
+            person["formalPlayerLink"] = True
         elif candidate and fed_conflict:
             person["fideIdSource"] = "blocked-federation-conflict"
+            person["formalPlayerLink"] = False
+        elif candidate and multi_slot_conflict:
+            person["fideIdSource"] = "blocked-multi-slot-conflict"
+            person["formalPlayerLink"] = False
         apply_registry_identity(person, registry)
         minimize_public_location(person)
 
@@ -361,15 +413,9 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
     registry = registry_index()
     from build_player_facts import load_legacy_identity_baseline
     legacy_name_keys, explicit_s_keys = load_legacy_identity_baseline(required=True)
-    reviewed_links: set[tuple[str, str]] = set()
-    links_path = ROOT / "data" / "manual" / "player-identity-links.csv"
-    if links_path.is_file():
-        with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
-            for lrow in csv.DictReader(lh):
-                lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
-                ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
-                if lfid and ltid and clean(lrow.get("status") or "confirmed").lower() in {"confirmed", "approved", "verified"}:
-                    reviewed_links.add((lfid, ltid))
+    from build_player_facts import _parse_reviewed_links_csv
+    ev_links, sl_links = _parse_reviewed_links_csv(ROOT / "data" / "manual" / "player-identity-links.csv")
+    reviewed_links: set[tuple[str, ...]] = set(ev_links) | set(sl_links)
     games, archive_games, game_fact_input = game_fact_lookups()
     completeness = completeness_index()
     manifest_events: list[dict[str, Any]] = []

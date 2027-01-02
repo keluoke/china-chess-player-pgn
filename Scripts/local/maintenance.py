@@ -529,6 +529,10 @@ def reconcile_player_window_state(
                     pass
             if run_found:
                 queried.update(run_found)
+                # R64: Partial evidence loss (e.g., playersChecked=10 but only 1 ID recovered)
+                # must freeze the unaccounted quota so total queried + uncertain + remaining <= max_per_window.
+                if players_checked_hint > len(run_found):
+                    uncertain_quota += players_checked_hint - len(run_found)
             else:
                 # Evidence missing for a real non-deferred run: freeze uncertain quota!
                 uncertain_quota += players_checked_hint if players_checked_hint > 0 else 10
@@ -632,6 +636,13 @@ def tick(collector):
                                    (int(time.time()), row))
                         db.commit()
                         return "deferred"
+                pool_pending_before = set()
+                if action[0] == "event-queue":
+                    _pool_before = read(ROOT/"chess-results"/"event-discovery-pool.json", {}).get("candidates", {})
+                    pool_pending_before = {
+                        str(k) for k, v in _pool_before.items()
+                        if isinstance(v, dict) and v.get("status") == "pending"
+                    }
                 before = read(ROOT/"current.json", {}).get("runId")
                 rc = subprocess.run(["bash", "Scripts/local/refresh.sh", *action], cwd=collector, timeout=3600).returncode
                 current = read(ROOT/"current.json")
@@ -677,23 +688,38 @@ def tick(collector):
                             target_id=target_id,
                             error_code=current.get("errorCode") or "" if fin_status != "ok" else "",
                         )
-                    # R54: Append-only backlog state transition event on real completion/quarantine.
+                    # R61: Emit pool exit ONLY when tid actually exited event-discovery-pool pending set.
+                    # If tid remains pending (e.g. ongoing event check or awaiting publish), record pool-retained-check.
                     if cap_status in {"complete", "quarantined"} and not action[3:] == ["--pgn-only"]:
-                        tx_kind = "effective-completion" if cap_status == "complete" else "quarantined-or-removed"
+                        _pool_after = read(ROOT/"chess-results"/"event-discovery-pool.json", {}).get("candidates", {})
+                        pool_pending_after = {
+                            str(k) for k, v in _pool_after.items()
+                            if isinstance(v, dict) and v.get("status") == "pending"
+                        }
+                        tid_s = str(target_id)
+                        was_pending = tid_s in pool_pending_before
+                        still_pending = tid_s in pool_pending_after
+                        if was_pending and not still_pending:
+                            tx_kind = "effective-completion" if cap_status == "complete" else "quarantined-or-removed"
+                            from_state, to_state = "pending", cap_status
+                        else:
+                            tx_kind = "pool-retained-check"
+                            from_state = "pending" if was_pending else "absent"
+                            to_state = "pending" if still_pending else cap_status
                         tx_path = BASE / "backlog-transitions.jsonl"
                         try:
                             with tx_path.open("a", encoding="utf-8") as fh:
                                 fh.write(json.dumps({
                                     "ts": datetime.now(ZONE).replace(microsecond=0).isoformat(),
-                                    "tid": str(target_id),
+                                    "tid": tid_s,
                                     "kind": tx_kind,
                                     "cycle": 1,
-                                    "eventId": f"maint:{run_id}:{target_id}:{tx_kind}",
+                                    "eventId": f"maint:{run_id}:{tid_s}:{tx_kind}",
                                     "runId": run_id,
                                     "taskType": "scheduled-event",
                                     "trigger": "scheduled",
-                                    "fromState": "pending",
-                                    "toState": cap_status,
+                                    "fromState": from_state,
+                                    "toState": to_state,
                                     "reason": target.get("errorCode") or cap_status,
                                 }, ensure_ascii=False) + "\n")
                             os.chmod(tx_path, 0o600)

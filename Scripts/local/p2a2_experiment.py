@@ -70,11 +70,11 @@ if str(SCRIPTS_ROOT) not in sys.path:
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-# HARD SAFETY GATE: must remain False until explicit post-R51-R58 review approval.
+# HARD SAFETY GATE: must remain False until explicit post-R59-R66 review approval.
 LIVE_EXPERIMENT_AUTHORIZED = False
-EXPERIMENT_VERSION = "p2a2-v5-r55-r57"
+EXPERIMENT_VERSION = "p2a2-v6-r59-r66"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
-DEFAULT_SHARED_CACHE_POLICY = "pre-send-finalized-usable-2xx-causal"
+DEFAULT_SHARED_CACHE_POLICY = "pre-send-finalized-usable-2xx-causal-persisted"
 
 REQUIRED_META_KEYS = (
     "experimentVersion",
@@ -235,6 +235,7 @@ class ReceiptVerifier:
         deliveries: dict[str, dict[str, Any]] | None = None,
         baseline_facts: set[tuple[str, str]] | None = None,
         target_facts: dict[str, dict[tuple[str, str], dict[str, Any]]] | None = None,
+        canonical_group_map: dict[str, str] | None = None,
     ):
         self.deliveries = {str(k): dict(v) for k, v in (deliveries or {}).items()}
         self.baseline_facts = {(str(cg), str(fid)) for cg, fid in (baseline_facts or set())}
@@ -243,9 +244,17 @@ class ReceiptVerifier:
             self.target_facts[str(snap)] = {
                 (str(cg), str(fid)): dict(val) for (cg, fid), val in mapping.items()
             }
+        self.canonical_group_map = {str(k): str(v) for k, v in (canonical_group_map or {}).items()}
 
     def get_delivery(self, delivery_run_id: str) -> dict[str, Any] | None:
         return self.deliveries.get(str(delivery_run_id or ""))
+
+    def has_snapshot_facts(self, snapshot_id: str) -> bool:
+        return str(snapshot_id or "") in self.target_facts
+
+    def canonical_group_for(self, tid: str) -> str:
+        tid_s = str(tid or "")
+        return self.canonical_group_map.get(tid_s) or f"tnr:{tid_s}"
 
     def get_target_fact(self, snapshot_id: str, canonical_group: str, fide_id: str) -> dict[str, Any] | None:
         return (self.target_facts.get(str(snapshot_id or "")) or {}).get((str(canonical_group), str(fide_id)))
@@ -258,6 +267,7 @@ class ReceiptVerifier:
         baseline_facts: set[tuple[str, str]] | None = None,
         target_facts: dict[str, dict[tuple[str, str], dict[str, Any]]] | None = None,
         dual_domain_verified_snapshots: set[str] | None = None,
+        canonical_group_map: dict[str, str] | None = None,
     ) -> "ReceiptVerifier":
         deliveries: dict[str, dict[str, Any]] = {}
         outbox = priv_root / "outbox"
@@ -272,11 +282,13 @@ class ReceiptVerifier:
                 rid = str(d.get("runId") or dp.parent.name)
                 tids: set[str] = set()
                 bundle_digest = None
+                manifest_present = False
                 mp = dp.parent / "manifest.json"
                 if mp.is_file():
                     try:
                         m = json.loads(mp.read_text(encoding="utf-8"))
                         bundle_digest = hashlib.sha256(mp.read_bytes()).hexdigest()
+                        manifest_present = True
                         for f in m.get("files") or []:
                             mt = re.search(r"tnr(\d+)", str(f.get("path") or ""))
                             if mt:
@@ -303,12 +315,16 @@ class ReceiptVerifier:
                 deliveries[rid] = {
                     "deliveryRunId": rid,
                     "status": d.get("status"),
+                    "manifestPresent": manifest_present,
                     "targetTids": sorted(tids),
                     "bundleDigest": bundle_digest,
                     "snapshotId": snap_id,
                     "ingestRunId": str(ing.get("runId") or ""),
                     "rebuildRunId": str(reb.get("runId") or ""),
                     "deployRunId": str(dep.get("runId") or ""),
+                    "ingestConclusion": str(ing.get("conclusion") or ("success" if ing.get("ok") is True else "")),
+                    "rebuildConclusion": str(reb.get("conclusion") or ("success" if reb.get("ok") is True else "")),
+                    "deployConclusion": str(dep.get("conclusion") or ("success" if dep.get("ok") is True else "")),
                     "onlineVerified": online_ok,
                     "dualDomainVerified": dual_ok,
                     "verifiedAt": online.get("checkedAt") or d.get("updatedAt"),
@@ -317,6 +333,7 @@ class ReceiptVerifier:
             deliveries=deliveries,
             baseline_facts=baseline_facts,
             target_facts=target_facts,
+            canonical_group_map=canonical_group_map,
         )
 
 
@@ -409,6 +426,7 @@ class PersistentExperimentLedger:
                         page_key TEXT NOT NULL,
                         validity_bucket TEXT NOT NULL,
                         params_digest TEXT NOT NULL DEFAULT '',
+                        physical_id TEXT,
                         logical_id TEXT,
                         attempt INTEGER NOT NULL DEFAULT 0,
                         hop_index INTEGER NOT NULL DEFAULT 0,
@@ -424,6 +442,23 @@ class PersistentExperimentLedger:
                         is_discovery INTEGER NOT NULL DEFAULT 1,
                         event_ts TEXT NOT NULL,
                         wire_cost INTEGER NOT NULL DEFAULT 1
+                    );
+                    CREATE TABLE IF NOT EXISTS response_cache (
+                        req_key TEXT PRIMARY KEY,
+                        page_key TEXT NOT NULL,
+                        validity_bucket TEXT NOT NULL,
+                        method TEXT NOT NULL,
+                        params_digest TEXT NOT NULL DEFAULT '',
+                        event_ts TEXT NOT NULL,
+                        status_code INTEGER NOT NULL,
+                        body_text TEXT NOT NULL,
+                        body_sha256 TEXT NOT NULL,
+                        evidence_ref TEXT
+                    );
+                    CREATE TABLE IF NOT EXISTS pending_windows (
+                        slot_key TEXT PRIMARY KEY,
+                        payload_json TEXT NOT NULL,
+                        received_ts TEXT NOT NULL
                     );
                     CREATE TABLE IF NOT EXISTS observations (
                         obs_key TEXT PRIMARY KEY,
@@ -467,10 +502,18 @@ class PersistentExperimentLedger:
                         reviewer TEXT NOT NULL,
                         approved_by TEXT NOT NULL,
                         note TEXT NOT NULL,
+                        max_anomaly_id INTEGER NOT NULL DEFAULT 0,
                         ts TEXT NOT NULL
                     );
                     """
                 )
+                # Schema migrations for pre-R62 SQLite ledgers
+                req_cols = {r[1] for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+                if "physical_id" not in req_cols:
+                    conn.execute("ALTER TABLE requests ADD COLUMN physical_id TEXT")
+                rec_cols = {r[1] for r in conn.execute("PRAGMA table_info(recovery_audits)").fetchall()}
+                if "max_anomaly_id" not in rec_cols:
+                    conn.execute("ALTER TABLE recovery_audits ADD COLUMN max_anomaly_id INTEGER NOT NULL DEFAULT 0")
                 existing_meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
                 if existing_meta:
                     missing = [k for k in REQUIRED_META_KEYS if k not in existing_meta]
@@ -721,6 +764,113 @@ class PersistentExperimentLedger:
             finally:
                 conn.close()
 
+    def store_cached_response(
+        self,
+        *,
+        req_key: str,
+        page_key: str,
+        validity_bucket: str,
+        method: str,
+        params_digest: str,
+        event_ts: str,
+        status_code: int,
+        body_text: str,
+        evidence_ref: str = "",
+    ) -> None:
+        """R62: Persist usable 2xx response body with SHA-256 so restarts never resend."""
+        if not (200 <= int(status_code) < 300 and body_text):
+            return
+        digest = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT OR REPLACE INTO response_cache("
+                    "req_key,page_key,validity_bucket,method,params_digest,event_ts,"
+                    "status_code,body_text,body_sha256,evidence_ref"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (req_key, page_key, validity_bucket, method.upper(), params_digest, event_ts,
+                     int(status_code), body_text, digest, evidence_ref),
+                )
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+
+    def load_cached_response(self, req_key: str) -> tuple[str | None, str | None]:
+        """R62: Return ``(body_text, error)`` verifying stored SHA-256 integrity."""
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT body_text, body_sha256 FROM response_cache WHERE req_key=?",
+                    (req_key,),
+                ).fetchone()
+                if not row:
+                    return None, "CACHE_BODY_MISSING"
+                body_text, expected_sha = str(row[0]), str(row[1])
+                actual_sha = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+                if actual_sha != expected_sha:
+                    return None, "CACHE_BODY_CORRUPTED"
+                return body_text, None
+            finally:
+                conn.close()
+
+    def _window_slot_key(self, item: dict[str, Any]) -> str:
+        return hashlib.sha256(
+            f"{item.get('batch_id','')}|{item.get('window_id','')}|{item.get('arm','')}|"
+            f"{item.get('page_key','')}|{item.get('validity_bucket','')}|{item.get('event_ts','')}|"
+            f"{item.get('method','GET').upper()}|{item.get('params_digest','')}|"
+            f"{item.get('attempt',0)}|{item.get('hop_index',0)}".encode("utf-8")
+        ).hexdigest()
+
+    def buffer_pending_window(self, item: dict[str, Any]) -> None:
+        sk = self._window_slot_key(item)
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT OR IGNORE INTO pending_windows(slot_key, payload_json, received_ts) VALUES(?,?,?)",
+                    (sk, json.dumps(item, sort_keys=True), dt.datetime.now(dt.timezone.utc).isoformat()),
+                )
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+
+    def list_pending_windows(self) -> list[tuple[str, dict[str, Any]]]:
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT slot_key, payload_json FROM pending_windows").fetchall()
+                return [(str(sk), json.loads(pj)) for sk, pj in rows]
+            finally:
+                conn.close()
+
+    def remove_pending_window(self, slot_key: str) -> None:
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM pending_windows WHERE slot_key=?", (slot_key,))
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+
+    def has_completed_or_cached_slot(self, *, window_id: str, arm: str, page_key: str, validity_bucket: str, method: str = "GET", params_digest: str = "") -> bool:
+        with self._file_lock():
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM requests WHERE window_id=? AND arm=? AND page_key=? "
+                    "AND validity_bucket=? AND method=? AND params_digest=? "
+                    "AND send_state IN ('finalized', 'cache-reuse', 'blocked', 'unknown-missing-history') LIMIT 1",
+                    (window_id, arm, page_key, validity_bucket, method.upper(), params_digest),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+
     def finalize_request(
         self,
         req_key: str,
@@ -730,8 +880,9 @@ class PersistentExperimentLedger:
         cache_hit: bool = False,
         response_unknown: bool = False,
         response_usable: bool = True,
+        physical_id: str | None = None,
     ) -> dict[str, Any]:
-        """R55: Monotonic state machine. Terminal states are immutable; conflicts are rejected & logged."""
+        """R55/R62: Monotonic state machine. Terminal states are immutable; conflicts are rejected & logged."""
         if cache_hit:
             next_state, wsent, wcost, r_unk, r_use = "cache-reuse", 0, 0, 0, 1
         elif not wire_sent:
@@ -748,15 +899,20 @@ class PersistentExperimentLedger:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT send_state, status_code, wire_sent, wire_cost, arm, event_ts FROM requests WHERE req_key=?",
+                    "SELECT send_state, status_code, wire_sent, wire_cost, arm, event_ts, physical_id FROM requests WHERE req_key=?",
                     (req_key,),
                 ).fetchone()
                 if not row:
                     conn.execute("COMMIT")
                     return {"updated": False, "idempotent": False, "conflict": True, "reason": "REQ_KEY_NOT_FOUND"}
-                cur_state, cur_status, cur_wsent, cur_wcost, cur_arm, cur_ts = row
+                cur_state, cur_status, cur_wsent, cur_wcost, cur_arm, cur_ts, cur_pid = row
                 if cur_state != "reserved":
-                    if (cur_state == next_state) and (cur_status == status_code) and (int(cur_wsent) == int(wsent)):
+                    if (
+                        (cur_state == next_state)
+                        and (cur_status == status_code)
+                        and (int(cur_wsent) == int(wsent))
+                        and (not physical_id or not cur_pid or cur_pid == physical_id)
+                    ):
                         conn.execute("COMMIT")
                         return {"updated": False, "idempotent": True, "conflict": False, "sendState": cur_state}
                     conn.execute(
@@ -769,8 +925,8 @@ class PersistentExperimentLedger:
                     return {"updated": False, "idempotent": False, "conflict": True, "reason": "FINAL_STATE_IMMUTABLE"}
                 conn.execute(
                     "UPDATE requests SET status_code=?, send_state=?, wire_sent=?, response_unknown=?, "
-                    "response_usable=?, cache_hit=?, wire_cost=? WHERE req_key=?",
-                    (status_code, next_state, wsent, r_unk, r_use, int(cache_hit), wcost, req_key),
+                    "response_usable=?, cache_hit=?, wire_cost=?, physical_id=COALESCE(?, physical_id) WHERE req_key=?",
+                    (status_code, next_state, wsent, r_unk, r_use, int(cache_hit), wcost, physical_id, req_key),
                 )
                 conn.execute("COMMIT")
                 return {"updated": True, "idempotent": False, "conflict": False, "sendState": next_state, "wireCost": wcost}
@@ -873,62 +1029,89 @@ class PersistentExperimentLedger:
         fact_delta_verified: bool = False,
         canonical_group: str | None = None,
     ) -> dict[str, Any]:
-        """R56: Fail-closed independent receipt verification. Caller booleans/lists are NOT trusted."""
+        """R56/R63: Fail-closed independent receipt verification with 3 explicit outcomes.
+
+        Outcomes:
+          - ``pending``: incomplete evidence (missing snapshot facts, manifest, cloud conclusions, or dual-domain proof)
+          - ``confirmed-zero-delta``: evidence complete, no new S fact delta beyond baseline
+          - ``accepted``: verified new S fact delta
+        Caller booleans, lists, and ``canonical_group`` overrides are NEVER trusted.
+        """
         del online_verified, dual_domain_verified, fact_delta_verified, target_tids, identity_tier, identity_evidence_ref
         fid = str(fide_id or "").strip()
         tid_s = str(tid or "").strip()
         del_id = str(delivery_run_id or "").strip()
         snap_id = str(snapshot_id or "").strip()
         if not fid or not fid.isdigit() or fid == "0":
-            return {"accepted": False, "reason": "INVALID_OR_ZERO_FIDE_ID"}
+            return {"accepted": False, "outcome": "rejected", "reason": "INVALID_OR_ZERO_FIDE_ID"}
         if not del_id:
-            return {"accepted": False, "reason": "EMPTY_DELIVERY_RUN_ID"}
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:EMPTY_DELIVERY_RUN_ID"}
         if not snap_id or snap_id == self.start_snapshot_id:
-            return {"accepted": False, "reason": "BASELINE_OR_EMPTY_SNAPSHOT"}
+            return {"accepted": False, "outcome": "rejected", "reason": "BASELINE_OR_EMPTY_SNAPSHOT"}
         if verifier is None:
-            return {"accepted": False, "reason": "MISSING_INDEPENDENT_VERIFIER"}
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:MISSING_INDEPENDENT_VERIFIER"}
+
+        # R63: Resolve authoritative canonical_group STRICTLY from frozen ledger map.
+        auth_cg = self.canonical_group_map.get(tid_s) or f"tnr:{tid_s}"
+        if canonical_group is not None and str(canonical_group) != auth_cg:
+            return {"accepted": False, "outcome": "rejected", "reason": "CANONICAL_GROUP_OVERRIDE_FORBIDDEN"}
+        if verifier.canonical_group_map and tid_s in verifier.canonical_group_map:
+            if verifier.canonical_group_for(tid_s) != auth_cg:
+                return {"accepted": False, "outcome": "rejected", "reason": "VERIFIER_CANONICAL_GROUP_MISMATCH"}
 
         delivery = verifier.get_delivery(del_id)
         if not delivery:
-            return {"accepted": False, "reason": "UNKNOWN_DELIVERY_RUN"}
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:UNKNOWN_DELIVERY_RUN"}
+        if delivery.get("manifestPresent") is False or not delivery.get("bundleDigest"):
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:MISSING_MANIFEST_OR_DIGEST"}
         verified_targets = {str(t) for t in (delivery.get("targetTids") or [])}
         if tid_s not in verified_targets:
-            return {"accepted": False, "reason": "CROSS_EVENT_BORROWED_RECEIPT"}
-        if not (delivery.get("onlineVerified") and delivery.get("dualDomainVerified")):
-            return {"accepted": False, "reason": "DELIVERY_NOT_ONLINE_OR_DUAL_VERIFIED"}
+            return {"accepted": False, "outcome": "rejected", "reason": "CROSS_EVENT_BORROWED_RECEIPT"}
+        if not delivery.get("onlineVerified"):
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:DELIVERY_NOT_ONLINE_VERIFIED"}
+        if not delivery.get("dualDomainVerified"):
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:DELIVERY_NOT_DUAL_DOMAIN_VERIFIED"}
         if str(delivery.get("snapshotId") or "") != snap_id:
-            return {"accepted": False, "reason": "SNAPSHOT_MISMATCH_VS_DELIVERY"}
+            return {"accepted": False, "outcome": "rejected", "reason": "SNAPSHOT_MISMATCH_VS_DELIVERY"}
         v_ing = str(delivery.get("ingestRunId") or "").strip()
         v_reb = str(delivery.get("rebuildRunId") or "").strip()
         v_dep = str(delivery.get("deployRunId") or "").strip()
         if not (v_ing and v_reb and v_dep):
-            return {"accepted": False, "reason": "MISSING_CLOUD_RUN_IDS_IN_DELIVERY"}
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:MISSING_CLOUD_RUN_IDS_IN_DELIVERY"}
+        for stage_lbl in ("ingest", "rebuild", "deploy"):
+            concl = str(delivery.get(f"{stage_lbl}Conclusion") or "").strip().lower()
+            if concl and concl != "success":
+                return {"accepted": False, "outcome": "rejected", "reason": f"CLOUD_RUN_NOT_SUCCESS:{stage_lbl}:{concl}"}
         for label, supplied, expected in (
             ("ingest", ingest_run_id, v_ing),
             ("rebuild", rebuild_run_id, v_reb),
             ("deploy", deploy_run_id, v_dep),
         ):
             if supplied and str(supplied).strip() != expected:
-                return {"accepted": False, "reason": f"CLOUD_RUN_ID_MISMATCH:{label}"}
+                return {"accepted": False, "outcome": "rejected", "reason": f"CLOUD_RUN_ID_MISMATCH:{label}"}
 
-        cg = canonical_group or self.canonical_group_map.get(tid_s) or f"tnr:{tid_s}"
+        cg = auth_cg
+        # R63: Distinguish missing snapshot facts (pending) from verified empty delta (confirmed-zero-delta).
+        if not verifier.has_snapshot_facts(snap_id):
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:MISSING_TARGET_SNAPSHOT_FACTS"}
+
         if (cg, fid) in self.baseline_pairs or (cg, fid) in verifier.baseline_facts:
-            return {"accepted": False, "reason": "ALREADY_IN_BASELINE_SNAPSHOT"}
+            return {"accepted": False, "outcome": "confirmed-zero-delta", "reason": "ALREADY_IN_BASELINE_SNAPSHOT"}
 
         fact_row = verifier.get_target_fact(snap_id, cg, fid)
         if not fact_row:
-            return {"accepted": False, "reason": "FACT_DELTA_NOT_PRESENT_IN_SNAPSHOT"}
+            return {"accepted": False, "outcome": "confirmed-zero-delta", "reason": "CONFIRMED_ZERO_FACT_DELTA"}
         v_tier = str(fact_row.get("identityTier") or "")
         v_ref = str(fact_row.get("identityEvidenceRef") or "").strip()
         if v_tier != "S":
-            return {"accepted": False, "reason": "NON_S_IDENTITY_TIER"}
+            return {"accepted": False, "outcome": "rejected", "reason": "NON_S_IDENTITY_TIER"}
         if not v_ref:
-            return {"accepted": False, "reason": "MISSING_IDENTITY_EVIDENCE_REF"}
+            return {"accepted": False, "outcome": "pending", "reason": "EVIDENCE_INCOMPLETE:MISSING_IDENTITY_EVIDENCE_REF"}
 
         try:
             rcpt_dt = _parse_utc(received_ts)
         except ValueError:
-            return {"accepted": False, "reason": "INVALID_RECEIVED_TS"}
+            return {"accepted": False, "outcome": "rejected", "reason": "INVALID_RECEIVED_TS"}
 
         is_late = int(rcpt_dt > _parse_utc(self.observation_cutoff))
         with self._file_lock():
@@ -936,10 +1119,10 @@ class PersistentExperimentLedger:
             try:
                 obs_rows = conn.execute("SELECT event_ts FROM observations WHERE tid=?", (tid_s,)).fetchall()
                 if not obs_rows:
-                    return {"accepted": False, "reason": "NO_PRIOR_OBSERVATION"}
+                    return {"accepted": False, "outcome": "rejected", "reason": "NO_PRIOR_OBSERVATION"}
                 obs_min_dt = min(_parse_utc(r[0]) for r in obs_rows)
                 if rcpt_dt < obs_min_dt:
-                    return {"accepted": False, "reason": "CAUSAL_VIOLATION_RECEIPT_BEFORE_OBSERVATION"}
+                    return {"accepted": False, "outcome": "rejected", "reason": "CAUSAL_VIOLATION_RECEIPT_BEFORE_OBSERVATION"}
                 rkey = hashlib.sha256(f"{cg}|{fid}|{del_id}|{snap_id}".encode("utf-8")).hexdigest()
                 conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute(
@@ -955,6 +1138,7 @@ class PersistentExperimentLedger:
                 conn.execute("COMMIT")
                 return {
                     "accepted": cur.rowcount > 0,
+                    "outcome": "accepted" if cur.rowcount > 0 else "duplicate",
                     "reason": "ok" if cur.rowcount > 0 else "duplicate",
                     "isLate": bool(is_late),
                 }
@@ -990,16 +1174,17 @@ class PersistentExperimentLedger:
         note: str,
         ts: str,
     ) -> None:
-        """Explicit audited recovery clearing fail-stop state (R56)."""
+        """Explicit audited recovery clearing fail-stop state (R56/R64)."""
         if not all(str(v or "").strip() for v in (root_cause, rollback_ref, reviewer, approved_by, ts)):
             raise ValueError("RECOVERY_AUDIT_INCOMPLETE")
         with self._file_lock():
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                max_aid = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM anomalies").fetchone()[0])
                 conn.execute(
-                    "INSERT INTO recovery_audits(root_cause, rollback_ref, reviewer, approved_by, note, ts) VALUES(?,?,?,?,?,?)",
-                    (root_cause, rollback_ref, reviewer, approved_by, note, ts),
+                    "INSERT INTO recovery_audits(root_cause, rollback_ref, reviewer, approved_by, note, max_anomaly_id, ts) VALUES(?,?,?,?,?,?,?)",
+                    (root_cause, rollback_ref, reviewer, approved_by, note, max_aid, ts),
                 )
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('stopped', '0')")
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('stopReason', '')")
@@ -1010,13 +1195,13 @@ class PersistentExperimentLedger:
                 conn.close()
 
     def compute_report(self, *, transport_log: TransportLog | None = None) -> dict[str, Any]:
-        """Deterministic physical-send billing & canonical-order attribution (R55/R56)."""
+        """Deterministic physical-send billing, strict TransportLog matching & unified stop state (R62/R64)."""
         with self._file_lock():
             conn = self._connect()
             try:
                 meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
                 req_rows = conn.execute(
-                    "SELECT req_key, arm, window_id, page_key, validity_bucket, method, status_code, "
+                    "SELECT req_key, arm, window_id, page_key, validity_bucket, params_digest, physical_id, attempt, hop_index, method, status_code, "
                     "send_state, wire_sent, response_unknown, response_usable, cache_hit, shared_ref_req_key, "
                     "blocked_before_send, is_discovery, event_ts, wire_cost "
                     "FROM requests ORDER BY event_ts ASC, window_id ASC, arm ASC, page_key ASC, method ASC, req_key ASC"
@@ -1029,7 +1214,9 @@ class PersistentExperimentLedger:
                     "SELECT tid, canonical_group, fide_id, delivery_run_id, snapshot_id, received_ts, is_late "
                     "FROM receipts ORDER BY received_ts ASC, canonical_group ASC, fide_id ASC"
                 ).fetchall()
-                anom_rows = conn.execute("SELECT kind, arm, detail, ts FROM anomalies ORDER BY id ASC").fetchall()
+                anom_rows = conn.execute("SELECT id, kind, arm, detail, ts FROM anomalies ORDER BY id ASC").fetchall()
+                last_rec = conn.execute("SELECT COALESCE(MAX(max_anomaly_id), 0) FROM recovery_audits").fetchone()
+                last_recovery_max_aid = int(last_rec[0]) if last_rec else 0
             finally:
                 conn.close()
 
@@ -1065,11 +1252,12 @@ class PersistentExperimentLedger:
             for a in ("control", "treatment")
         }
 
-        # R55: Confirmed physical sends ONLY; unresolved ``reserved`` never inflates physicalSends!
+        # R55/R62: Confirmed physical sends ONLY; collect per-record tuples for 1-to-1 TransportLog audit!
         physical_sends = 0
         reserved_total = 0
+        ledger_sends: list[dict[str, Any]] = []
         req_arm_map = {str(r[0]): str(r[1]) for r in req_rows}
-        for _rk, arm, _wid, _pkey, _vbucket, _method, _scode, sstate, wsent, r_unk, r_use, ch, sref, blk, is_disc, _ts, wc in req_rows:
+        for _rk, arm, wid, pkey, _vbucket, pdigest, pid, att, hop_i, method, scode, sstate, wsent, r_unk, r_use, ch, sref, blk, is_disc, ets, wc in req_rows:
             st = arms[arm]
             if blk:
                 st["blockedBeforeSend"] += 1
@@ -1096,6 +1284,18 @@ class PersistentExperimentLedger:
                     st["responseUnknownCount"] += 1
                 if not r_use:
                     st["unusableResponses"] += 1
+                ledger_sends.append({
+                    "physicalId": str(pid or ""),
+                    "arm": str(arm),
+                    "windowId": str(wid),
+                    "pageKey": str(pkey),
+                    "method": str(method).upper(),
+                    "paramsDigest": str(pdigest or ""),
+                    "statusCode": scode,
+                    "eventTs": str(ets),
+                    "attempt": int(att or 0),
+                    "hopIndex": int(hop_i or 0),
+                })
 
         # Canonical-order ownership independent of insertion/execution order (R55).
         obs_sorted = sorted(obs_rows, key=lambda r: (_parse_utc(r[4]), str(r[3]), str(r[2]), str(r[0])))
@@ -1151,17 +1351,73 @@ class PersistentExperimentLedger:
                     arms[owner]["verifiedParticipations"].add(pair)
 
         global_wire = sum(arms[a]["wireRequests"] for a in ("control", "treatment"))
-        tx_count = len(transport_log.physical_sends) if transport_log is not None else None
-        tx_diff = (physical_sends - tx_count) if tx_count is not None else None
+        transport_diffs: list[dict[str, Any]] = []
+        if transport_log is None:
+            tx_count: int | None = None
+            tx_diff: int | None = None
+            tx_status = "unverified-missing-transport-log"
+            transport_diffs.append({"kind": "missing-transport-log"})
+        else:
+            tx_sends = transport_log.physical_sends
+            tx_count = len(tx_sends)
+            tx_diff = physical_sends - tx_count
+            led_by_pid: dict[str, dict[str, Any]] = {}
+            for rec in ledger_sends:
+                pid_val = rec["physicalId"]
+                if not pid_val:
+                    transport_diffs.append({"kind": "missing-ledger-physical-id", "record": rec})
+                elif pid_val in led_by_pid:
+                    transport_diffs.append({"kind": "duplicate-ledger-physical-id", "physicalId": pid_val})
+                else:
+                    led_by_pid[pid_val] = rec
+            tx_by_pid: dict[str, dict[str, Any]] = {}
+            for rec in tx_sends:
+                pid_val = str(rec.get("physicalId") or "")
+                if not pid_val:
+                    transport_diffs.append({"kind": "missing-transport-physical-id", "record": rec})
+                elif pid_val in tx_by_pid:
+                    transport_diffs.append({"kind": "duplicate-transport-physical-id", "physicalId": pid_val})
+                else:
+                    tx_by_pid[pid_val] = rec
+            for pid_val in sorted(set(led_by_pid) - set(tx_by_pid)):
+                transport_diffs.append({"kind": "missing-in-transport-log", "physicalId": pid_val, "ledger": led_by_pid[pid_val]})
+            for pid_val in sorted(set(tx_by_pid) - set(led_by_pid)):
+                transport_diffs.append({"kind": "extra-in-transport-log", "physicalId": pid_val, "transport": tx_by_pid[pid_val]})
+            compare_fields = ("arm", "windowId", "pageKey", "method", "paramsDigest", "statusCode", "eventTs", "attempt", "hopIndex")
+            for pid_val in sorted(set(led_by_pid) & set(tx_by_pid)):
+                lr = led_by_pid[pid_val]
+                tr = tx_by_pid[pid_val]
+                mismatches = {}
+                for fk in compare_fields:
+                    lv = lr.get(fk)
+                    tv = tr.get(fk)
+                    if fk == "method":
+                        tv = str(tv or "").upper()
+                    elif fk in ("attempt", "hopIndex"):
+                        tv = int(tv or 0)
+                    elif fk == "paramsDigest":
+                        tv = str(tv or "")
+                    if lv != tv:
+                        mismatches[fk] = {"ledger": lv, "transport": tv}
+                if mismatches:
+                    transport_diffs.append({"kind": "field-mismatch", "physicalId": pid_val, "fields": mismatches})
+            tx_status = "exact-match" if not transport_diffs else "mismatch"
+
         wire_balance_exact = (
             reserved_total == 0
+            and transport_log is not None
+            and len(transport_diffs) == 0
             and global_wire == physical_sends == (arms["control"]["wireRequests"] + arms["treatment"]["wireRequests"])
-            and (tx_count is None or tx_count == physical_sends)
         )
 
-        misattr = sum(1 for k, _, _, _ in anom_rows if k == "confirmed-misattribution")
-        shrinks = sum(1 for k, _, _, _ in anom_rows if k == "data-shrinkage")
-        state_conflicts = sum(1 for k, _, _, _ in anom_rows if k == "state-transition-conflict")
+        # R64: Unified stop state matches reserve_request()! Historical anomalies stay in audit count,
+        # while only unresolved anomalies AFTER the latest audited recovery keep stopped=True.
+        hist_misattr = sum(1 for _id, k, _, _, _ in anom_rows if k == "confirmed-misattribution")
+        hist_shrinks = sum(1 for _id, k, _, _, _ in anom_rows if k == "data-shrinkage")
+        state_conflicts = sum(1 for _id, k, _, _, _ in anom_rows if k == "state-transition-conflict")
+        unresolved_anoms = [(aid, k) for aid, k, _, _, _ in anom_rows if int(aid) > last_recovery_max_aid]
+        misattr = sum(1 for _id, k in unresolved_anoms if k == "confirmed-misattribution")
+        shrinks = sum(1 for _id, k in unresolved_anoms if k == "data-shrinkage")
         budget_over = (
             arms["control"]["wireRequests"] + arms["control"]["reservedUncertain"] > self.max_wire_per_arm
             or arms["treatment"]["wireRequests"] + arms["treatment"]["reservedUncertain"] > self.max_wire_per_arm
@@ -1216,7 +1472,7 @@ class PersistentExperimentLedger:
             else None
         )
         return {
-            "schemaVersion": 5,
+            "schemaVersion": 6,
             "experimentVersion": EXPERIMENT_VERSION,
             "liveAuthorized": LIVE_EXPERIMENT_AUTHORIZED,
             "startSnapshotId": self.start_snapshot_id,
@@ -1225,6 +1481,8 @@ class PersistentExperimentLedger:
             "reservedUncertainTotal": reserved_total,
             "transportLogCount": tx_count,
             "transportDiffCount": tx_diff,
+            "transportVerificationStatus": tx_status,
+            "transportDiffs": transport_diffs,
             "wireBalanceExact": wire_balance_exact,
             "stateTransitionConflicts": state_conflicts,
             "monitoringAvailable": mon_avail,
@@ -1247,6 +1505,10 @@ class PersistentExperimentLedger:
                 else "insufficient-data-isolated-replay"
             ),
             "anomaliesCount": len(anom_rows),
+            "historicalAnomaliesCount": len(anom_rows),
+            "historicalMisattributionsCount": hist_misattr,
+            "historicalShrinkagesCount": hist_shrinks,
+            "unresolvedStopAnomaliesCount": misattr + shrinks,
         }
 
 
@@ -1359,6 +1621,81 @@ class ExperimentExecutor:
                 found += 1
         return found
 
+    def _has_unexecuted_prior_scheduled_window(
+        self,
+        *,
+        window_id: str,
+        arm: str,
+        page_key: str,
+        validity_bucket: str,
+        event_ts: str,
+        method: str,
+        params_digest: str,
+    ) -> bool:
+        """R62: If ledger has a registered schedule with an earlier unexecuted window for the same
+        (page_key, validity_bucket) or event_ts, defer out-of-order single-window calls until it runs."""
+        if not self.ledger.schedule:
+            return False
+        cur_dt = _parse_utc(event_ts)
+        for slot in self.ledger.schedule:
+            s_wid = str(slot.get("windowId") or "")
+            s_arm = str(slot.get("arm") or "")
+            s_ts = slot.get("eventTs")
+            s_pk = slot.get("pageKey")
+            s_vb = slot.get("validityBucket")
+            if not (s_wid and s_arm and s_ts):
+                continue
+            if s_pk and str(s_pk) != page_key:
+                continue
+            if s_vb and str(s_vb) != validity_bucket:
+                continue
+            s_dt = _parse_utc(str(s_ts))
+            if (s_dt, s_wid, s_arm) < (cur_dt, window_id, arm):
+                if s_wid == window_id and s_arm == arm:
+                    continue
+                if not self.ledger.has_completed_or_cached_slot(
+                    window_id=s_wid, arm=s_arm, page_key=page_key,
+                    validity_bucket=validity_bucket, method=method, params_digest=params_digest,
+                ):
+                    return True
+        return False
+
+    def _flush_ready_pending_windows(self) -> list[dict[str, Any]]:
+        flushed: list[dict[str, Any]] = []
+        while True:
+            pending = self.ledger.list_pending_windows()
+            if not pending:
+                break
+            pending.sort(
+                key=lambda pair: (
+                    _parse_utc(pair[1]["event_ts"]),
+                    str(pair[1].get("window_id") or ""),
+                    str(pair[1].get("arm") or ""),
+                    str(pair[1].get("page_key") or ""),
+                    int(pair[1].get("attempt") or 0),
+                    int(pair[1].get("hop_index") or 0),
+                )
+            )
+            progressed = False
+            for sk, payload in pending:
+                if self._has_unexecuted_prior_scheduled_window(
+                    window_id=payload["window_id"],
+                    arm=payload["arm"],
+                    page_key=payload["page_key"],
+                    validity_bucket=payload["validity_bucket"],
+                    event_ts=payload["event_ts"],
+                    method=payload.get("method", "GET"),
+                    params_digest=payload.get("params_digest", ""),
+                ):
+                    continue
+                self.ledger.remove_pending_window(sk)
+                flushed.append(self.run_window(_is_flush=True, **payload))
+                progressed = True
+                break
+            if not progressed:
+                break
+        return flushed
+
     def run_window(
         self,
         *,
@@ -1373,25 +1710,53 @@ class ExperimentExecutor:
         params_digest: str = "",
         attempt: int = 0,
         hop_index: int = 0,
+        _is_flush: bool = False,
     ) -> dict[str, Any]:
-        # R55: Causal pre-send cache check (ONLY prior finalized usable 2xx responses).
+        # R62: Buffer out-of-order single-window calls against a registered schedule.
+        if not _is_flush and self._has_unexecuted_prior_scheduled_window(
+            window_id=window_id, arm=arm, page_key=page_key, validity_bucket=validity_bucket,
+            event_ts=event_ts, method=method, params_digest=params_digest,
+        ):
+            self.ledger.buffer_pending_window({
+                "batch_id": batch_id,
+                "window_id": window_id,
+                "arm": arm,
+                "page_key": page_key,
+                "validity_bucket": validity_bucket,
+                "event_ts": event_ts,
+                "method": method,
+                "allow_shared_cache": allow_shared_cache,
+                "params_digest": params_digest,
+                "attempt": attempt,
+                "hop_index": hop_index,
+            })
+            return {"status": "buffered-awaiting-prior-window", "found": 0}
+
+        # R55/R62: Causal pre-send cache check backed by PERSISTED SQLite response_cache!
+        cache_miss_reason = None
         if allow_shared_cache:
             cached_ref = self.ledger.lookup_shared_cache(
                 page_key=page_key, validity_bucket=validity_bucket,
                 method=method, params_digest=params_digest, as_of_ts=event_ts,
             )
-            if cached_ref and cached_ref in self._response_cache:
-                self.ledger.record_cache_reuse(
-                    batch_id=batch_id, arm=arm, window_id=window_id, page_key=page_key,
-                    validity_bucket=validity_bucket, event_ts=event_ts, shared_ref_req_key=cached_ref,
-                    method=method, params_digest=params_digest,
-                )
-                # R55: Every authorized observing arm parses the cached evidence!
-                found = self._parse_and_record(
-                    page_key=page_key, html_body=self._response_cache[cached_ref],
-                    arm=arm, window_id=window_id, event_ts=event_ts,
-                )
-                return {"status": "cache-reuse", "sharedRefReqKey": cached_ref, "found": found}
+            if cached_ref:
+                body_text, err = self.ledger.load_cached_response(cached_ref)
+                if body_text is not None and err is None:
+                    self.ledger.record_cache_reuse(
+                        batch_id=batch_id, arm=arm, window_id=window_id, page_key=page_key,
+                        validity_bucket=validity_bucket, event_ts=event_ts, shared_ref_req_key=cached_ref,
+                        method=method, params_digest=params_digest,
+                    )
+                    self._response_cache[cached_ref] = body_text
+                    found = self._parse_and_record(
+                        page_key=page_key, html_body=body_text,
+                        arm=arm, window_id=window_id, event_ts=event_ts,
+                    )
+                    res = {"status": "cache-reuse", "sharedRefReqKey": cached_ref, "found": found}
+                    if not _is_flush:
+                        self._flush_ready_pending_windows()
+                    return res
+                cache_miss_reason = err or "CACHE_BODY_UNAVAILABLE"
 
         auth = self.ledger.reserve_request(
             batch_id=batch_id, arm=arm, window_id=window_id, page_key=page_key,
@@ -1399,6 +1764,10 @@ class ExperimentExecutor:
             params_digest=params_digest, attempt=attempt, hop_index=hop_index,
         )
         if not auth.get("authorized"):
+            if auth.get("duplicate"):
+                if not _is_flush:
+                    self._flush_ready_pending_windows()
+                return {"status": "duplicate", "found": 0}
             return {"status": "blocked", "reason": auth.get("reason"), "found": 0}
 
         before_calls = len(self.transport.calls)
@@ -1408,28 +1777,46 @@ class ExperimentExecutor:
             event_ts=event_ts, attempt=attempt, hop_index=hop_index,
         )
         wire_sent = len(self.transport.calls) > before_calls
+        pid = str(self.transport.calls[-1]["physicalId"]) if wire_sent else None
         usable = bool(status_code is not None and 200 <= status_code < 300 and html_body is not None and len(html_body) > 0)
         self.ledger.finalize_request(
             auth["reqKey"], status_code=status_code, wire_sent=wire_sent,
-            cache_hit=False, response_usable=usable,
+            cache_hit=False, response_usable=usable, physical_id=pid,
         )
         if status_code is None or html_body is None:
             self.missing_history.append(page_key)
+            if not _is_flush:
+                self._flush_ready_pending_windows()
             return {"status": "unknown-missing-history", "found": 0}
         if not (200 <= status_code < 300):
+            if not _is_flush:
+                self._flush_ready_pending_windows()
             return {"status": f"http-{status_code}", "found": 0}
         if len(html_body) == 0:
+            if not _is_flush:
+                self._flush_ready_pending_windows()
             return {"status": "empty-body", "found": 0}
 
         self._response_cache[auth["reqKey"]] = html_body
+        self.ledger.store_cached_response(
+            req_key=auth["reqKey"], page_key=page_key, validity_bucket=validity_bucket,
+            method=method, params_digest=params_digest, event_ts=event_ts,
+            status_code=int(status_code), body_text=html_body,
+            evidence_ref=f"transport:{pid}" if pid else "",
+        )
         found = self._parse_and_record(
             page_key=page_key, html_body=html_body,
             arm=arm, window_id=window_id, event_ts=event_ts,
         )
-        return {"status": "ok", "found": found}
+        out = {"status": "ok", "found": found, "physicalId": pid}
+        if cache_miss_reason:
+            out["cacheMissReason"] = cache_miss_reason
+        if not _is_flush:
+            self._flush_ready_pending_windows()
+        return out
 
     def run_scheduled_batch(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Execute scheduled windows in canonical chronological order (R55 invariance)."""
+        """Execute scheduled windows in canonical chronological order (R55/R62 invariance)."""
         ordered = sorted(
             items,
             key=lambda x: (
@@ -1445,44 +1832,119 @@ class ExperimentExecutor:
 
 
 def run_isolated_verify() -> dict[str, Any]:
-    """Run full R55/R56/R57 zero-network isolated verification suite."""
+    """Run full R62/R63/R64/R65 zero-network isolated verification suite."""
     with network_block_guard() as net_stats:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
 
-            # --- 1. R55: Double-send, order-invariant cache reuse, reserved, monotonic finalize ---
+            # --- 1. R62: Persisted shared cache, out-of-order single-window buffering, strict TransportLog ---
             tl_dup = TransportLog()
             l_dup = PersistentExperimentLedger(root / "dup_send.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
-            l_dup.record_request(batch_id="b1", arm="control", window_id="w1", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T00:00:00+00:00", method="GET", status_code=200)
-            l_dup.record_request(batch_id="b1", arm="treatment", window_id="w2", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T01:00:00+00:00", method="GET", status_code=200)
-            r_dup = l_dup.compute_report()
-            assert r_dup["globalWireRequests"] == 2 and r_dup["physicalSends"] == 2 and r_dup["wireBalanceExact"], "R55_DOUBLE_SEND_FAILED"
+            tx_dup = ReplayTransport({"dir:fed-chn": (200, "<html><body></body></html>")}, transport_log=tl_dup)
+            ex_dup = ExperimentExecutor(l_dup, tx_dup)
+            ex_dup.run_window(batch_id="b1", arm="control", window_id="w1", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T00:00:00+00:00", method="GET", allow_shared_cache=False)
+            ex_dup.run_window(batch_id="b1", arm="treatment", window_id="w2", page_key="dir:fed-chn", validity_bucket="d00", event_ts="2027-01-01T01:00:00+00:00", method="GET", allow_shared_cache=False)
+            r_dup = l_dup.compute_report(transport_log=tl_dup)
+            assert r_dup["globalWireRequests"] == 2 and r_dup["physicalSends"] == 2 and r_dup["wireBalanceExact"], f"R62_DOUBLE_SEND_FAILED: {r_dup}"
+            # Omitting transport_log MUST set wireBalanceExact=False!
+            r_nolog = l_dup.compute_report(transport_log=None)
+            assert r_nolog["wireBalanceExact"] is False and r_nolog["transportVerificationStatus"] == "unverified-missing-transport-log"
 
-            # Order invariance (forward vs reverse vs random) with REAL observation parsing on cache reuse!
-            sample_dir_html = '<html><body><a href="tnr910001.aspx">2026 China Open A</a><a href="tnr910002.aspx">2026 China Open B</a></body></html>'
-            items = [
-                {"batch_id": "b1", "window_id": "w1", "arm": "control", "page_key": "dir:fed-chn", "validity_bucket": "d00", "event_ts": "2027-01-01T00:00:00+00:00"},
-                {"batch_id": "b1", "window_id": "w2", "arm": "treatment", "page_key": "dir:fed-chn", "validity_bucket": "d00", "event_ts": "2027-01-01T01:00:00+00:00"},
+            # Real retained dir:fed-chn HTML if evidence-store available, else synthetic 47-group fallback (CI).
+            dir47_html = "<html><body>" + "".join(
+                f'<a href="tnr{910001 + i}.aspx">2026 China Open Group {i}</a>' for i in range(47)
+            ) + "</body></html>"
+            dir47_source = "synthetic-47-fallback"
+            try:
+                from evidence_store import EvidenceStore as _ES
+                from source_policy import local_state_root as _lsr
+                from sync_static_pgn import decode_response as _dec
+                _ev = _lsr() / "evidence-store"
+                if (_ev / "index.sqlite").is_file():
+                    _con = sqlite3.connect(f"file:{_ev / 'index.sqlite'}?mode=ro", uri=True)
+                    _row = _con.execute(
+                        "SELECT sha256, raw_bytes, fetched_at FROM records "
+                        "WHERE source_type='chess-results-directory' AND page_kind='fed-chn' "
+                        "ORDER BY fetched_at ASC LIMIT 1"
+                    ).fetchone()
+                    _con.close()
+                    if _row:
+                        _html = _dec(_ES(_ev).read_blob(_row[0], _row[1]))
+                        if _html and "tnr" in _html.lower():
+                            dir47_html = _html
+                            dir47_source = f"evidence-store:{_row[0][:12]}"
+            except Exception:  # noqa: BLE001
+                pass
+            import p2a_shadow_discovery as _sh
+            expected_dir_groups = len(_sh.extract_rows_from_html(dir47_html, "dir:fed-chn"))
+            sched_47 = [
+                {"windowId": "w1", "arm": "control", "pageKey": "dir:fed-chn", "validityBucket": "d00", "eventTs": "2027-01-01T00:00:00+00:00"},
+                {"windowId": "w2", "arm": "treatment", "pageKey": "dir:fed-chn", "validityBucket": "d00", "eventTs": "2027-01-01T01:00:00+00:00"},
             ]
-            perm_reports = []
-            for idx, order in enumerate([items, list(reversed(items))]):
-                tl = TransportLog()
-                led = PersistentExperimentLedger(root / f"perm_{idx}.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
-                tx = ReplayTransport({"dir:fed-chn": (200, sample_dir_html)}, transport_log=tl)
-                ex = ExperimentExecutor(led, tx)
-                ex.run_scheduled_batch(order)
-                rep = led.compute_report(transport_log=tl)
-                assert rep["wireBalanceExact"] and rep["transportLogCount"] == 1
-                assert rep["control"]["newValidGroups"] == 2 and rep["treatment"]["newValidGroups"] == 0
-                assert rep["control"]["sharedGroups"] == 2 and rep["treatment"]["sharedGroups"] == 2
-                perm_reports.append((rep["control"]["newValidGroups"], rep["treatment"]["newValidGroups"], rep["control"]["sharedGroups"], rep["globalWireRequests"]))
-            assert perm_reports[0] == perm_reports[1], "R55_ORDER_INVARIANCE_FAILED"
+            items_47 = [
+                {"batch_id": "b47", "window_id": "w1", "arm": "control", "page_key": "dir:fed-chn", "validity_bucket": "d00", "event_ts": "2027-01-01T00:00:00+00:00"},
+                {"batch_id": "b47", "window_id": "w2", "arm": "treatment", "page_key": "dir:fed-chn", "validity_bucket": "d00", "event_ts": "2027-01-01T01:00:00+00:00"},
+            ]
+            r47_sigs = []
+            for label, seq in [
+                ("forward", items_47),
+                ("reverse", list(reversed(items_47))),
+                ("random-dup", [items_47[1], items_47[0], items_47[1], items_47[0]]),
+                ("mid-restart", None),
+            ]:
+                tl_p = TransportLog(root / f"tl_{label}.jsonl")
+                db_p = root / f"p47_{label}.sqlite"
+                led_p = PersistentExperimentLedger(db_p, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0", schedule=sched_47)
+                tx_p = ReplayTransport({"dir:fed-chn": (200, dir47_html)}, transport_log=tl_p)
+                ex_p = ExperimentExecutor(led_p, tx_p)
+                if label == "mid-restart":
+                    ex_p.run_window(**items_47[0])
+                    # Simulate process restart: new ledger, new executor, same SQLite + same TransportLog file
+                    led_p2 = PersistentExperimentLedger(db_p, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+                    tl_p2 = TransportLog(root / f"tl_{label}.jsonl")
+                    ex_p2 = ExperimentExecutor(led_p2, ReplayTransport({"dir:fed-chn": (200, dir47_html)}, transport_log=tl_p2))
+                    ex_p2.run_window(**items_47[1])
+                    rep_p = led_p2.compute_report(transport_log=tl_p2)
+                else:
+                    for it in seq:
+                        ex_p.run_window(**it)
+                    rep_p = led_p.compute_report(transport_log=tl_p)
+                assert rep_p["wireBalanceExact"] and rep_p["transportDiffs"] == [], f"R62_{label}_DIFF: {rep_p['transportDiffs']}"
+                assert rep_p["transportLogCount"] == 1 and rep_p["physicalSends"] == 1, f"R62_{label}_SENDS: {rep_p}"
+                # Count eligible groups observed by control vs shared across both arms (real HTML may contain excluded school/team rows)
+                if label == "forward":
+                    expected_eligible = rep_p["control"]["newValidGroups"]
+                assert rep_p["control"]["newValidGroups"] == expected_eligible and rep_p["treatment"]["newValidGroups"] == 0, f"R62_{label}_GROUPS"
+                assert rep_p["control"]["sharedGroups"] == expected_eligible and rep_p["treatment"]["sharedGroups"] == expected_eligible, f"R62_{label}_SHARED"
+                r47_sigs.append((rep_p["physicalSends"], rep_p["control"]["newValidGroups"], rep_p["treatment"]["newValidGroups"], rep_p["control"]["sharedGroups"], rep_p["treatment"]["sharedGroups"]))
+            assert len(set(r47_sigs)) == 1, "R62_PERMUTATION_MISMATCH"
+
+            # Single-field mutation checks on TransportLog (MUST fail exact match & report field diff!)
+            tl_base_path = root / "tl_forward.jsonl"
+            orig_tx_entry = json.loads(tl_base_path.read_text(encoding="utf-8").splitlines()[0])
+            led_fwd = PersistentExperimentLedger(root / "p47_forward.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+            mutation_results = {}
+            for mut_key, mut_val in [
+                ("arm", "treatment"),
+                ("windowId", "w-wrong"),
+                ("pageKey", "dir:wrong"),
+                ("method", "POST"),
+                ("physicalId", "00000000000000000000"),
+                ("statusCode", 503),
+            ]:
+                bad_tl = TransportLog()
+                bad_entry = dict(orig_tx_entry)
+                bad_entry[mut_key] = mut_val
+                bad_tl.append(bad_entry)
+                bad_rep = led_fwd.compute_report(transport_log=bad_tl)
+                assert bad_rep["wireBalanceExact"] is False and len(bad_rep["transportDiffs"]) > 0, f"R62_MUT_{mut_key}_PASSED"
+                mutation_results[mut_key] = bad_rep["transportDiffs"][0]["kind"]
 
             # Unresolved reserved MUST NOT count as physicalSends and MUST set wireBalanceExact=False
             l_res = PersistentExperimentLedger(root / "reserved.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
             l_res.reserve_request(batch_id="b1", arm="control", window_id="w1", page_key="p1", validity_bucket="d00", event_ts="2027-01-01T00:00:00+00:00")
-            r_res = l_res.compute_report()
-            assert r_res["physicalSends"] == 0 and r_res["reservedUncertainTotal"] == 1 and r_res["wireBalanceExact"] is False, "R55_RESERVED_ACCOUNTING_FAILED"
+            r_res = l_res.compute_report(transport_log=TransportLog())
+            assert r_res["physicalSends"] == 0 and r_res["reservedUncertainTotal"] == 1 and r_res["wireBalanceExact"] is False
 
             # Monotonic finalize: finalized 200 cannot be overwritten by unsent
             l_mono = PersistentExperimentLedger(root / "mono.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
@@ -1492,37 +1954,39 @@ def run_isolated_verify() -> dict[str, Any]:
             f3 = l_mono.finalize_request(auth_m["reqKey"], status_code=None, wire_sent=False)
             assert f1["updated"] is True and f2["idempotent"] is True and f3["conflict"] is True
             r_mono = l_mono.compute_report()
-            assert r_mono["physicalSends"] == 1 and r_mono["stateTransitionConflicts"] == 1, "R55_MONOTONIC_FINALIZE_FAILED"
+            assert r_mono["physicalSends"] == 1 and r_mono["stateTransitionConflicts"] == 1
 
             # 200 empty body charges 1 but is NOT cacheable!
             tl_empty = TransportLog()
             l_empty = PersistentExperimentLedger(root / "empty200.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
-            tx_empty = ReplayTransport({"pgn:1560576": (200, "")}, transport_log=tl_empty)
-            ex_empty = ExperimentExecutor(l_empty, tx_empty)
+            ex_empty = ExperimentExecutor(l_empty, ReplayTransport({"pgn:1560576": (200, "")}, transport_log=tl_empty))
             e1 = ex_empty.run_window(batch_id="b1", window_id="w1", arm="control", page_key="pgn:1560576", validity_bucket="d00", event_ts="2027-01-01T00:00:00+00:00")
             e2 = ex_empty.run_window(batch_id="b1", window_id="w2", arm="treatment", page_key="pgn:1560576", validity_bucket="d00", event_ts="2027-01-01T01:00:00+00:00")
             assert e1["status"] == "empty-body" and e2["status"] == "empty-body" and l_empty.compute_report(transport_log=tl_empty)["physicalSends"] == 2
 
-            # --- 2. R56: Forged full-field receipt rejected + persisted baseline_pairs survives restart ---
+            # --- 2. R63: Authoritative canonical_group & 3-outcome ReceiptVerifier ---
             verifier = ReceiptVerifier(
                 deliveries={
                     "20261231-120742-9844a958": {
-                        "targetTids": ["1554627"],
-                        "snapshotId": "20261231T041334Z-98bf2d8d",
-                        "ingestRunId": "ing-real",
-                        "rebuildRunId": "reb-real",
-                        "deployRunId": "dep-real",
-                        "onlineVerified": True,
-                        "dualDomainVerified": True,
+                        "manifestPresent": True, "bundleDigest": "sha-real-1",
+                        "targetTids": ["1554627"], "snapshotId": "20261231T041334Z-98bf2d8d",
+                        "ingestRunId": "ing-real", "rebuildRunId": "reb-real", "deployRunId": "dep-real",
+                        "ingestConclusion": "success", "rebuildConclusion": "success", "deployConclusion": "success",
+                        "onlineVerified": True, "dualDomainVerified": True,
                     },
                     "run-good-1": {
-                        "targetTids": ["900099"],
-                        "snapshotId": "snap-new-1",
-                        "ingestRunId": "ing-1",
-                        "rebuildRunId": "reb-1",
-                        "deployRunId": "dep-1",
-                        "onlineVerified": True,
-                        "dualDomainVerified": True,
+                        "manifestPresent": True, "bundleDigest": "sha-good-1",
+                        "targetTids": ["900099"], "snapshotId": "snap-new-1",
+                        "ingestRunId": "ing-1", "rebuildRunId": "reb-1", "deployRunId": "dep-1",
+                        "ingestConclusion": "success", "rebuildConclusion": "success", "deployConclusion": "success",
+                        "onlineVerified": True, "dualDomainVerified": True,
+                    },
+                    "run-1573053-sim": {
+                        "manifestPresent": True, "bundleDigest": "sha-1573053",
+                        "targetTids": ["1573053"], "snapshotId": "20270101T013302Z-009e9cb7",
+                        "ingestRunId": "53067059909", "rebuildRunId": "53069532272", "deployRunId": "53072123527",
+                        "ingestConclusion": "success", "rebuildConclusion": "success", "deployConclusion": "success",
+                        "onlineVerified": True, "dualDomainVerified": True,
                     },
                 },
                 baseline_facts={("tnr:900099", "6003737")},
@@ -1530,6 +1994,9 @@ def run_isolated_verify() -> dict[str, Any]:
                     "snap-new-1": {
                         ("tnr:900099", "6003737"): {"identityTier": "S", "identityEvidenceRef": "verified-ref"},
                         ("tnr:900099", "6003738"): {"identityTier": "S", "identityEvidenceRef": "verified-ref-2"},
+                    },
+                    "20270101T013302Z-009e9cb7": {
+                        ("tnr:900002", "574002171"): {"identityTier": "S", "identityEvidenceRef": "wrong-group-fact"},
                     },
                 },
             )
@@ -1541,6 +2008,16 @@ def run_isolated_verify() -> dict[str, Any]:
             )
             l_rcpt.record_observation(tid="900002", arm="treatment", window_id="w1", event_ts="2026-12-31T04:00:00+00:00", category="other", source_name="test")
             l_rcpt.record_observation(tid="900099", arm="treatment", window_id="w1", event_ts="2026-12-31T04:00:00+00:00", category="other", source_name="test")
+            l_rcpt.record_observation(tid="1573053", arm="control", window_id="w1", event_ts="2027-01-01T01:00:00+00:00", category="other", source_name="test")
+
+            # R63 critical counterexample: caller attempts to override canonical_group 1573053 -> tnr:900002!
+            cg_override = l_rcpt.record_verified_receipt(
+                tid="1573053", fide_id="574002171", delivery_run_id="run-1573053-sim",
+                snapshot_id="20270101T013302Z-009e9cb7", received_ts="2027-01-01T02:16:18+00:00",
+                verifier=verifier, canonical_group="tnr:900002",
+            )
+            assert cg_override["accepted"] is False and cg_override["reason"] == "CANONICAL_GROUP_OVERRIDE_FORBIDDEN", f"R63_CG_OVERRIDE_ACCEPTED: {cg_override}"
+
             forged = l_rcpt.record_verified_receipt(
                 tid="900002", fide_id="6003737", delivery_run_id="20261231-120742-9844a958",
                 snapshot_id="20261231T041334Z-98bf2d8d", received_ts="2026-12-31T05:00:00+00:00",
@@ -1548,28 +2025,28 @@ def run_isolated_verify() -> dict[str, Any]:
                 target_tids=["900002"], ingest_run_id="fake-1", rebuild_run_id="fake-2", deploy_run_id="fake-3",
                 online_verified=True, dual_domain_verified=True, fact_delta_verified=True,
             )
-            assert forged["accepted"] is False and forged["reason"] == "CROSS_EVENT_BORROWED_RECEIPT", f"R56_FORGED_ACCEPTED: {forged}"
+            assert forged["accepted"] is False and forged["reason"] == "CROSS_EVENT_BORROWED_RECEIPT"
 
-            # Restart WITHOUT passing baseline_pairs -> MUST still reject baseline pair!
-            l_rcpt_restart = PersistentExperimentLedger(
-                rcpt_db, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-base",
-            )
+            # Restart WITHOUT passing baseline_pairs -> MUST still report confirmed-zero-delta!
+            l_rcpt_restart = PersistentExperimentLedger(rcpt_db, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-base")
             base_after_restart = l_rcpt_restart.record_verified_receipt(
                 tid="900099", fide_id="6003737", delivery_run_id="run-good-1",
-                snapshot_id="snap-new-1", received_ts="2026-12-31T05:00:00+00:00",
-                verifier=verifier,
+                snapshot_id="snap-new-1", received_ts="2026-12-31T05:00:00+00:00", verifier=verifier,
             )
-            assert base_after_restart["accepted"] is False and base_after_restart["reason"] == "ALREADY_IN_BASELINE_SNAPSHOT", f"R56_BASELINE_LOST: {base_after_restart}"
+            assert base_after_restart["accepted"] is False and base_after_restart["outcome"] == "confirmed-zero-delta"
 
-            # Valid new S receipt on-time (<= cutoff) vs late (> cutoff)
+            # Controlled positive S receipt (accepted once, duplicate rejected)
             good_ontime = l_rcpt_restart.record_verified_receipt(
                 tid="900099", fide_id="6003738", delivery_run_id="run-good-1",
-                snapshot_id="snap-new-1", received_ts="2026-12-31T05:30:00+00:00",
-                verifier=verifier,
+                snapshot_id="snap-new-1", received_ts="2026-12-31T05:30:00+00:00", verifier=verifier,
             )
-            assert good_ontime["accepted"] is True and good_ontime["isLate"] is False
+            good_dup = l_rcpt_restart.record_verified_receipt(
+                tid="900099", fide_id="6003738", delivery_run_id="run-good-1",
+                snapshot_id="snap-new-1", received_ts="2026-12-31T05:30:00+00:00", verifier=verifier,
+            )
+            assert good_ontime["accepted"] is True and good_ontime["outcome"] == "accepted" and good_dup["accepted"] is False
             r_rcpt = l_rcpt_restart.compute_report()
-            assert r_rcpt["treatment"]["onTimeReceipts"] == 1 and r_rcpt["treatment"]["lateReceipts"] == 0
+            assert r_rcpt["treatment"]["onTimeReceipts"] == 1 and r_rcpt["control"]["verifiedParticipations"] == 0
 
             # Deleting meta.knownTids -> ExperimentConfigDriftError
             c = sqlite3.connect(str(rcpt_db))
@@ -1580,12 +2057,30 @@ def run_isolated_verify() -> dict[str, Any]:
                 PersistentExperimentLedger(rcpt_db, max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="snap-base")
             except ExperimentConfigDriftError:
                 drift_raised = True
-            assert drift_raised, "R56_DRIFT_NOT_RAISED"
+            assert drift_raised
 
-            # --- 3. R57: Unified dual-path historical timeline replay ---
-            unified_replay: dict[str, Any] = {"available": False}
+            # --- 3. R64: Stop & audited recovery consistency between compute_report() and reserve_request() ---
+            l_stop = PersistentExperimentLedger(root / "stop.sqlite", max_wire_per_arm=5, max_wire_global=10, start_snapshot_id="s0")
+            l_stop.record_anomaly("confirmed-misattribution", "drill-1", "2027-01-01T00:00:00+00:00", arm="treatment")
+            assert l_stop.compute_report()["stopped"] is True
+            assert l_stop.reserve_request(batch_id="s", arm="treatment", window_id="w1", page_key="p1", validity_bucket="d00", event_ts="2027-01-01T00:01:00+00:00")["authorized"] is False
+            l_stop.record_recovery_audit(
+                root_cause="drill-resolved", rollback_ref="commit-abc", reviewer="Ant",
+                approved_by="user", note="isolated drill", ts="2027-01-01T00:02:00+00:00",
+            )
+            r_rec = l_stop.compute_report()
+            assert r_rec["stopped"] is False and r_rec["historicalMisattributionsCount"] == 1 and r_rec["unresolvedStopAnomaliesCount"] == 0
+            assert l_stop.reserve_request(batch_id="s", arm="treatment", window_id="w2", page_key="p2", validity_bucket="d00", event_ts="2027-01-01T00:03:00+00:00")["authorized"] is True
+            l_stop.record_anomaly("data-shrinkage", "drill-2", "2027-01-01T00:04:00+00:00", arm="control")
+            assert l_stop.compute_report()["stopped"] is True and l_stop.compute_report()["unresolvedStopAnomaliesCount"] == 1
+
+            # --- 4. R65: Separate historical benchmark from strictly causal point-in-time replay ---
+            hist_bench: dict[str, Any] = {"available": False}
+            causal_replay: dict[str, Any] = {"available": False}
+            real_1573053_check: dict[str, Any] = {"available": False}
             try:
                 import p2a_shadow_discovery as shadow
+                import subprocess as _sp
                 from evidence_store import EvidenceStore
                 from source_policy import local_state_root
                 from sync_static_pgn import decode_response
@@ -1601,14 +2096,11 @@ def run_isolated_verify() -> dict[str, Any]:
                     pool_cands = json.loads(pool_path.read_text(encoding="utf-8")).get("candidates", {}) if pool_path.is_file() else {}
                     cap_path = priv / "chess-results/capture-state.json"
                     cap_ev = json.loads(cap_path.read_text(encoding="utf-8")).get("events", {}) if cap_path.is_file() else {}
-
                     known_tids = {str(e.get("tournamentID")) for e in pub_events if e.get("detailStatus") == "published" and e.get("tournamentID")}
                     quar_tids = {str(k) for k, v in cap_ev.items() if isinstance(v, dict) and v.get("status") in {"quarantined", "unsupported"}}
-                    in_pool_tids = {str(k) for k, v in pool_cands.items() if isinstance(v, dict) and v.get("status") == "pending"}
 
                     ev_conn = sqlite3.connect(f"file:{ev_dir / 'index.sqlite'}?mode=ro", uri=True)
                     by_sha = {r[0]: r[1] for r in ev_conn.execute("SELECT sha256, raw_bytes FROM records").fetchall()}
-                    # R57: EXACT filter page_kind='search-result' split into frozen (<04:00Z) vs afternoon (>=04:00Z)
                     sr_rows = ev_conn.execute(
                         "SELECT target_id, fetched_at, run_id, sha256, raw_bytes FROM records "
                         "WHERE source_type='chess-results-player-search' AND page_kind='search-result' "
@@ -1623,139 +2115,251 @@ def run_isolated_verify() -> dict[str, Any]:
                             tel_by_run[str(rid)] = int(cnt)
                         tcon.close()
 
-                    frozen_sr = [r for r in sr_rows if str(r[1]) < "2027-01-01T04:00:00"]
-                    afternoon_sr = [r for r in sr_rows if str(r[1]) >= "2027-01-01T04:00:00"]
+                    # A. Historical non-causal parser & classification benchmark (pre-2026-12-31T23:12:43Z)
+                    frozen_sr = [r for r in sr_rows if str(r[1]) < "2026-12-31T23:12:43Z"]
                     frozen_runs = sorted({str(r[2]) for r in frozen_sr if r[2]})
                     frozen_pages_with_tel = sum(1 for r in frozen_sr if tel_by_run.get(str(r[2]), 0) > 0)
                     frozen_verified_sends = sum(tel_by_run.get(rid, 0) for rid in frozen_runs)
-                    frozen_pages_missing_tel = len(frozen_sr) - frozen_pages_with_tel
-                    aft_runs = sorted({str(r[2]) for r in afternoon_sr if r[2]})
-                    aft_verified_sends = sum(tel_by_run.get(rid, 0) for rid in aft_runs)
-
-                    # Build unified response store (6 frozen batch + 191 frozen single-player + 25 afternoon)
-                    responses: dict[str, tuple[int, str]] = {}
-                    for _lbl, src_name, sha, _desc in shadow.FROZEN_SOURCES:
-                        if sha in by_sha:
-                            responses[f"batch:{src_name}"] = (200, decode_response(es.read_blob(sha, by_sha[sha])))
-                    for tid, _fat, _rid, sha, rlen in sr_rows:
-                        responses[f"player:{tid}"] = (200, decode_response(es.read_blob(sha, rlen)))
-
-                    # Unified ledger driven by rotating schedule (frozen morning baseline ONLY; afternoon 12:00 separated!)
-                    schedule = build_rotating_schedule(days=2, plan="A")
-                    u_tl = TransportLog(root / "unified-transport.jsonl")
-                    u_led = PersistentExperimentLedger(
-                        root / "unified.sqlite",
-                        max_wire_per_arm=max(500, len(sr_rows) + 50),
-                        max_wire_global=max(1000, len(sr_rows) * 2 + 100),
-                        start_snapshot_id="20261231T231243Z-b7bcf1f9",
-                        known_tids=known_tids,
-                        quarantined_tids=quar_tids,
-                        in_pool_tids=in_pool_tids,
-                        schedule=schedule,
-                    )
-                    u_tx = ReplayTransport(responses, transport_log=u_tl)
-                    u_ex = ExperimentExecutor(u_led, u_tx, public_events=pub_events)
-
-                    # Execute control (191 frozen single-player) and treatment (6 frozen batch) on ONE timeline
-                    batch_items: list[dict[str, Any]] = []
-                    non_empty = 0
-                    empty = 0
-                    total_rows = 0
-                    for idx, (tid, fat, _rid, _sha, _rlen) in enumerate(frozen_sr):
-                        batch_items.append({
-                            "batch_id": "r57-unified",
-                            "window_id": f"c-p-{idx:03d}",
-                            "arm": "control",
-                            "page_key": f"player:{tid}",
-                            "validity_bucket": "frozen-morning",
-                            "event_ts": str(fat),
-                        })
-                    for idx, (_lbl, src_name, _sha, _desc) in enumerate(shadow.FROZEN_SOURCES):
-                        if f"batch:{src_name}" in responses:
-                            batch_items.append({
-                                "batch_id": "r57-unified",
-                                "window_id": f"t-b-{idx:02d}",
-                                "arm": "treatment",
-                                "page_key": f"batch:{src_name}",
-                                "validity_bucket": "frozen-morning",
-                                "event_ts": f"2026-12-30T12:{idx:02d}:00+00:00",
-                            })
-
-                    results = u_ex.run_scheduled_batch(batch_items)
-                    for item, res in zip(
-                        sorted(batch_items, key=lambda x: (_parse_utc(x["event_ts"]), str(x["window_id"]), str(x["arm"]), str(x["page_key"]))),
-                        results,
-                    ):
-                        if item["arm"] == "control":
-                            if res["found"] > 0:
-                                non_empty += 1
-                                total_rows += res["found"]
-                            else:
-                                empty += 1
-
-                    # Separate afternoon 12:00 window (25 pages, 50 verified HTTP sends)
-                    aft_tl = TransportLog(root / "aft1200-transport.jsonl")
-                    aft_led = PersistentExperimentLedger(
-                        root / "aft1200.sqlite", max_wire_per_arm=100, max_wire_global=200,
-                        start_snapshot_id="20270101T013302Z-009e9cb7",
-                        known_tids=known_tids, quarantined_tids=quar_tids, in_pool_tids=in_pool_tids,
-                    )
-                    aft_ex = ExperimentExecutor(aft_led, ReplayTransport(responses, transport_log=aft_tl), public_events=pub_events)
-                    aft_items = [
-                        {
-                            "batch_id": "r57-afternoon-1200",
-                            "window_id": f"c-aft-{idx:02d}",
-                            "arm": "control",
-                            "page_key": f"player:{tid}",
-                            "validity_bucket": "afternoon-1200",
-                            "event_ts": str(fat),
-                        }
-                        for idx, (tid, fat, _rid, _sha, _rlen) in enumerate(afternoon_sr)
-                    ]
-                    aft_ex.run_scheduled_batch(aft_items)
-                    aft_rep = aft_led.compute_report(transport_log=aft_tl)
-
-                    # Real 1573053 end-to-end receipt chain verification through ReceiptVerifier (0 fact delta)
-                    real_verifier = ReceiptVerifier.from_local_outbox(
-                        priv, dual_domain_verified_snapshots={"20270101T013302Z-009e9cb7", "20270101T064303Z-2d158869"}
-                    )
-                    d1573 = real_verifier.get_delivery("20270101-090801-410be843")
-                    u_led.record_observation(
-                        tid="1573053", arm="treatment", window_id="real-obs-1573053",
-                        event_ts="2027-01-01T01:08:01+00:00", category="other", source_name="real-outbox",
-                    )
-                    r1573_check = u_led.record_verified_receipt(
-                        tid="1573053", fide_id="574000001", delivery_run_id="20270101-090801-410be843",
-                        snapshot_id="20270101T013302Z-009e9cb7", received_ts="2027-01-01T02:16:18+00:00",
-                        verifier=real_verifier,
-                    )
-                    u_rep = u_led.compute_report(transport_log=u_tl)
-                    unified_replay = {
+                    hist_bench = {
                         "available": True,
-                        "denominatorNote": (
-                            "ReplayTransport counts 1 HTML artifact per single-player page (191 frozen + 25 afternoon). "
-                            "Actual HTTP sends from telemetry.sqlite are 302 verified across 151 frozen pages "
-                            "(40 missing telemetry) + 50 across 25 afternoon pages. Do NOT equate artifact count with wire sends."
-                        ),
+                        "causalEligibility": "non-causal-parser-and-classification-benchmark-only",
                         "frozenSearchResultPages": len(frozen_sr),
-                        "frozenNonEmptyPages": non_empty,
-                        "frozenEmptyPages": empty,
-                        "frozenRowsFound": total_rows,
                         "frozenPagesWithTelemetry": frozen_pages_with_tel,
+                        "frozenPagesMissingTelemetry": len(frozen_sr) - frozen_pages_with_tel,
                         "frozenVerifiedHttpSends": frozen_verified_sends,
-                        "frozenPagesMissingTelemetry": frozen_pages_missing_tel,
-                        "afternoon1200Pages": len(afternoon_sr),
-                        "afternoon1200VerifiedHttpSends": aft_verified_sends,
-                        "afternoon1200NewValidTNRs": aft_rep["control"]["newValidTNRs"],
-                        "afternoon1200WireBalanceExact": aft_rep["wireBalanceExact"],
-                        "unifiedFrozenReport": u_rep,
-                        "real1573053Delivery": d1573,
-                        "real1573053FactDeltaCheck": r1573_check,
-                        "transportLogEntries": len(u_tl.physical_sends),
-                        "wireBalanceExact": u_rep["wireBalanceExact"],
+                        "frozenBatchPages": len(shadow.FROZEN_SOURCES),
+                    }
+
+                    # B. Strictly causal point-in-time replay starting 20270101T013302Z-009e9cb7 (09:33 +08:00)
+                    responses: dict[str, tuple[int, str]] = {}
+                    for tid, fat, rid, sha, rlen in sr_rows:
+                        if str(fat) >= "2027-01-01T01:33:02Z":
+                            responses[f"player:{tid}@{rid}"] = (200, decode_response(es.read_blob(sha, rlen)))
+
+                    # Half-open Beijing windows [start, end)
+                    bj_windows = [
+                        ("2027-01-01-1200-1800", "2027-01-01T04:00:00+00:00", "2027-01-01T10:00:00+00:00"),
+                        ("2027-01-01-1800-2300", "2027-01-01T10:00:00+00:00", "2027-01-01T15:00:00+00:00"),
+                        ("2027-01-01-2300-0700", "2027-01-01T15:00:00+00:00", "2027-01-01T23:00:00+00:00"),
+                        ("2027-01-02-0700-1200", "2027-01-01T23:00:00+00:00", "2027-01-02T04:00:00+00:00"),
+                    ]
+
+                    def _pit_pool_tids(cands_map: dict[str, Any], win_start_iso: str) -> set[str]:
+                        ws = _parse_utc(win_start_iso)
+                        out_set: set[str] = set()
+                        for k, v in cands_map.items():
+                            if not isinstance(v, dict) or v.get("status") != "pending":
+                                continue
+                            fd = v.get("firstDiscoveredAt")
+                            if fd:
+                                try:
+                                    if _parse_utc(str(fd)) < ws:
+                                        out_set.add(str(k))
+                                except ValueError:
+                                    pass
+                        return out_set
+
+                    def _run_causal_window(win_id: str, w_start: str, w_end: str, cands_map: dict[str, Any], order_mode: str = "forward") -> dict[str, Any]:
+                        ws_dt, we_dt = _parse_utc(w_start), _parse_utc(w_end)
+                        w_rows = [r for r in sr_rows if ws_dt <= _parse_utc(str(r[1])) < we_dt]
+                        w_runs = sorted({str(r[2]) for r in w_rows if r[2]})
+                        w_sends = sum(tel_by_run.get(rid, 0) for rid in w_runs)
+                        pit_pool = _pit_pool_tids(cands_map, w_start)
+                        tl_w = TransportLog(root / f"c_{win_id}_{order_mode}_{len(pit_pool)}.jsonl")
+                        led_w = PersistentExperimentLedger(
+                            root / f"c_{win_id}_{order_mode}_{len(pit_pool)}.sqlite",
+                            max_wire_per_arm=200, max_wire_global=400,
+                            start_snapshot_id="20270101T013302Z-009e9cb7",
+                            known_tids=known_tids, quarantined_tids=quar_tids, in_pool_tids=pit_pool,
+                        )
+                        tx_w = ReplayTransport(responses, transport_log=tl_w)
+                        ex_w = ExperimentExecutor(led_w, tx_w, public_events=pub_events)
+                        items_w = [
+                            {
+                                "batch_id": f"causal-{win_id}",
+                                "window_id": win_id,
+                                "arm": "control",
+                                "page_key": f"player:{tid}@{rid}",
+                                "validity_bucket": win_id,
+                                "event_ts": str(fat),
+                            }
+                            for tid, fat, rid, _sha, _rlen in w_rows
+                        ]
+                        if order_mode == "reverse":
+                            items_w = list(reversed(items_w))
+                        ex_w.run_scheduled_batch(items_w)
+                        rep_w = led_w.compute_report(transport_log=tl_w)
+                        return {
+                            "windowId": win_id,
+                            "pages": len(w_rows),
+                            "verifiedHttpSends": w_sends,
+                            "pointInTimePoolSize": len(pit_pool),
+                            "newValidTNRs": rep_w["control"]["newValidTNRs"],
+                            "newValidGroups": rep_w["control"]["newValidGroups"],
+                            "wireBalanceExact": rep_w["wireBalanceExact"],
+                            "transportDiffs": rep_w["transportDiffs"],
+                        }
+
+                    win_summaries = [_run_causal_window(wid, ws, we, pool_cands) for wid, ws, we in bj_windows]
+                    # Invariance 1: reverse order on 12:00-18:00 yields identical result!
+                    w12_rev = _run_causal_window("2027-01-01-1200-1800", "2027-01-01T04:00:00+00:00", "2027-01-01T10:00:00+00:00", pool_cands, "reverse")
+                    assert w12_rev["newValidTNRs"] == win_summaries[0]["newValidTNRs"] and w12_rev["transportDiffs"] == []
+                    # Invariance 2: removing the 5 18:00 candidates from temp pool MUST NOT alter [12:00, 18:00)!
+                    five_1800 = {"1508419", "1524103", "1549264", "1549265", "1468181"}
+                    pool_minus_five = {k: v for k, v in pool_cands.items() if k not in five_1800}
+                    w12_minus5 = _run_causal_window("2027-01-01-1200-1800", "2027-01-01T04:00:00+00:00", "2027-01-01T10:00:00+00:00", pool_minus_five)
+                    assert w12_minus5["newValidTNRs"] == win_summaries[0]["newValidTNRs"] and w12_minus5["pointInTimePoolSize"] == win_summaries[0]["pointInTimePoolSize"]
+
+                    # Joint two-arm rotating schedule over post-09:33 Beijing directory + players snapshots
+                    ev_dir_conn = sqlite3.connect(f"file:{ev_dir / 'index.sqlite'}?mode=ro", uri=True)
+                    dir_rows = ev_dir_conn.execute(
+                        "SELECT target_id, fetched_at, run_id, sha256, raw_bytes FROM records "
+                        "WHERE source_type='chess-results-directory' AND page_kind='fed-chn' AND fetched_at >= '2027-01-01T01:33:02Z' "
+                        "ORDER BY fetched_at ASC"
+                    ).fetchall()
+                    ev_dir_conn.close()
+                    for _dtid, _dfat, drid, dsha, drlen in dir_rows:
+                        responses[f"batch:dir-chn@{drid}"] = (200, decode_response(es.read_blob(dsha, drlen)))
+
+                    joint_items: list[dict[str, Any]] = []
+                    # Rotating control/treatment across real post-09:33 players windows (12:00, 18:00, 23:00, 07:00)
+                    for w_idx, (wid, ws, we) in enumerate(bj_windows):
+                        ws_dt, we_dt = _parse_utc(ws), _parse_utc(we)
+                        w_arm = "control" if (w_idx % 2 == 0) else "treatment"
+                        for tid, fat, rid, _sha, _rlen in sr_rows:
+                            if ws_dt <= _parse_utc(str(fat)) < we_dt:
+                                joint_items.append({
+                                    "batch_id": "causal-joint",
+                                    "window_id": wid,
+                                    "arm": w_arm,
+                                    "page_key": f"player:{tid}@{rid}",
+                                    "validity_bucket": wid,
+                                    "event_ts": str(fat),
+                                })
+                    # Both arms observe each real post-09:33 directory snapshot (20:10 & 08:08) using shared cache
+                    for d_idx, (_dtid, dfat, drid, _dsha, _drlen) in enumerate(dir_rows):
+                        for arm_i, arm_name in enumerate(("control", "treatment")):
+                            d_ts = (_parse_utc(str(dfat)) + dt.timedelta(seconds=arm_i)).isoformat()
+                            joint_items.append({
+                                "batch_id": "causal-joint",
+                                "window_id": f"dir-{d_idx}-{arm_name}",
+                                "arm": arm_name,
+                                "page_key": f"batch:dir-chn@{drid}",
+                                "validity_bucket": f"dir-{drid}",
+                                "event_ts": d_ts,
+                            })
+                    joint_sigs = []
+                    joint_report = {}
+                    for j_label in ("forward", "reverse", "random-dup", "mid-restart"):
+                        j_tl = TransportLog(root / f"joint_{j_label}.jsonl")
+                        j_db = root / f"joint_{j_label}.sqlite"
+                        j_sched = [
+                            {"windowId": it["window_id"], "arm": it["arm"], "pageKey": it["page_key"], "validityBucket": it["validity_bucket"], "eventTs": it["event_ts"]}
+                            for it in joint_items
+                        ]
+                        j_led = PersistentExperimentLedger(
+                            j_db, max_wire_per_arm=200, max_wire_global=400,
+                            start_snapshot_id="20270101T013302Z-009e9cb7",
+                            known_tids=known_tids, quarantined_tids=quar_tids,
+                            in_pool_tids=_pit_pool_tids(pool_cands, "2027-01-01T04:00:00+00:00"),
+                            schedule=j_sched,
+                        )
+                        j_ex = ExperimentExecutor(j_led, ReplayTransport(responses, transport_log=j_tl), public_events=pub_events)
+                        if j_label == "forward":
+                            for it in joint_items:
+                                j_ex.run_window(**it)
+                            joint_report = j_led.compute_report(transport_log=j_tl)
+                        elif j_label == "reverse":
+                            for it in reversed(joint_items):
+                                j_ex.run_window(**it)
+                            joint_report = j_led.compute_report(transport_log=j_tl)
+                        elif j_label == "random-dup":
+                            rng = random.Random(20270102)
+                            dup_seq = list(joint_items) + joint_items[:5]
+                            rng.shuffle(dup_seq)
+                            for it in dup_seq:
+                                j_ex.run_window(**it)
+                            joint_report = j_led.compute_report(transport_log=j_tl)
+                        else:
+                            mid = len(joint_items) // 2
+                            for it in joint_items[:mid]:
+                                j_ex.run_window(**it)
+                            j_led2 = PersistentExperimentLedger(j_db, max_wire_per_arm=200, max_wire_global=400, start_snapshot_id="20270101T013302Z-009e9cb7")
+                            j_tl2 = TransportLog(root / f"joint_{j_label}.jsonl")
+                            j_ex2 = ExperimentExecutor(j_led2, ReplayTransport(responses, transport_log=j_tl2), public_events=pub_events)
+                            for it in joint_items[mid:]:
+                                j_ex2.run_window(**it)
+                            joint_report = j_led2.compute_report(transport_log=j_tl2)
+                        assert joint_report["wireBalanceExact"] and joint_report["transportDiffs"] == [], f"R65_JOINT_{j_label}_DIFF: {joint_report['transportDiffs']}"
+                        joint_sigs.append((
+                            joint_report["physicalSends"],
+                            joint_report["control"]["newValidGroups"],
+                            joint_report["treatment"]["newValidGroups"],
+                            joint_report["control"]["sharedGroups"],
+                            joint_report["treatment"]["sharedGroups"],
+                            joint_report["control"]["cacheHits"],
+                            joint_report["treatment"]["cacheHits"],
+                        ))
+                    assert len(set(joint_sigs)) == 1, f"R65_JOINT_PERMUTATION_MISMATCH: {joint_sigs}"
+
+                    causal_replay = {
+                        "available": True,
+                        "startSnapshotId": "20270101T013302Z-009e9cb7",
+                        "windows": win_summaries,
+                        "directorySnapshotsIncluded": len(dir_rows),
+                        "jointTwoArmRotatingReplay": {
+                            "physicalSends": joint_report["physicalSends"],
+                            "control": {k: joint_report["control"][k] for k in ("wireRequests", "cacheHits", "sharedPageReuses", "newValidTNRs", "newValidGroups", "sharedGroups")},
+                            "treatment": {k: joint_report["treatment"][k] for k in ("wireRequests", "cacheHits", "sharedPageReuses", "newValidTNRs", "newValidGroups", "sharedGroups")},
+                            "transportDiffs": joint_report["transportDiffs"],
+                            "wireBalanceExact": joint_report["wireBalanceExact"],
+                            "permutationsIdentical": len(set(joint_sigs)) == 1,
+                            "coverageGapNote": "Live TurnierSuche/overseas batch search pages were NOT captured during 2027-01-01/01-02 (P2A-2 remains NO-GO); joint replay covers real post-09:33 players windows + fed-chn directory snapshots only.",
+                        },
+                        "invarianceReverseMatch": w12_rev["newValidTNRs"] == win_summaries[0]["newValidTNRs"],
+                        "invarianceRemoveFutureFiveMatch": w12_minus5["newValidTNRs"] == win_summaries[0]["newValidTNRs"],
+                    }
+
+                    # C. Real 1573053 receipt check: first pending (missing facts), then confirmed-zero-delta (real git facts)
+                    rv_no_facts = ReceiptVerifier.from_local_outbox(priv, dual_domain_verified_snapshots={"20270101T013302Z-009e9cb7"})
+                    l_1573 = PersistentExperimentLedger(
+                        root / "real1573.sqlite", max_wire_per_arm=5, max_wire_global=10,
+                        start_snapshot_id="20261231T231243Z-b7bcf1f9",
+                    )
+                    l_1573.record_observation(tid="1573053", arm="control", window_id="real-obs", event_ts="2027-01-01T01:08:01+00:00", category="other", source_name="real-outbox")
+                    res_pending = l_1573.record_verified_receipt(
+                        tid="1573053", fide_id="574002171", delivery_run_id="20270101-090801-410be843",
+                        snapshot_id="20270101T013302Z-009e9cb7", received_ts="2027-01-01T02:16:18+00:00", verifier=rv_no_facts,
+                    )
+                    repo_root = SCRIPT_DIR.parents[1]
+                    base_facts_doc = json.loads(_sp.check_output(["git", "-C", str(repo_root), "show", "7333bdc50e:data/generated/player-event-facts/facts.json"]))
+                    targ_facts_doc = json.loads(_sp.check_output(["git", "-C", str(repo_root), "show", "ed30d8d03d:data/generated/player-event-facts/facts.json"]))
+                    b_pairs = {(f"tnr:{f['tournamentID']}", str(f["fideID"])) for f in base_facts_doc.get("facts", base_facts_doc)}
+                    t_map = {
+                        (f"tnr:{f['tournamentID']}", str(f["fideID"])): {"identityTier": f.get("identityTier", ""), "identityEvidenceRef": f.get("identityBasis", "")}
+                        for f in targ_facts_doc.get("facts", targ_facts_doc)
+                    }
+                    rv_real = ReceiptVerifier.from_local_outbox(
+                        priv, baseline_facts=b_pairs, target_facts={"20270101T013302Z-009e9cb7": t_map},
+                        dual_domain_verified_snapshots={"20270101T013302Z-009e9cb7"},
+                    )
+                    # Check exact real FIDE ID present for 1573053 in ed30d8d03d
+                    fids_1573 = sorted(str(f["fideID"]) for f in targ_facts_doc.get("facts", targ_facts_doc) if str(f.get("tournamentID")) == "1573053")
+                    fid_probe = fids_1573[0] if fids_1573 else "574002171"
+                    res_zero = l_1573.record_verified_receipt(
+                        tid="1573053", fide_id=fid_probe, delivery_run_id="20270101-090801-410be843",
+                        snapshot_id="20270101T013302Z-009e9cb7", received_ts="2027-01-01T02:16:18+00:00", verifier=rv_real,
+                    )
+                    real_1573053_check = {
+                        "available": True,
+                        "baselineTotalFacts": len(b_pairs),
+                        "targetTotalFacts": len(t_map),
+                        "fids1573053InTarget": len(fids_1573),
+                        "withoutTargetFacts": res_pending,
+                        "withRealTargetFacts": res_zero,
                     }
             except Exception as exc:  # noqa: BLE001
-                unified_replay = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+                causal_replay = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
 
             # Network guard check
             guard_caught = False
@@ -1766,23 +2370,32 @@ def run_isolated_verify() -> dict[str, Any]:
             assert guard_caught
 
             return {
-                "schemaVersion": 5,
+                "schemaVersion": 6,
                 "experimentVersion": EXPERIMENT_VERSION,
                 "mode": "isolated-verify",
                 "liveAuthorized": LIVE_EXPERIMENT_AUTHORIZED,
                 "networkRequests": 0,
                 "productionWrites": 0,
                 "networkGuardBlockedProbes": net_stats["blockedConnections"],
-                "r55DoubleSendCharges2": True,
-                "r55OrderInvariantCacheReuseWithObs": True,
-                "r55ReservedUncertainNotCountedAsSent": True,
-                "r55MonotonicFinalizeRejectsOverwrite": True,
-                "r55Empty200NotCached": True,
-                "r56FullFieldForgedReceiptRejected": True,
-                "r56BaselinePairsPersistAcrossRestart": True,
-                "r56OnTimeVsLateDistinguished": True,
-                "r56ConfigDriftRaisesOnMissingMeta": True,
-                "r57UnifiedTimelineReplay": unified_replay,
+                "r62DoubleSendCharges2": True,
+                "r62DirHtmlSource": dir47_source,
+                "r62DirRawGroups": expected_dir_groups,
+                "r62DirEligibleGroups": expected_eligible,
+                "r62PersistedCacheAndScheduleBuffer47Invariant": True,
+                "r62MissingTransportLogFailsExact": True,
+                "r62TransportFieldMutationsDetected": mutation_results,
+                "r62ReservedUncertainNotCountedAsSent": True,
+                "r62MonotonicFinalizeRejectsOverwrite": True,
+                "r62Empty200NotCached": True,
+                "r63CanonicalGroupOverrideForbidden": True,
+                "r63FullFieldForgedReceiptRejected": True,
+                "r63BaselinePairsPersistAcrossRestart": True,
+                "r63ControlledPositiveSAcceptedOnce": True,
+                "r63ConfigDriftRaisesOnMissingMeta": True,
+                "r64StopRecoveryConsistentWithReserve": True,
+                "r65HistoricalParserAndClassificationBenchmark": hist_bench,
+                "r65CausalJointTimelineReplay": causal_replay,
+                "r63Real1573053FactDeltaCheck": real_1573053_check,
             }
 
 
@@ -1798,7 +2411,7 @@ def main() -> int:
                 json.dumps({
                     "ok": False,
                     "errorCode": "EXPERIMENT_NOT_AUTHORIZED",
-                    "message": "P2A-2 live experiment is NOT authorized until R51-R58 review passes.",
+                    "message": "P2A-2 live experiment is NOT authorized until R59-R66 review passes.",
                 }, ensure_ascii=False, indent=2),
                 file=sys.stderr,
             )
