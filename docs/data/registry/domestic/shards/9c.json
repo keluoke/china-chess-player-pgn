@@ -421,7 +421,7 @@
     "domesticEligibilityBasis": "domestic-event",
     "sex": "M",
     "identityStatus": "unlinked",
-    "publicIdentityStatus": "same-name",
+    "publicIdentityStatus": "presentation-high",
     "entityType": "domestic-player",
     "aliases": [
       "domestic-afad72a5ca21",
@@ -431,9 +431,11 @@
     ],
     "sightingCount": 1,
     "confidence": {
-      "score": 0,
-      "level": "low",
-      "weights": {},
+      "score": 90,
+      "level": "high",
+      "weights": {
+        "presentationEvidence": 90
+      },
       "sameNameConflictCount": 4,
       "sameNameClusterSize": 5,
       "crossEventCount": 1,
@@ -441,8 +443,11 @@
       "reviewRequired": true,
       "machineNominationAllowed": false,
       "reasons": [
-        "同名簇共 5 条，仅允许人工区分"
-      ]
+        "同名簇共 5 条，仅允许人工区分",
+        "成员级证据通过 presentation-high-fide 展示归组"
+      ],
+      "presentationGroupID": "pg-fide-2661e8c23c62",
+      "presentationRuleVersion": "identity-presentation-v4"
     },
     "sightings": [
       {
