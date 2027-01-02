@@ -1,35 +1,36 @@
 {
   "schemaVersion": 1,
-  "runId": "20270102-051123-b49f5b7d",
-  "command": "conflict-successor",
-  "baseCommit": "59a41b8212e5c5660533fb45baacc01d77ab1d2e",
-  "createdAt": "2027-01-02T05:11:27+00:00",
+  "runId": "20270102-154935-962d4df0",
+  "command": "event-queue",
+  "createdAt": "2027-01-02T07:52:24+00:00",
+  "baseCommit": "cb1107457498610d80b614bd46a0b3dfcab40a05",
   "source": {
     "source": "Chess-Results",
     "releasePolicy": "full-data",
     "sourceURL": "https://chess-results.com/"
   },
-  "resolution": {
-    "kind": "human-reviewed-conflict-successor",
-    "sourceRunIds": [
-      "20261231-225054-1fa273cf"
-    ],
-    "droppedPaths": [],
-    "deletedPaths": [],
-    "pathDecision": "explicit-per-path"
-  },
   "files": [
     {
-      "path": "data/generated/chess-results-event-details/tnr1470614.json",
+      "path": "data/generated/chess-results-event-details/tnr1571719.json",
       "operation": "upsert",
-      "sha256": "b77026c141653a200a6947f345027866aa3a2db4dfbae92c0f70befb92ec3336",
-      "bytes": 246255,
-      "baseBlobOid": "0c2e32f8d7c28c05e1acdbf2c1276f7753da3d8e",
-      "baseSha256": "46f4287081e0a3e5dd4df89f890cc071a25d1031a8b765b7238d841194bafcf2",
-      "sourceRunId": "20261231-225054-1fa273cf",
-      "deliveryBaseBlobOid": "0c2e32f8d7c28c05e1acdbf2c1276f7753da3d8e",
-      "deliveryBaseSha256": "46f4287081e0a3e5dd4df89f890cc071a25d1031a8b765b7238d841194bafcf2"
+      "sha256": "5833f8a6805a123bf952f49f11b413b6725f55cca4899bdb6ea366bed298c98a",
+      "bytes": 561253,
+      "baseBlobOid": "3ba4536f61f63f1bf0c30068404f651a29596907",
+      "baseSha256": "1334780931c095d11366a66cf50e628bc2ee4f8094e36c98917114b3a1131bd0",
+      "deliveryBaseBlobOid": "3ba4536f61f63f1bf0c30068404f651a29596907",
+      "deliveryBaseSha256": "1334780931c095d11366a66cf50e628bc2ee4f8094e36c98917114b3a1131bd0"
     }
   ],
-  "deliveryBaseCommit": "59a41b8212e5c5660533fb45baacc01d77ab1d2e"
+  "deliveryBaseCommit": "846b24640e8a1c00b0529cd67c3c5d42e5986a85",
+  "r2Transport": {
+    "version": 1,
+    "chunkSize": 262144,
+    "files": {
+      "data/generated/chess-results-event-details/tnr1571719.json": [
+        "ca972aaaa0a9faad86d08002e5cb498921512b452a905daec39216ba45933877",
+        "77ebce162e98f9e7a6d83e0944cd3b10e3d197661bd20122104e8725a751e4ca",
+        "ea909e6f3b1bc6fec97133d22a1778bdee436975282e955907efc61f458bba10"
+      ]
+    }
+  }
 }
