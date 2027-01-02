@@ -474,11 +474,14 @@ def main() -> int:
     parser.add_argument("--team-tid", default="1489163", help="Round 2 H08 historical team event TNR.")
     parser.add_argument("--live-tid", default=LIVE_EVENT_DEFAULT, help="Round 2 H07 ongoing event TNR.")
     parser.add_argument("--keyword", default="棋协大师赛", help="Round 2 H03 TurnierSuche keyword.")
+    parser.add_argument("--date-from", default="2026-12-04", help="B72h inclusive start date (YYYY-MM-DD).")
+    parser.add_argument("--date-to", default="2027-01-02", help="B72h inclusive end date (YYYY-MM-DD).")
     parser.add_argument(
         "--step",
         choices=[
             "all", "h01", "events", "h08", "h06", "h03-forms", "h03", "live-t2", "h03-h06-finalize",
             "r2-h08", "r2-h03", "r2-1571719", "r2-h07",
+            "b72h-domestic", "b72h-overseas",
         ],
         default="all",
     )
@@ -1257,6 +1260,139 @@ def main() -> int:
                 "art1Signals": extract_pgn_signals(r_st["text"]),
                 "ts": now_iso(),
             }
+            save_results()
+
+        # ---- Work Package B (72h): Single-entry live TurnierSuche CHN 30d (2 wire reqs: GET+POST) ----
+        if args.step == "b72h-domestic":
+            if budget.remaining < 2:
+                raise BudgetExhaustedError(
+                    f"b72h-domestic requires 2 wire requests (fresh GET+POST), remaining={budget.remaining}"
+                )
+            ts_get = wire_fetch(
+                budget, label="B72H_domestic_form", hypothesis="B72H",
+                url="https://s3.chess-results.com/TurnierSuche.aspx?lan=1",
+                evidence_store=ev_store, source_type="chess-results-directory",
+                target_id="TurnierSuche", page_kind="b72h-domestic-form", retention_class="low-value",
+            )
+            ts_form = extract_form(ts_get["text"], ts_get["finalURL"])
+            f_ts = dict(ts_form["fields"])
+            for k in list(f_ts):
+                lk = k.lower()
+                if any(tok in lk for tok in ("txt_tnr", "txt_bez", "txt_ort", "txt_schiedsrichter", "txt_leiter", "txt_veranstalter", "txt_eventid")):
+                    f_ts[k] = ""
+            f_ts["ctl00$P1$combo_land"] = "CHN"
+            f_ts["ctl00$P1$combo_art"] = "5"
+            f_ts["ctl00$P1$combo_sort"] = "1"
+            f_ts["ctl00$P1$combo_bedenkzeit"] = "0"
+            f_ts["ctl00$P1$combo_anzahl_zeilen"] = "5"
+            f_ts["ctl00$P1$txt_von_tag"] = args.date_from
+            f_ts["ctl00$P1$txt_bis_tag"] = args.date_to
+            f_ts["ctl00$P1$cb_suchen"] = "Search"
+            ts_resp = wire_fetch(
+                budget, label="B72H_domestic_post", hypothesis="B72H",
+                url=ts_form["action_url"], method="POST",
+                data=urllib.parse.urlencode(f_ts).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": ts_form["base_url"]},
+                evidence_store=ev_store, source_type="chess-results-directory",
+                target_id="TurnierSuche", page_kind="b72h-domestic-30d", retention_class="player-search",
+            )
+            # Parse full tournament table rows (no truncation hidden)
+            parsed_rows: list[dict[str, Any]] = []
+            for rm in re.finditer(r"<tr[^>]*class=[\"']CRg[12][\"'][^>]*>(.*?)</tr>", ts_resp["text"], re.I | re.S):
+                row_html = rm.group(1)
+                m_tnr = re.search(r"tnr(\d+)\.aspx", row_html, re.I)
+                if not m_tnr:
+                    continue
+                cells = [re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", c))).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.I | re.S)]
+                dates = re.findall(r"\b(\d{4}[/-]\d{2}[/-]\d{2})\b", " ".join(cells))
+                parsed_rows.append({
+                    "tnr": m_tnr.group(1),
+                    "title": cells[1] if len(cells) > 1 else "",
+                    "federation": cells[2] if len(cells) > 2 else "",
+                    "dateFrom": dates[0].replace("/", "-") if len(dates) >= 1 else None,
+                    "dateTo": dates[1].replace("/", "-") if len(dates) >= 2 else (dates[0].replace("/", "-") if dates else None),
+                    "hasPgnHint": bool(re.search(r"pgn|partie|games", row_html, re.I)),
+                })
+            unique_tnrs = sorted({r["tnr"] for r in parsed_rows})
+            results["probes"].setdefault("B72H_domestic", []).append({
+                "ts": now_iso(),
+                "dateFrom": args.date_from,
+                "dateTo": args.date_to,
+                "formStatus": ts_get["statusCode"],
+                "formHops": ts_get["hops"],
+                "formSha256": ts_get["sha256"],
+                "postStatus": ts_resp["statusCode"],
+                "postHops": ts_resp["hops"],
+                "postBytes": len(ts_resp["body"]),
+                "postSha256": ts_resp["sha256"],
+                "rowCount": len(parsed_rows),
+                "uniqueTNRs": len(unique_tnrs),
+                "possibleTruncation2000": len(parsed_rows) >= 2000,
+                "rowsWithPgnHint": sum(1 for r in parsed_rows if r["hasPgnHint"]),
+                "usedFields": {k: v for k, v in f_ts.items() if not k.startswith("__") and v},
+            })
+            save_results()
+
+        # ---- Work Package B (72h): Single-entry live SpielerSuche CHN overseas 30d (2 wire reqs: GET+POST) ----
+        if args.step == "b72h-overseas":
+            if budget.remaining < 2:
+                raise BudgetExhaustedError(
+                    f"b72h-overseas requires 2 wire requests (fresh GET+POST), remaining={budget.remaining}"
+                )
+            ss_get = wire_fetch(
+                budget, label="B72H_overseas_form", hypothesis="B72H",
+                url="https://s3.chess-results.com/SpielerSuche.aspx?lan=1",
+                evidence_store=ev_store, source_type="chess-results-player-search",
+                target_id="SpielerSuche", page_kind="b72h-overseas-form", retention_class="low-value",
+            )
+            ss_form = extract_form(ss_get["text"], ss_get["finalURL"])
+            from crawl_player_events import _extract_rows
+            f_ss = dict(ss_form["fields"])
+            for k in ("ctl00$P1$txt_nachname", "ctl00$P1$txt_vorname", "ctl00$P1$txt_verein", "ctl00$P1$txt_fideID", "ctl00$P1$txt_Fed_tur"):
+                f_ss[k] = ""
+            f_ss["ctl00$P1$txt_FED"] = "CHN"
+            f_ss["ctl00$P1$cbox_ausland"] = "on"
+            f_ss["ctl00$P1$txt_von_tag"] = args.date_from
+            f_ss["ctl00$P1$txt_bis_tag"] = args.date_to
+            f_ss["ctl00$P1$combo_Sort"] = "2"
+            f_ss["ctl00$P1$combo_anzahl_zeilen"] = "5"
+            f_ss["ctl00$P1$cb_suchen"] = "Search"
+            ss_resp = wire_fetch(
+                budget, label="B72H_overseas_post", hypothesis="B72H",
+                url=ss_form["action_url"], method="POST",
+                data=urllib.parse.urlencode(f_ss).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": ss_form["base_url"]},
+                evidence_store=ev_store, source_type="chess-results-player-search",
+                target_id="SpielerSuche", page_kind="b72h-overseas-30d", retention_class="player-search",
+            )
+            rows = _extract_rows(ss_resp["text"], ss_resp["finalURL"])
+            tnrs = sorted({str(r["tnrid"]) for r in rows if r.get("tnrid")})
+            no_fide = sum(1 for r in rows if not r.get("fide_id_seen"))
+            feds: dict[str, int] = {}
+            for r in rows:
+                f = str(r.get("federation") or "")
+                feds[f] = feds.get(f, 0) + 1
+            dates = sorted({str(r["end_date"]) for r in rows if r.get("end_date")})
+            results["probes"].setdefault("B72H_overseas", []).append({
+                "ts": now_iso(),
+                "dateFrom": args.date_from,
+                "dateTo": args.date_to,
+                "formStatus": ss_get["statusCode"],
+                "formHops": ss_get["hops"],
+                "formSha256": ss_get["sha256"],
+                "postStatus": ss_resp["statusCode"],
+                "postHops": ss_resp["hops"],
+                "postBytes": len(ss_resp["body"]),
+                "postSha256": ss_resp["sha256"],
+                "rowCount": len(rows),
+                "uniqueTNRs": len(tnrs),
+                "possibleTruncation2000": len(rows) >= 2000,
+                "rowsWithoutFideID": no_fide,
+                "topFederations": sorted(feds.items(), key=lambda x: -x[1])[:10],
+                "minDate": dates[0] if dates else None,
+                "maxDate": dates[-1] if dates else None,
+                "usedFields": {k: v for k, v in f_ss.items() if not k.startswith("__") and v},
+            })
             save_results()
 
         # ---- Round 2 H07: cross-round check on ongoing event (1 req) ----

@@ -263,24 +263,45 @@ def mapping_index() -> dict[str, dict[str, str]]:
     return result
 
 
+EVENT_SLOT_REVIEWS = ROOT / "data/manual/event-slot-identity-reviews.csv"
+
+
 def _parse_reviewed_links_csv(links_path: pathlib.Path) -> tuple[set[tuple[str, str]], set[tuple[str, str, str]]]:
-    """Load event-level (fide_id, tid) and slot-level (fide_id, tid, player_no) confirmations (R59)."""
+    """Load strictly schema-validated event-slot identity reviews (A2).
+
+    Only accepts CSV files carrying ``tournament_id``, ``player_no``, ``fide_id``,
+    and ``status`` headers (domestic-to-FIDE mapping CSVs such as
+    ``player-identity-links.csv`` with ``from_type/to_type`` are ignored).
+    """
     event_links: set[tuple[str, str]] = set()
     slot_links: set[tuple[str, str, str]] = set()
     if not links_path.is_file():
         return event_links, slot_links
     with links_path.open("r", encoding="utf-8-sig", newline="") as lh:
-        for lrow in csv.DictReader(lh):
-            lfid = clean(lrow.get("fide_id") or lrow.get("fideID"))
-            ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id") or lrow.get("tournamentID")), flags=re.IGNORECASE)
-            lslot = clean(lrow.get("player_no") or lrow.get("playerNo"))
-            status = clean(lrow.get("status") or "confirmed").lower()
+        reader = csv.DictReader(lh)
+        fieldnames = {clean(col) for col in (reader.fieldnames or [])}
+        required = {"tournament_id", "player_no", "fide_id", "status"}
+        if not required.issubset(fieldnames):
+            return event_links, slot_links
+        for lrow in reader:
+            lfid = clean(lrow.get("fide_id"))
+            ltid = re.sub(r"^tnr", "", clean(lrow.get("tournament_id")), flags=re.IGNORECASE)
+            lslot = clean(lrow.get("player_no"))
+            status = clean(lrow.get("status")).lower()
             if lfid and ltid and status in {"confirmed", "approved", "verified"}:
                 if lslot:
                     slot_links.add((lfid, ltid, lslot))
                 else:
                     event_links.add((lfid, ltid))
     return event_links, slot_links
+
+
+def _conflicted_reviewed_pairs(slot_links: set[tuple[str, str, str]]) -> set[tuple[str, str]]:
+    """Return all ``(fide_id, tournament_id)`` pairs confirmed to 2+ distinct slots (A2)."""
+    by_pair: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for fid, tid, slot in slot_links:
+        by_pair[(fid, tid)].add(slot)
+    return {pair for pair, sls in by_pair.items() if len(sls) > 1}
 
 
 def _split_reviewed_links(
@@ -313,11 +334,10 @@ def detail_contexts(
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     mappings = mapping_index()
     if reviewed_links is None:
-        event_reviewed_links, slot_reviewed_links = _parse_reviewed_links_csv(
-            ROOT / "data/manual/player-identity-links.csv"
-        )
+        event_reviewed_links, slot_reviewed_links = _parse_reviewed_links_csv(EVENT_SLOT_REVIEWS)
     else:
         event_reviewed_links, slot_reviewed_links = _split_reviewed_links(reviewed_links)
+    conflicted_review_pairs = _conflicted_reviewed_pairs(slot_reviewed_links)
     if legacy_name_keys is None or explicit_s_keys is None:
         loaded_legacy, loaded_s = load_legacy_identity_baseline(required=require_baseline)
         if legacy_name_keys is None:
@@ -393,8 +413,9 @@ def detail_contexts(
             if not fide_id or slot_source_conflict:
                 continue
             key_triple = (tid, player_no, fide_id)
-            in_slot_reviewed = (fide_id, tid, player_no) in slot_reviewed_links
-            in_event_reviewed = (fide_id, tid) in event_reviewed_links
+            in_conflicted_review = (fide_id, tid) in conflicted_review_pairs
+            in_slot_reviewed = (not in_conflicted_review) and ((fide_id, tid, player_no) in slot_reviewed_links)
+            in_event_reviewed = (not in_conflicted_review) and ((fide_id, tid) in event_reviewed_links)
             in_legacy_a = key_triple in legacy_name_keys
             in_legacy_s = key_triple in explicit_s_keys
             reg_row = registry.get(fide_id, {})
@@ -402,20 +423,21 @@ def detail_contexts(
             reg_fed = clean(reg_row.get("federation")).upper()
             fed_conflict = bool(src_fed and reg_fed and src_fed != reg_fed)
             multi_slot_conflict = len(resolved_slots.get(fide_id, set())) > 1
-            # R59: Event-level confirmation can NEVER resolve multi-slot ambiguity
-            # or federation conflict; only an explicit slot-level confirmation can.
+            # R59/A2: 2+ conflicting slot confirmations block ALL slots for (fide_id, tid).
             # Frozen legacy baseline rows (in_legacy_s / in_legacy_a) stay preserved
             # untouched to guarantee zero unplanned stock drift.
-            if in_slot_reviewed and not fed_conflict:
-                id_tier = "S"
-                legacy_retained = False
-                basis = "reviewed-slot-link"
-            elif basis == "explicit-fide-id" and in_legacy_s:
+            if basis == "explicit-fide-id" and in_legacy_s:
                 id_tier = "S"
                 legacy_retained = False
             elif basis == "unique-registry-name" and in_legacy_a:
                 id_tier = "A"
                 legacy_retained = True
+            elif in_conflicted_review:
+                continue
+            elif in_slot_reviewed and not fed_conflict:
+                id_tier = "S"
+                legacy_retained = False
+                basis = "reviewed-slot-link"
             elif multi_slot_conflict:
                 # Never allow last-write-wins or event-level confirmation on duplicate slots.
                 continue

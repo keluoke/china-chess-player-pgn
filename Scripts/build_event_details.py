@@ -166,8 +166,9 @@ def prepare_event_people(
     reviewed_links: set[tuple[str, ...]] | None = None,
 ) -> None:
     """A name-only or event-level confirmation must never assign one FIDE ID to two roster slots, override federation conflicts, or bind new unconfirmed names (R44/R52/R59)."""
-    from build_player_facts import _split_reviewed_links
+    from build_player_facts import _conflicted_reviewed_pairs, _split_reviewed_links
     event_reviewed_links, slot_reviewed_links = _split_reviewed_links(reviewed_links)
+    conflicted_review_pairs = _conflicted_reviewed_pairs(slot_reviewed_links)
     tid = clean(tournament_id or payload.get("tournamentID"))
     people = [
         person for collection in ("players", "standings")
@@ -224,8 +225,9 @@ def prepare_event_people(
         src_fed = clean(person.get("federation")).upper()
         reg_fed = clean(reg_row.get("federation")).upper()
         fed_conflict = bool(src_fed and reg_fed and src_fed != reg_fed)
-        in_slot_reviewed = bool(candidate and tid and slot and (candidate, tid, slot) in slot_reviewed_links)
-        in_event_reviewed = bool(candidate and tid and (candidate, tid) in event_reviewed_links)
+        in_conflicted_review = bool(candidate and tid and (candidate, tid) in conflicted_review_pairs)
+        in_slot_reviewed = bool((not in_conflicted_review) and candidate and tid and slot and (candidate, tid, slot) in slot_reviewed_links)
+        in_event_reviewed = bool((not in_conflicted_review) and candidate and tid and (candidate, tid) in event_reviewed_links)
         in_legacy_a = bool(legacy_name_keys is not None and candidate and tid and (tid, slot, candidate) in legacy_name_keys)
         in_legacy_s = bool(explicit_s_keys is not None and candidate and tid and (tid, slot, candidate) in explicit_s_keys)
         name_allowed = (legacy_name_keys is None) or in_slot_reviewed or in_event_reviewed or in_legacy_a
@@ -234,7 +236,8 @@ def prepare_event_people(
         inferred_safe = (
             in_legacy_a
             or (
-                not fed_conflict
+                not in_conflicted_review
+                and not fed_conflict
                 and name_allowed
                 and (
                     not multi_slot_conflict
@@ -244,12 +247,20 @@ def prepare_event_people(
             )
         )
         if explicit:
-            if in_slot_reviewed and not fed_conflict:
+            if in_legacy_s:
+                person["fideIdSource"] = "source-explicit"
+                person["formalPlayerLink"] = True
+            elif in_conflicted_review:
+                # A2: Conflicting slot confirmations (2+) block ALL slots symmetrically.
+                person["sourceFideID"] = raw_explicit
+                person.pop("fideID", None)
+                person["fideIdSource"] = "blocked-conflicting-slot-reviews"
+                person["formalPlayerLink"] = False
+                minimize_public_location(person)
+                continue
+            elif in_slot_reviewed and not fed_conflict:
                 person["sourceFideID"] = raw_explicit
                 person["fideIdSource"] = "reviewed-slot-link"
-                person["formalPlayerLink"] = True
-            elif in_legacy_s:
-                person["fideIdSource"] = "source-explicit"
                 person["formalPlayerLink"] = True
             elif explicit_multi_slot:
                 # R59: Symmetric with build_player_facts — event-level confirmation
@@ -270,6 +281,9 @@ def prepare_event_people(
             else:
                 person["fideIdSource"] = "source-explicit"
                 person["formalPlayerLink"] = True
+        elif in_conflicted_review and not in_legacy_a:
+            person["fideIdSource"] = "blocked-conflicting-slot-reviews"
+            person["formalPlayerLink"] = False
         elif candidate and not name_allowed:
             person["fideIdSource"] = "blocked-unconfirmed-name-match"
             person["formalPlayerLink"] = False
@@ -413,8 +427,8 @@ def build() -> tuple[list[dict[str, Any]], dict[str, int]]:
     registry = registry_index()
     from build_player_facts import load_legacy_identity_baseline
     legacy_name_keys, explicit_s_keys = load_legacy_identity_baseline(required=True)
-    from build_player_facts import _parse_reviewed_links_csv
-    ev_links, sl_links = _parse_reviewed_links_csv(ROOT / "data" / "manual" / "player-identity-links.csv")
+    from build_player_facts import EVENT_SLOT_REVIEWS, _parse_reviewed_links_csv
+    ev_links, sl_links = _parse_reviewed_links_csv(EVENT_SLOT_REVIEWS)
     reviewed_links: set[tuple[str, ...]] = set(ev_links) | set(sl_links)
     games, archive_games, game_fact_input = game_fact_lookups()
     completeness = completeness_index()
