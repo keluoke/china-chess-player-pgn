@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2027-01-02T03:11:33+00:00",
+  "generatedAt": "2027-01-02T04:40:11+00:00",
   "factInputs": {
     "playerGames": {
       "path": "data/generated/player-game-facts/manifest.json",
-      "sha256": "3408deb714e9e852d25381d2cddcf603ed185b638b19ab232c816b0248c7d3c2",
-      "snapshotId": "20270102T025720Z-31b7386e",
+      "sha256": "d074e9f922ae07127f7b8d49888cf535528480727336e7720d7faf1c64ccce1c",
+      "snapshotId": "20270102T042604Z-19a7abe2",
       "rows": 81312
     }
   },
@@ -16,38 +16,38 @@
     "publishable": 1191,
     "eventComplete": 26,
     "pgnAvailability": {
-      "not-published": 941,
+      "not-published": 940,
       "no-pairings": 5,
       "advertised-partial": 253,
-      "advertised-full": 51,
+      "advertised-full": 52,
       "unresolved-pairings": 1
     },
     "archiveStatus": {
-      "none-expected": 937,
+      "none-expected": 936,
       "matched-advertised-complete": 167,
       "matched-partial": 64,
       "matched-full": 26,
       "locally-recoverable": 23,
       "external-or-legacy-supplement": 9,
-      "missing": 24,
+      "missing": 25,
       "coverage-unresolved": 1
     },
     "pgnIngestStatus": {
-      "not-published": 939,
+      "not-published": 938,
       "not-applicable": 5,
       "source-published-complete": 167,
       "source-published-coverage-unresolved": 65,
       "full-board-complete": 26,
-      "source-published-missing": 47,
+      "source-published-missing": 48,
       "coverage-unresolved": 2
     },
     "pgnSourceStatus": {
-      "not-published": 977,
+      "not-published": 976,
       "unknown": 5,
       "advertised": 44,
       "imported": 146,
       "fetched": 63,
-      "fetch-failed": 16
+      "fetch-failed": 17
     }
   },
   "events": [
@@ -123957,7 +123957,7 @@
           "expected": 188,
           "actual": 188,
           "refViolations": 0,
-          "standingsThroughRound": null,
+          "standingsThroughRound": 9,
           "standingsLagging": false,
           "scoreMismatches": 0,
           "status": "complete"
@@ -124084,14 +124084,14 @@
         }
       },
       "resultsStatus": "results-complete",
-      "pgnAvailability": "not-published",
-      "pgnCoverageScope": "none-published",
-      "archiveStatus": "none-expected",
-      "pgnIngestStatus": "not-published",
+      "pgnAvailability": "advertised-full",
+      "pgnCoverageScope": "all-played-boards",
+      "archiveStatus": "missing",
+      "pgnIngestStatus": "source-published-missing",
       "pgnArchiveSources": [],
-      "pgnSourceStatus": "not-published",
-      "pgnSourceErrorCode": "SOURCE_PGN_NOT_PUBLISHED",
-      "pgnLastAttemptedAt": null,
+      "pgnSourceStatus": "fetch-failed",
+      "pgnSourceErrorCode": "SOURCE_NETWORK_FAILURE",
+      "pgnLastAttemptedAt": "2027-01-02T03:42:26+00:00",
       "publicArchiveVerified": false,
       "offlineRematchEvidenceVerified": false,
       "playableComplete": false,
@@ -124107,7 +124107,7 @@
         "nonByePairings": 832,
         "playedGames": 825,
         "forfeits": 7,
-        "advertisedPGN": 0,
+        "advertisedPGN": 825,
         "lichessBroadcastGames": 0,
         "lichessUnmatchedResidual": 0,
         "lichessIncompleteResidual": 0,
@@ -124118,7 +124118,7 @@
         "matchedPairings": 0,
         "localGameFingerprints": 0
       },
-      "advertisedCoverage": null,
+      "advertisedCoverage": 0.0,
       "allBoardCoverage": 0.0,
       "lichessScopeVerified": true,
       "publishable": true,
@@ -124131,13 +124131,13 @@
         "standingsThroughRound": 9,
         "standingsFinal": true,
         "standingsHeading": "最终成绩排行",
-        "officialFinished": null,
+        "officialFinished": true,
         "roundStatusNote": null
       },
       "replayCoverage": {
         "version": 1,
-        "code": "none",
-        "label": "赛果完整 · 来源未公开棋谱"
+        "code": "missing",
+        "label": "公开棋谱待归档"
       }
     },
     {
