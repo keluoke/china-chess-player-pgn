@@ -1,48 +1,35 @@
 {
   "schemaVersion": 1,
-  "runId": "20270102-114050-0529c1aa",
-  "command": "event-queue",
-  "createdAt": "2027-01-02T03:42:29+00:00",
-  "baseCommit": "ffdf22eb840914db1b2b4b3be411e7eb0f13cdd9",
+  "runId": "20270102-051123-b49f5b7d",
+  "command": "conflict-successor",
+  "baseCommit": "59a41b8212e5c5660533fb45baacc01d77ab1d2e",
+  "createdAt": "2027-01-02T05:11:27+00:00",
   "source": {
     "source": "Chess-Results",
     "releasePolicy": "full-data",
     "sourceURL": "https://chess-results.com/"
   },
+  "resolution": {
+    "kind": "human-reviewed-conflict-successor",
+    "sourceRunIds": [
+      "20261231-225054-1fa273cf"
+    ],
+    "droppedPaths": [],
+    "deletedPaths": [],
+    "pathDecision": "explicit-per-path"
+  },
   "files": [
     {
-      "path": "data/generated/chess-results-event-details/tnr1573407.json",
+      "path": "data/generated/chess-results-event-details/tnr1470614.json",
       "operation": "upsert",
-      "sha256": "ae9ddf265a92f031d69638878a35516a6e29a247dcc56df149ed620cd1880b34",
-      "bytes": 442389,
-      "baseBlobOid": "5d92ffe9c45c1e427874ae281a194315d30847e2",
-      "baseSha256": "c1aef62e21fd70e01e176ca212e2652db8aed8188c8037e694a40c607c4ced55",
-      "deliveryBaseBlobOid": "5d92ffe9c45c1e427874ae281a194315d30847e2",
-      "deliveryBaseSha256": "c1aef62e21fd70e01e176ca212e2652db8aed8188c8037e694a40c607c4ced55"
-    },
-    {
-      "path": "data/generated/pgn-source-attempts/tnr1573407.json",
-      "operation": "upsert",
-      "sha256": "389153f2382a83256fe5c9cb931a5bb4bbaf7b51c8eff72aa5a950f95a6c5fa0",
-      "bytes": 222,
-      "baseBlobOid": "031230a881aaed97e1d2efb6545aefb76601134f",
-      "baseSha256": "ded7a26d22e678c7db24604d91fe570456a1f30072b95770cef35c1bd5fb5b96",
-      "deliveryBaseBlobOid": "031230a881aaed97e1d2efb6545aefb76601134f",
-      "deliveryBaseSha256": "ded7a26d22e678c7db24604d91fe570456a1f30072b95770cef35c1bd5fb5b96"
+      "sha256": "b77026c141653a200a6947f345027866aa3a2db4dfbae92c0f70befb92ec3336",
+      "bytes": 246255,
+      "baseBlobOid": "0c2e32f8d7c28c05e1acdbf2c1276f7753da3d8e",
+      "baseSha256": "46f4287081e0a3e5dd4df89f890cc071a25d1031a8b765b7238d841194bafcf2",
+      "sourceRunId": "20261231-225054-1fa273cf",
+      "deliveryBaseBlobOid": "0c2e32f8d7c28c05e1acdbf2c1276f7753da3d8e",
+      "deliveryBaseSha256": "46f4287081e0a3e5dd4df89f890cc071a25d1031a8b765b7238d841194bafcf2"
     }
   ],
-  "deliveryBaseCommit": "4b9b7c3d7039ce84f49f6fd16373b5947451ed77",
-  "r2Transport": {
-    "version": 1,
-    "chunkSize": 262144,
-    "files": {
-      "data/generated/chess-results-event-details/tnr1573407.json": [
-        "01b4f4ad92fea6da1838906fe67d1061e0effab902baf495f059f96993b08285",
-        "7a10fcbab775b2b719c2d900ef6f5d75d6af8d17827b8f34b73479bf7ede2ed8"
-      ],
-      "data/generated/pgn-source-attempts/tnr1573407.json": [
-        "389153f2382a83256fe5c9cb931a5bb4bbaf7b51c8eff72aa5a950f95a6c5fa0"
-      ]
-    }
-  }
+  "deliveryBaseCommit": "59a41b8212e5c5660533fb45baacc01d77ab1d2e"
 }
